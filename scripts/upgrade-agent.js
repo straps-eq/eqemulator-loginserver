@@ -1271,64 +1271,105 @@ function getLogs(res, urlStr) {
 }
 
 // ── LSPX Watchdog ──
-// Monitors loginserver logs for stale LSPX proxy connections.
-// If all recent LSPX attempts failed (≥3 attempts, 0 successes in last window),
-// the loginserver likely has a stale connection to login.eqemulator.net and needs a restart.
+// Watches the loginserver log for a wedged LSPX proxy to login.eqemulator.net
+// and restarts the loginserver when the upstream check stops answering.
+//
+// Only upstream *timeouts* count. A rejected login ("External authentication
+// failed" without a preceding "Deadline exceeded") means upstream answered,
+// i.e. the proxy works and the user simply typed a bad or unknown name or
+// password. Counting those let anyone restart the loginserver with five
+// logins under made-up names.
+//
+// Log lines this relies on (loginserver/client.cpp, account_management.cpp
+// at the pinned EQEMU_REF), in the order they are written for one login:
+//   LSPX | Attempting login account creation via [eqemu]   (new account)
+//   LSPX | Attempting login account via [eqemu]            (password changed)
+//   Deadline exceeded [1500]                               (upstream silent)
+//   LSPX | Found and creating eqemu account [N]            (upstream OK)
+//   LSPX | External login account id [N]                   (N > 0 OK, 0 failed)
+//   LSPX | External authentication failed for user [name]  (failed)
+// The upstream check blocks the login loop, so these never interleave.
 
 const LSPX_CHECK_INTERVAL = 5 * 60 * 1000; // 5 minutes
-const LSPX_MIN_UNIQUE_FAILURES = 5; // At least 5 distinct users must fail
-let lspxLastRestart = 0;
-const LSPX_RESTART_COOLDOWN = 15 * 60 * 1000; // Don't restart more than once per 15 min
+const LSPX_MIN_TIMEOUTS = 5; // Upstream checks that must time out in the window
+const LSPX_RESTART_COOLDOWN = 15 * 60 * 1000; // Never restart more than once per 15 min
+const LSPX_MAX_RESTARTS = 3; // ...nor more than this many per LSPX_RESTART_WINDOW
+const LSPX_RESTART_WINDOW = 6 * 60 * 60 * 1000;
+// restart (default) | alert (log an event only) | off
+const LSPX_WATCHDOG_MODE = (process.env.LSPX_WATCHDOG || "restart").toLowerCase();
+const lspxRestarts = []; // timestamps of watchdog restarts
+
+function analyzeLspxLog(text) {
+  const r = { attempts: 0, successes: 0, rejected: 0, timeouts: 0 };
+  let inAttempt = false;
+  let timedOut = false;
+  const finish = (ok) => {
+    if (ok) r.successes++;
+    else if (timedOut) r.timeouts++;
+    else r.rejected++;
+    inAttempt = false;
+    timedOut = false;
+  };
+  for (const line of String(text || "").split("\n")) {
+    if (/LSPX \| Attempting login account (creation )?via \[/.test(line)) {
+      r.attempts++;
+      inAttempt = true;
+      timedOut = false;
+      continue;
+    }
+    if (!inAttempt) continue;
+    if (/Deadline exceeded \[\d+\]/.test(line)) { timedOut = true; continue; }
+    let m = line.match(/LSPX \| Found and creating eqemu account \[(\d+)\]/);
+    if (m) { finish(Number(m[1]) > 0); continue; }
+    m = line.match(/LSPX \| External login account id \[(\d+)\]/);
+    if (m) { finish(Number(m[1]) > 0); continue; }
+    if (/External authentication failed for user \[/.test(line)) finish(false);
+  }
+  return r;
+}
+
+// Returns "restart", "alert", "cooldown", "rate-limited" or null (healthy).
+function decideLspxAction(a, restarts, now, mode = LSPX_WATCHDOG_MODE) {
+  if (mode === "off") return null;
+  // Any upstream answer (accept or reject) proves the proxy path works.
+  if (a.timeouts < LSPX_MIN_TIMEOUTS || a.successes > 0 || a.rejected > 0) return null;
+  if (mode !== "restart") return "alert";
+  const last = restarts.length ? restarts[restarts.length - 1] : 0;
+  if (now - last < LSPX_RESTART_COOLDOWN) return "cooldown";
+  if (restarts.filter(t => now - t < LSPX_RESTART_WINDOW).length >= LSPX_MAX_RESTARTS) return "rate-limited";
+  return "restart";
+}
 
 function checkLspxHealth() {
-  if (shuttingDown) return;
+  if (shuttingDown || LSPX_WATCHDOG_MODE === "off") return;
   try {
     const logs = run("docker logs eqemu-loginserver --since 10m 2>&1 | tail -500");
     if (!logs) return;
-
-    const lines = logs.split("\n");
-    const failedUsers = new Set();
-    let lspxSuccesses = 0;
-    let localSuccesses = 0;
-
-    for (const line of lines) {
-      // Track unique users whose LSPX proxy failed
-      const failMatch = line.match(/External authentication failed for user \[([^\]]+)\]/);
-      if (failMatch) {
-        failedUsers.add(failMatch[1].toLowerCase());
-      }
-      // Track LSPX successes (account created via proxy)
-      if (line.includes("LSPX") && (line.includes("success") || line.includes("account created"))) {
-        lspxSuccesses++;
-      }
-      // Track normal successful logins (proves loginserver is healthy, just LSPX is stale)
-      if (line.includes("Successful login [true]")) {
-        localSuccesses++;
-      }
-    }
-
-    // Only restart if:
-    // 1. Multiple distinct users failed LSPX (not just one person with a bad password)
-    // 2. Zero LSPX successes (every proxy attempt failed)
-    // 3. Local logins are working (loginserver itself is healthy)
-    if (failedUsers.size >= LSPX_MIN_UNIQUE_FAILURES && lspxSuccesses === 0 && localSuccesses > 0) {
-      const now = Date.now();
-      if (now - lspxLastRestart < LSPX_RESTART_COOLDOWN) {
-        log(`LSPX watchdog: ${failedUsers.size} unique users failed but restart cooldown active`);
-        return;
-      }
-      log(`LSPX watchdog: ${failedUsers.size} unique users failed LSPX proxy (0 successes, ${localSuccesses} local OK) — restarting loginserver`);
+    const a = analyzeLspxLog(logs);
+    const now = Date.now();
+    const action = decideLspxAction(a, lspxRestarts, now);
+    if (!action) return;
+    const summary = `${a.timeouts} of ${a.attempts} LSPX upstream checks timed out, none answered`;
+    if (action === "restart") {
+      log(`LSPX watchdog: ${summary} — restarting loginserver`);
+      pushEvent("warn", "upgrade-agent", "lspx", `${summary}; restarting loginserver`);
       run(`docker restart eqemu-loginserver 2>&1`);
-      lspxLastRestart = now;
+      lspxRestarts.push(now);
+      while (lspxRestarts.length && now - lspxRestarts[0] >= LSPX_RESTART_WINDOW) lspxRestarts.shift();
       log("LSPX watchdog: loginserver restarted");
+    } else {
+      log(`LSPX watchdog: ${summary} — not restarting (${action})`);
+      pushEvent("warn", "upgrade-agent", "lspx", `${summary}; restart skipped (${action})`);
     }
   } catch (err) {
     // Don't crash the agent on watchdog errors
   }
 }
 
-healthIntervals.push(setInterval(checkLspxHealth, LSPX_CHECK_INTERVAL));
-log("LSPX watchdog enabled (check every 5m, restart on ≥5 unique user failures)");
+if (LSPX_WATCHDOG_MODE !== "off") {
+  healthIntervals.push(setInterval(checkLspxHealth, LSPX_CHECK_INTERVAL));
+}
+log(`LSPX watchdog: ${LSPX_WATCHDOG_MODE} (every 5m; acts on ≥${LSPX_MIN_TIMEOUTS} upstream timeouts with no upstream answer)`);
 
 // ── Container Logs (on-demand) ──
 const ALLOWED_CONTAINERS = new Set(["web", "loginserver", "mariadb", "redis", "nginx", "upgrade-agent", "prometheus", "certbot"]);
@@ -1424,3 +1465,6 @@ loadPersistedUpgradeState();
 server.listen(PORT, "0.0.0.0", () => {
   log(`Listening on port ${PORT} (token length: ${TOKEN.length})`);
 });
+
+// For scripts/test/upgrade-agent.test.js; unused when run as the agent.
+module.exports = { analyzeLspxLog, decideLspxAction, checkLspxHealth, lspxRestarts };
