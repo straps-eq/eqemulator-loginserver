@@ -12,7 +12,7 @@ jobs:
   web:
     name: web (typecheck + build)
     runs-on: ubuntu-latest
-    container: node:20-alpine # same base as web/Dockerfile
+    container: node:24-alpine # same base as web/Dockerfile
     defaults:
       run:
         working-directory: web
