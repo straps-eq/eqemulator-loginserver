@@ -53,6 +53,7 @@ function reset(over = {}) {
     migrationResult: () => ({ status: 0, stdout: "", stderr: "" }),
     applied: new Set(),
     upFails: false,
+    lsLogs: "", lsRestarts: [],
     ...over,
   };
 }
@@ -78,6 +79,8 @@ cp.execSync = function (cmd, opts = {}) {
     }
     return "Container eqemu-web Started";
   }
+  if (cmd.startsWith("docker logs eqemu-loginserver --since 10m")) return S.lsLogs || "";
+  if (cmd.startsWith("docker restart eqemu-loginserver")) { S.lsRestarts.push(cmd); return "eqemu-loginserver"; }
   if (cmd.includes("{{json .Mounts}}")) throw new Error("no such container");
   const st = cmd.match(/\{\{\.State\.Status\}\}'? (eqemu-[a-z-]+)/);
   if (st) return (S.containers[st[1]] || { status: "missing" }).status;
@@ -153,7 +156,7 @@ Object.assign(process.env, {
   AGENT_TOKEN: TOKEN, AGENT_PORT: String(PORT), COMPOSE_DIR: composeDir, HOST_PROJECT_DIR: "/opt/eqemu",
   MIGRATIONS_DIR: migDir, DB_ROOT_PASSWORD: DB_PW, DOCKER_CONFIG: userDockerCfg,
 });
-require("../upgrade-agent.js");
+const agent = require("../upgrade-agent.js");
 
 function request(method, p, token = TOKEN) {
   return new Promise((resolve, reject) => {
@@ -343,6 +346,70 @@ async function test(name, fn) {
     assert.strictEqual(r.body.ok, false);
     assert.strictEqual(r.body.applied, 0);
     assert(Array.isArray(r.body.errors) && /001_a\.sql/.test(r.body.errors[0]));
+  });
+
+  // ── LSPX watchdog ── (log lines as written by loginserver/client.cpp)
+  const P = "[Login] [Info] ";
+  const lspxNew = (user, { timeout = false, id = 0 } = {}) => [
+    `${P}user [${user}] loginserver [eqemu]`,
+    `${P}LSPX | Attempting login account creation via [eqemu]`,
+    ...(timeout ? [`${P}Deadline exceeded [1500]`] : []),
+    ...(id ? [`${P}LSPX | Found and creating eqemu account [${id}]`, `${P}DoSuccessfulLogin Successful login for user id [9] account name [${user}] login server [eqemu]`]
+      : [`${P}LSPX | External authentication failed for user [${user}]`]),
+  ].join("\n");
+  const lspxExisting = (id, timeout = false) => [
+    `${P}LSPX | Attempting login account via [eqemu]`,
+    ...(timeout ? [`${P}Deadline exceeded [1500]`] : []),
+    `${P}LSPX | External login account id [${id}]`,
+    ...(id ? [] : [`${P}Successful login [false]`]),
+  ].join("\n");
+  const localOk = `${P}Successful login [true]\n${P}DoSuccessfulLogin Successful login for user id [3] account name [bob] login server [local]`;
+  const resetWatchdog = () => agent.lspxRestarts.splice(0);
+
+  await test("LSPX watchdog: bogus usernames (upstream rejects) never restart", async () => {
+    reset(); resetWatchdog();
+    // The 2026-11-25 pattern: many made-up names rejected, local logins fine.
+    S.lsLogs = [localOk, ...["zz1", "zz2", "zz3", "zz4", "zz5", "zz6", "zz7", "zz8"].map(u => lspxNew(u)), localOk].join("\n");
+    const a = agent.analyzeLspxLog(S.lsLogs);
+    assert.deepStrictEqual(a, { attempts: 8, successes: 0, rejected: 8, timeouts: 0 });
+    agent.checkLspxHealth();
+    assert.strictEqual(S.lsRestarts.length, 0);
+  });
+
+  await test("LSPX watchdog: real success lines are counted", async () => {
+    const a = agent.analyzeLspxLog([lspxNew("alice", { id: 42 }), lspxExisting(77), lspxExisting(0)].join("\n"));
+    assert.deepStrictEqual(a, { attempts: 3, successes: 2, rejected: 1, timeouts: 0 });
+  });
+
+  await test("LSPX watchdog: timeouts plus any upstream answer do not restart", async () => {
+    reset(); resetWatchdog();
+    const timeouts = ["a", "b", "c", "d", "e", "f"].map(u => lspxNew(u, { timeout: true }));
+    for (const extra of [lspxNew("real", { id: 5 }), lspxNew("typo"), lspxExisting(12)]) {
+      S.lsLogs = [...timeouts, extra].join("\n");
+      agent.checkLspxHealth();
+    }
+    assert.strictEqual(S.lsRestarts.length, 0);
+  });
+
+  await test("LSPX watchdog: only upstream timeouts restart, with cooldown and rate limit", async () => {
+    reset(); resetWatchdog();
+    S.lsLogs = [...["a", "b", "c"].map(u => lspxNew(u, { timeout: true })), lspxExisting(0, true), lspxExisting(0, true)].join("\n");
+    assert.deepStrictEqual(agent.analyzeLspxLog(S.lsLogs), { attempts: 5, successes: 0, rejected: 0, timeouts: 5 });
+    agent.checkLspxHealth();
+    assert.strictEqual(S.lsRestarts.length, 1);
+    agent.checkLspxHealth(); // within cooldown
+    assert.strictEqual(S.lsRestarts.length, 1);
+    assert(logs.some(l => l.includes("not restarting (cooldown)")));
+    // Four timeouts are not enough.
+    const four = { attempts: 4, successes: 0, rejected: 0, timeouts: 4 };
+    assert.strictEqual(agent.decideLspxAction(four, [], Date.now(), "restart"), null);
+    const five = { attempts: 5, successes: 0, rejected: 0, timeouts: 5 };
+    const H = 3600000, now = Date.now();
+    assert.strictEqual(agent.decideLspxAction(five, [now - 3 * H, now - 2 * H, now - 1 * H], now, "restart"), "rate-limited");
+    assert.strictEqual(agent.decideLspxAction(five, [now - 7 * H, now - 2 * H, now - 1 * H], now, "restart"), "restart");
+    assert.strictEqual(agent.decideLspxAction(five, [], now, "alert"), "alert");
+    assert.strictEqual(agent.decideLspxAction(five, [], now, "off"), null);
+    resetWatchdog();
   });
 
   await test("secrets never logged", async () => {
