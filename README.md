@@ -9,7 +9,7 @@ A federated login infrastructure for EverQuest private servers — built for rel
 EQEmulator.dev replaces the single-point-of-failure model of centralized login servers with a **federated mesh** of nodes that sync account data, server listings, and operator profiles in real time.
 
 - **Authoritative nodes** form the trusted backbone, operated by vetted community members behind load-balanced IPs
-- **Mesh nodes** can be stood up by anyone — they receive the full dataset read-only
+- **Mesh nodes** can be stood up by anyone — they receive server listings, profiles and live status read-only (no accounts or password hashes)
 - **LSPX proxy** transparently migrates existing eqemulator.net accounts on first login
 - **Ed25519 cryptography** authenticates all node-to-node communication
 

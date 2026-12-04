@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
-import { getSession } from "@/lib/session";
+import { requireRole, getCurrentAdminRole } from "@/lib/admin-auth";
+import { roleChangeError } from "@/lib/admin-role";
 import { db } from "@/lib/db";
 import {
   platformAccounts,
@@ -12,29 +13,14 @@ import {
 } from "@/db/schema";
 import { eq, and } from "drizzle-orm";
 
-async function requireAdmin() {
-  const session = await getSession();
-  if (!session.isLoggedIn || !session.accountId) {
-    return null;
-  }
-  const adminCheck = await db
-    .select({ role: platformAdmins.role })
-    .from(platformAdmins)
-    .where(eq(platformAdmins.loginAccountId, session.accountId));
-  if (adminCheck.length === 0 || (adminCheck[0].role !== "admin" && adminCheck[0].role !== "moderator")) {
-    return null;
-  }
-  return session;
-}
-
 // PUT — admin actions on an account
 export async function PUT(
   request: NextRequest,
   { params }: { params: Promise<{ id: string }> }
 ) {
   try {
-    const session = await requireAdmin();
-    if (!session) {
+    const auth = await requireRole("moderator");
+    if (!auth) {
       return NextResponse.json({ error: "Forbidden" }, { status: 403 });
     }
 
@@ -64,13 +50,19 @@ export async function PUT(
 
     if (body.action === "set_role") {
       const { role } = body;
+      if (role !== null && role !== "admin" && role !== "moderator") {
+        return NextResponse.json({ error: "Invalid role" }, { status: 400 });
+      }
+      const denied = roleChangeError(
+        auth.session.accountId!, auth.role, accountId, await getCurrentAdminRole(accountId), role
+      );
+      if (denied) {
+        return NextResponse.json({ error: denied }, { status: 403 });
+      }
       if (role === null) {
         // Remove admin
         await db.delete(platformAdmins).where(eq(platformAdmins.loginAccountId, accountId));
         return NextResponse.json({ success: true });
-      }
-      if (role !== "admin" && role !== "moderator") {
-        return NextResponse.json({ error: "Invalid role" }, { status: 400 });
       }
       const existing = await db
         .select()
@@ -123,8 +115,8 @@ export async function DELETE(
   { params }: { params: Promise<{ id: string }> }
 ) {
   try {
-    const session = await requireAdmin();
-    if (!session) {
+    const auth = await requireRole("moderator");
+    if (!auth) {
       return NextResponse.json({ error: "Forbidden" }, { status: 403 });
     }
 
@@ -135,11 +127,17 @@ export async function DELETE(
     }
 
     // Don't allow self-deletion
-    if (accountId === session.accountId) {
+    if (accountId === auth.session.accountId) {
       return NextResponse.json(
         { error: "Cannot delete your own account" },
         { status: 400 }
       );
+    }
+
+    // Deleting an account removes its admin role, so an admin's account can
+    // only be deleted by an admin.
+    if (auth.role !== "admin" && (await getCurrentAdminRole(accountId)) === "admin") {
+      return NextResponse.json({ error: "Only admins can delete an admin's account" }, { status: 403 });
     }
 
     // Delete related data

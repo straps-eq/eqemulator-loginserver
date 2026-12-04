@@ -2,6 +2,7 @@
 import { test } from "node:test";
 import { strict as assert } from "node:assert";
 import { createIdentityChecker } from "../session-identity";
+import { createRoleCheck, hasRole, roleChangeError } from "../admin-role";
 
 test("a cookie whose id now names another account no longer matches", async () => {
   const users = new Map<number, string>([[5, "masteruser"], [100000, "localuser"]]);
@@ -41,4 +42,50 @@ test("lookups are cached for the TTL, errors are not", async () => {
   assert.equal(await check(1, "alice"), true);
   assert.equal(await check(1, "alice"), true);
   assert.equal(calls, 4);
+});
+
+test("admin role is read on every check, never cached or taken from the cookie", async () => {
+  const roles = new Map<number, string>([[1, "admin"], [2, "moderator"]]);
+  let calls = 0;
+  const check = createRoleCheck(async (id) => { calls++; return roles.get(id) ?? null; });
+  assert.equal(await check(1, "admin"), "admin");
+  assert.equal(await check(2, "admin"), null);
+  assert.equal(await check(2, "moderator"), "moderator");
+  assert.equal(await check(1, "moderator"), "admin");
+  roles.set(1, "moderator"); // demoted while the 7-day cookie still says admin
+  assert.equal(await check(1, "admin"), null);
+  roles.delete(2); // removed
+  assert.equal(await check(2, "moderator"), null);
+  assert.equal(calls, 6);
+});
+
+test("role check fails closed", async () => {
+  const broken = createRoleCheck(async () => { throw new Error("db down"); });
+  assert.equal(await broken(1, "moderator"), null);
+  const odd = createRoleCheck(async () => "superuser");
+  assert.equal(await odd(1, "moderator"), null);
+  const any = createRoleCheck(async () => "admin");
+  assert.equal(await any(undefined, "moderator"), null);
+  assert.equal(await any(0, "moderator"), null);
+  assert.equal(hasRole(null, "moderator"), false);
+});
+
+test("only admins grant admin, nobody changes their own role", () => {
+  // Moderator promoting themselves (the reported escalation).
+  assert.ok(roleChangeError(2, "moderator", 2, "moderator", "admin"));
+  // Admin changing their own role either way.
+  assert.ok(roleChangeError(1, "admin", 1, "admin", "moderator"));
+  assert.ok(roleChangeError(1, "admin", 1, "admin", null));
+  // Moderator granting admin to someone else, or touching an admin.
+  assert.ok(roleChangeError(2, "moderator", 3, null, "admin"));
+  assert.ok(roleChangeError(2, "moderator", 3, "moderator", "admin"));
+  assert.ok(roleChangeError(2, "moderator", 1, "admin", "moderator"));
+  assert.ok(roleChangeError(2, "moderator", 1, "admin", null));
+  // Non-admins cannot change anything.
+  assert.ok(roleChangeError(4, null, 3, null, "moderator"));
+  // Allowed.
+  assert.equal(roleChangeError(1, "admin", 3, null, "admin"), null);
+  assert.equal(roleChangeError(1, "admin", 3, "admin", null), null);
+  assert.equal(roleChangeError(2, "moderator", 3, null, "moderator"), null);
+  assert.equal(roleChangeError(2, "moderator", 3, "moderator", null), null);
 });

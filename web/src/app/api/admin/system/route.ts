@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse } from "next/server";
-import { getSession } from "@/lib/session";
+import { requireRole } from "@/lib/admin-auth";
 import { db } from "@/lib/db";
 import { platformConfig, federationNodes } from "@/db/schema";
 import { eq, and, ne } from "drizzle-orm";
@@ -181,10 +181,11 @@ async function sendRemoteCommand(
 }
 
 export async function GET() {
-  const session = await getSession();
-  if (!session.isLoggedIn || !session.isAdmin || session.adminRole !== "admin") {
+  const auth = await requireRole("admin");
+  if (!auth) {
     return NextResponse.json({ error: "Forbidden" }, { status: 403 });
   }
+  const { session } = auth;
 
   // Get self node info (ID + master status) — single call, reused below
   let selfNodeId: number | null = null;
@@ -260,10 +261,11 @@ export async function GET() {
 }
 
 export async function POST(request: NextRequest) {
-  const session = await getSession();
-  if (!session.isLoggedIn || !session.isAdmin || session.adminRole !== "admin") {
+  const auth = await requireRole("admin");
+  if (!auth) {
     return NextResponse.json({ error: "Forbidden" }, { status: 403 });
   }
+  const { session } = auth;
 
   const body = await request.json();
   const action = body.action;

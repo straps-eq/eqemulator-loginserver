@@ -148,10 +148,15 @@ Use the current release instead of 1.7.2 if a newer one exists. Leave
    the bootstrap token (valid for 1 hour).
 2. On the standby: **Admin → Federation → Join Existing Federation**, same
    name and endpoint, master URL `https://eqemulator.dev`, paste the token.
+3. Back on the master: **Admin → Federation**, click **Promote** on the new
+   peer so its tier is `official`. New peers join as `mesh`, and mesh nodes
+   receive only world servers, profiles and live status from `sync_data`; a
+   standby needs `official` to receive accounts, password hashes and the
+   admin list.
 
 Sync runs inside the web app every 60 seconds; there is no cron to add. The
-first pull brings over all accounts, world listings and the master's admin
-list. From then on, sign in to the standby with your master account. The
+first pull after the promotion brings over all accounts, world listings and
+the master's admin list. From then on, sign in to the standby with your master account. The
 temporary account loses its admin role and sign-in link when the master's
 accounts arrive (it is moved to a high id), so delete it afterwards:
 
