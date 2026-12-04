@@ -113,7 +113,9 @@ services:
       - internal
 
   nginx:
-    image: nginx:alpine
+    # Pinned so every node runs the same build. Needs OpenSSL 3.5+ for
+    # hybrid post-quantum TLS key exchange (X25519MLKEM768).
+    image: nginx:1.31.10-alpine
     container_name: eqemu-nginx
     restart: always
     depends_on:
