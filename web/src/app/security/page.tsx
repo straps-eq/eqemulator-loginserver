@@ -197,6 +197,12 @@ export default async function SecurityPage() {
                 </div>
               ))}
             </div>
+            <p className="mt-5 text-sm text-parchment-300">
+              One thing you can do: use a password for your game login that you
+              don&apos;t use anywhere else. EQ game clients were built a long
+              time ago and send your login with much weaker protection than a
+              modern website does, and no login server can change that.
+            </p>
           </div>
         </section>
 

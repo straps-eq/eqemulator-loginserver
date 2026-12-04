@@ -57,7 +57,13 @@ trap 'rc=$?; [ $rc -ne 0 ] && ping_hc /fail; exit $rc' EXIT
 
 [ -s "$PASSFILE" ] || fail "passphrase file $PASSFILE missing or empty"
 [ "$(stat -c %a "$PASSFILE")" = "600" ] || fail "$PASSFILE must be chmod 600"
-docker image inspect "$TOOLS_IMAGE" >/dev/null 2>&1 || fail "tools image $TOOLS_IMAGE not built (docker build -t $TOOLS_IMAGE $EQEMU_DIR/scripts/backup)"
+# Image cleanup on the host can remove the tools image; rebuild it rather than
+# skipping the backup.
+if ! docker image inspect "$TOOLS_IMAGE" >/dev/null 2>&1; then
+  log "tools image $TOOLS_IMAGE missing, building it"
+  docker build -q -t "$TOOLS_IMAGE" "$KIT_DIR" >/dev/null 2>&1 \
+    || fail "tools image $TOOLS_IMAGE missing and build failed (docker build -t $TOOLS_IMAGE $KIT_DIR)"
+fi
 
 DATE="$(date -u +%Y-%m-%d)"
 HOUR="$(date -u +%H)"

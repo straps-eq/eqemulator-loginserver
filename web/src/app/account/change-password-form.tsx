@@ -122,6 +122,9 @@ export function ChangePasswordButton() {
                 required
                 autoComplete="new-password"
               />
+              <p className="mt-1.5 text-[11px] text-parchment-400">
+                Pick a password you don&apos;t use anywhere else.
+              </p>
             </div>
             <div>
               <label className="block text-xs font-display font-medium text-parchment-400 uppercase tracking-wider mb-1.5">
