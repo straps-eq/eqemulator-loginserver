@@ -113,8 +113,9 @@ services:
       - internal
 
   nginx:
-    # Pinned to a mainline minor so every node runs the same nginx/OpenSSL build.
-    image: nginx:1.31-alpine
+    # Pinned to an exact release: deploy.sh only pulls third-party images that are
+    # missing locally, so a floating tag would leave nodes on different builds.
+    image: nginx:1.31.10-alpine
     container_name: eqemu-nginx
     restart: always
     depends_on:
