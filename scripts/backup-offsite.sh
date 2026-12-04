@@ -20,7 +20,7 @@
 # Dropbox layout: hourly/ every run (kept 2 days), daily/ from the 03:30 UTC
 # run (kept 14 days), weekly/ from Sunday's 03:30 UTC run (kept 8 weeks).
 # Prometheus history goes in its own archive (prometheus-backup-*.7z) from the
-# 03 UTC run only, into daily/ and weekly/ with the same retention; PROMETHEUS=1
+# 03 UTC run only, into daily/ (kept 3 days) and weekly/ (kept 4 weeks); PROMETHEUS=1
 # forces it on any run, PROMETHEUS=0 skips it.
 #
 # Env overrides: BACKUP_REMOTE (default dropbox:apps/loginserver), UPLOAD=0 to
@@ -44,6 +44,9 @@ KEEP_DAILY_DAYS=14
 KEEP_WEEKLY_DAYS=56
 KEEP_LOCAL=3
 KEEP_LOCAL_PROMETHEUS=2
+# Prometheus archives are large, so keep fewer of them off-site.
+KEEP_PROM_DAILY_DAYS=3
+KEEP_PROM_WEEKLY_DAYS=28
 
 HEALTHCHECK_FILE="${HEALTHCHECK_FILE:-$HOME/.config/eqemu-backup/healthcheck_url}"
 if [ -z "${HEALTHCHECK_URL:-}" ] && [ -s "$HEALTHCHECK_FILE" ]; then
@@ -104,7 +107,9 @@ for p in uploads certbot/conf updater.conf versions.env; do
   [ -e "$EQEMU_DIR/$p" ] && FILES+=("$p")
 done
 # GNU tar exits 1 when a file changes while it is read; that is not a failure here.
-tar -C "$EQEMU_DIR" -czf "$STAGE/files.tar.gz" "${FILES[@]}" || [ $? -eq 1 ] || fail "could not archive ${FILES[*]}"
+if [ "${#FILES[@]}" -gt 0 ]; then
+  tar -C "$EQEMU_DIR" -czf "$STAGE/files.tar.gz" "${FILES[@]}" || [ $? -eq 1 ] || fail "could not archive ${FILES[*]}"
+fi
 crontab -l > "$STAGE/crontab" 2>/dev/null || true
 
 # 2c. The loginserver data volume: the opcode files it loads at start (live,
@@ -145,34 +150,15 @@ log "Archive built and tested: $(du -h "$ARCHIVE" | cut -f1)"
 cp -p "$ARCHIVE" "$LOCAL_DIR/"
 ls -1t "$LOCAL_DIR"/loginserver-backup-*.7z | tail -n +$((KEEP_LOCAL + 1)) | xargs -r rm -f
 
-# 4b. Prometheus history (required, not optional): once a day, in its own archive
-# because it is hundreds of MB. Its TSDB blocks are immutable; the head/WAL is
-# copied as it stands and Prometheus replays it on start.
-PNAME=""
-if [ "${PROMETHEUS:-auto}" = "1" ] || { [ "${PROMETHEUS:-auto}" = "auto" ] && [ "$HOUR" = "03" ]; }; then
-  docker inspect eqemu-prometheus >/dev/null 2>&1 || fail "eqemu-prometheus container not found; its history must be backed up"
-  PNAME="prometheus-backup-${DATE}_${HOUR}00"
-  mkdir -p "$WORK/$PNAME"
-  docker run --rm --network none --volumes-from eqemu-prometheus:ro "$TOOLS_IMAGE" \
-    tar -C /prometheus -cf - . > "$WORK/$PNAME/prometheus-data.tar" \
-    || fail "could not archive Prometheus data"
-  grep -q "wal/" <(tar -tf "$WORK/$PNAME/prometheus-data.tar") || fail "Prometheus archive has no wal/ directory"
-  # TSDB chunks are already compressed: store fast rather than squeeze.
-  encrypt "$PNAME" 1
-  rm -rf "${WORK:?}/$PNAME"
-  log "Prometheus archive built and tested: $(du -h "$WORK/out/$PNAME.7z" | cut -f1)"
-  cp -p "$WORK/out/$PNAME.7z" "$LOCAL_DIR/"
-  ls -1t "$LOCAL_DIR"/prometheus-backup-*.7z | tail -n +$((KEEP_LOCAL_PROMETHEUS + 1)) | xargs -r rm -f
-fi
+rc() {
+  docker run --rm --user "$(id -u):$(id -g)" -e HOME=/tmp \
+    -v "$RCLONE_CONF_DIR:/config" -v "$WORK/out:/out:ro" \
+    "$TOOLS_IMAGE" rclone --config /config/rclone.conf "$@"
+}
 
 # 5. Upload: hourly copy every run, daily copy from the 03 UTC run, weekly on Sundays, then prune.
 if [ "$UPLOAD" = "1" ]; then
   [ -s "$RCLONE_CONF_DIR/rclone.conf" ] || fail "no rclone config in $RCLONE_CONF_DIR"
-  rc() {
-    docker run --rm --user "$(id -u):$(id -g)" -e HOME=/tmp \
-      -v "$RCLONE_CONF_DIR:/config" -v "$WORK/out:/out:ro" \
-      "$TOOLS_IMAGE" rclone --config /config/rclone.conf "$@"
-  }
   # Pruning a folder that does not exist yet fails, so make sure all three are there.
   rc mkdir "$REMOTE/hourly"
   rc mkdir "$REMOTE/daily"
@@ -184,19 +170,45 @@ if [ "$UPLOAD" = "1" ]; then
       rc copy "/out/$NAME.7z" "$REMOTE/weekly/"
     fi
   fi
-  if [ -n "$PNAME" ]; then
-    rc copy "/out/$PNAME.7z" "$REMOTE/daily/"
-    if [ "$(date -u +%u)" = "7" ]; then
-      rc copy "/out/$PNAME.7z" "$REMOTE/weekly/"
-    fi
-    log "Uploaded to $REMOTE/daily/$PNAME.7z"
-  fi
   rc delete "$REMOTE/hourly/" --min-age "${KEEP_HOURLY_HOURS}h" --include 'loginserver-backup-*.7z'
-  rc delete "$REMOTE/daily/" --min-age "${KEEP_DAILY_DAYS}d" --include 'loginserver-backup-*.7z' --include 'prometheus-backup-*.7z'
-  rc delete "$REMOTE/weekly/" --min-age "${KEEP_WEEKLY_DAYS}d" --include 'loginserver-backup-*.7z' --include 'prometheus-backup-*.7z'
+  rc delete "$REMOTE/daily/" --min-age "${KEEP_DAILY_DAYS}d" --include 'loginserver-backup-*.7z'
+  rc delete "$REMOTE/weekly/" --min-age "${KEEP_WEEKLY_DAYS}d" --include 'loginserver-backup-*.7z'
   log "Uploaded to $REMOTE/hourly/$NAME.7z"
 else
   log "UPLOAD=0: archive kept locally only ($LOCAL_DIR/$NAME.7z)"
+fi
+
+# 6. Prometheus history (required): once a day, in its own archive because it
+# is hundreds of MB. Runs after the main archive is safely uploaded, so a
+# problem here never holds the database backup back; it still fails the run.
+# TSDB blocks are immutable; the head/WAL is copied as it stands and
+# Prometheus replays it on start.
+backup_prometheus() {
+  local pname="prometheus-backup-${DATE}_${HOUR}00"
+  docker inspect eqemu-prometheus >/dev/null 2>&1 || { log "eqemu-prometheus container not found"; return 1; }
+  mkdir -p "$WORK/$pname" || return 1
+  docker run --rm --network none --volumes-from eqemu-prometheus:ro "$TOOLS_IMAGE" \
+    tar -C /prometheus -cf - . > "$WORK/$pname/prometheus-data.tar" \
+    || { log "could not archive Prometheus data"; return 1; }
+  grep -q "wal/" <(tar -tf "$WORK/$pname/prometheus-data.tar") || { log "Prometheus archive has no wal/ directory"; return 1; }
+  # TSDB chunks are already compressed: store fast rather than squeeze.
+  encrypt "$pname" 1 || { log "could not encrypt the Prometheus archive"; return 1; }
+  rm -rf "${WORK:?}/$pname"
+  log "Prometheus archive built and tested: $(du -h "$WORK/out/$pname.7z" | cut -f1)"
+  cp -p "$WORK/out/$pname.7z" "$LOCAL_DIR/" || return 1
+  ls -1t "$LOCAL_DIR"/prometheus-backup-*.7z | tail -n +$((KEEP_LOCAL_PROMETHEUS + 1)) | xargs -r rm -f
+  if [ "$UPLOAD" = "1" ]; then
+    rc copy "/out/$pname.7z" "$REMOTE/daily/" || return 1
+    if [ "$(date -u +%u)" = "7" ]; then
+      rc copy "/out/$pname.7z" "$REMOTE/weekly/" || return 1
+    fi
+    rc delete "$REMOTE/daily/" --min-age "${KEEP_PROM_DAILY_DAYS}d" --include 'prometheus-backup-*.7z' || return 1
+    rc delete "$REMOTE/weekly/" --min-age "${KEEP_PROM_WEEKLY_DAYS}d" --include 'prometheus-backup-*.7z' || return 1
+    log "Uploaded to $REMOTE/daily/$pname.7z"
+  fi
+}
+if [ "${PROMETHEUS:-auto}" = "1" ] || { [ "${PROMETHEUS:-auto}" = "auto" ] && [ "$HOUR" = "03" ]; }; then
+  backup_prometheus || fail "main archive is done, but the Prometheus history backup failed"
 fi
 
 ping_hc ""
