@@ -53,6 +53,27 @@ echo "Loading database dump"
 gunzip -c "$SRC/eqemu_login.sql.gz" | docker exec -i eqemu-mariadb sh -c 'MYSQL_PWD="$MARIADB_ROOT_PASSWORD" exec mariadb -uroot'
 docker exec eqemu-mariadb sh -c 'MYSQL_PWD="$MARIADB_ROOT_PASSWORD" mariadb -uroot -N -e "SELECT CONCAT(COUNT(*), \" accounts restored\") FROM \`$MARIADB_DATABASE\`.login_accounts"'
 
+# Volumes: create the containers (not started) so compose makes their volumes,
+# then unpack into them through a throwaway container.
+if [ -f "$SRC/loginserver-data.tar.gz" ]; then
+  echo "Restoring the loginserver data volume (opcode files)"
+  docker compose create loginserver
+  docker run --rm --volumes-from eqemu-loginserver -v "$SRC:/src:ro" alpine:3.20 \
+    tar -xzf /src/loginserver-data.tar.gz -C /opt/loginserver/data
+fi
+# Prometheus history comes in a separate archive (prometheus-backup-*.7z);
+# extract its prometheus-data.tar next to this script to have it restored.
+PROM_TAR="$(ls "$SRC"/prometheus-backup-*/prometheus-data.tar "$SRC"/prometheus-data.tar 2>/dev/null | head -n 1 || true)"
+if [ -n "$PROM_TAR" ]; then
+  echo "Restoring Prometheus history from $PROM_TAR"
+  docker compose create prometheus
+  docker run --rm --volumes-from eqemu-prometheus -v "$PROM_TAR:/src/prometheus-data.tar:ro" alpine:3.20 \
+    sh -c 'tar -xf /src/prometheus-data.tar -C /prometheus && chown -R 65534:65534 /prometheus'
+else
+  echo "No prometheus-data.tar found: Prometheus starts with empty history."
+  echo "To keep it, extract the matching prometheus-backup-*.7z next to restore.sh and re-run with --force."
+fi
+
 echo "Starting the rest of the stack"
 docker compose up -d
 docker compose ps
