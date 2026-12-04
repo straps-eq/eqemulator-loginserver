@@ -139,7 +139,7 @@ encrypt() {
     cd /work
     7z a -t7z -mx='"$2"' -mhe=on -p"$p" "out/'"$1"'.7z" "'"$1"'" >/dev/null
     7z t -p"$p" "out/'"$1"'.7z" >/dev/null
-  '
+  ' || return 1
   chmod 600 "$WORK/out/$1.7z"
 }
 encrypt "$NAME" 5
