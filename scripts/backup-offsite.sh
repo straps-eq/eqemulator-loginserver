@@ -3,7 +3,8 @@
 # Hourly off-site backup of the loginserver stack.
 #
 # Builds one self-contained, AES-256 encrypted 7-Zip archive (database dump,
-# .env, login.json, nginx config, restore kit), tests it, uploads it to
+# .env, login.json, nginx config, uploads, TLS certificate, updater policy,
+# crontab, restore kit), tests it, uploads it to
 # Dropbox with rclone and prunes old copies. Open an archive with 7-Zip and
 # the backup passphrase; RESTORE.md inside explains the rest.
 #
@@ -90,6 +91,17 @@ cp -p "$EQEMU_DIR/.env" "$STAGE/env"
 cp -p "$EQEMU_DIR/loginserver/login.json" "$STAGE/login.json"
 cp -p "$EQEMU_DIR/nginx/conf.d/default.conf" "$STAGE/nginx-default.conf"
 cp -p "$KIT_DIR/RESTORE.md" "$KIT_DIR/restore.sh" "$STAGE/"
+
+# 2b. Files that live outside the database: uploaded server banners, the TLS
+# certificate (a Cloudflare Origin certificate cannot be re-issued by certbot),
+# this node's update policy and pinned versions, and the cron schedule.
+FILES=()
+for p in uploads certbot/conf updater.conf versions.env; do
+  [ -e "$EQEMU_DIR/$p" ] && FILES+=("$p")
+done
+# GNU tar exits 1 when a file changes while it is read; that is not a failure here.
+tar -C "$EQEMU_DIR" -czf "$STAGE/files.tar.gz" "${FILES[@]}" || [ $? -eq 1 ] || fail "could not archive ${FILES[*]}"
+crontab -l > "$STAGE/crontab" 2>/dev/null || true
 {
   echo "backup_date_utc=$DATE"
   echo "host=$(hostname)"
