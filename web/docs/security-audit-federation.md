@@ -404,7 +404,7 @@ Redis is optional — all features gracefully fall back to in-memory if unavaila
 |------|-------|------|-----------------|-------------------|
 | **Master** | 1 | Source of truth, arbitrates conflicts | Yes | Yes (origin) |
 | **Official** | 2-3 | Trusted replicas, full data | Yes | Yes |
-| **Mesh** | Unlimited | Community-operated, local access | Yes (strong only) | Read-only |
+| **Mesh** | Unlimited | Community-operated, server listings only | No | Read-only |
 
 **Files:** `src/db/schema.ts`, `src/lib/federation/node.ts`, `src/lib/federation/sync.ts`, `src/app/api/admin/federation/route.ts`, `src/app/admin/federation-dashboard.tsx`
 
@@ -432,7 +432,7 @@ Only scrypt (`$7$`) and argon2id (`$argon2id$`) password hashes are allowed acro
 
 | Scenario | Impact |
 |----------|--------|
-| Mesh node compromised | Attacker sees usernames + strong hashes only (scrypt/argon2). No weak hashes. Read-only — can't poison federation data. |
+| Mesh node compromised | Attacker sees world servers, profiles and live status only: `sync_data` sends accounts, hashes, emails, OAuth links and admin tables to `official` nodes only (`src/lib/federation/sync-export.ts`). Read-only — can't poison federation data. |
 | Official node compromised | Full data exposure. Mitigated by limiting to 2-3 trusted operators. |
 | Mesh node goes rogue | Changes are ignored — official nodes don't pull from mesh tier. |
 | Weak hash in local DB | Never synced. Auto-upgrades to scrypt on next player login. |

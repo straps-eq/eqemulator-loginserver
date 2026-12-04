@@ -347,7 +347,7 @@ async function handlePasswordSync(req: NextRequest) {
   return NextResponse.json({ applied, rejected_weak_hash: rejectedWeak });
 }
 
-// ── Sync Data (full table export for mesh nodes) ──
+// ── Sync Data (full table export; credential tables for official nodes only) ──
 async function handleSyncData(req: NextRequest) {
   const { getSelfNode } = await import("@/lib/federation/node");
   const { authenticateFederationRequest } = await import("@/lib/federation/middleware");
@@ -518,12 +518,17 @@ async function handleSyncData(req: NextRequest) {
   // stable hash themselves; `data_hash` is what 1.5.x/1.6.x receivers compare.
   // For them it is the stable hash plus an hourly bucket, so they still pick up
   // login timestamps hourly instead of re-applying every row every minute.
+  //
+  // Credential and identity tables go to official nodes only; mesh nodes get
+  // servers, profiles and live status (see lib/federation/sync-export.ts).
+  // Hashes are computed over what this node is actually sent.
   const { computeStableHash, computeVolatileHash } = await import("@/lib/federation/sync-hash");
-  const collections = {
+  const { collectionsForTier } = await import("@/lib/federation/sync-export");
+  const collections = collectionsForTier(auth.node.nodeTier, {
     accounts, servers, admins, profiles,
     platform_accounts: platAccounts, oauth_links: oauthLinks, login_links: loginLinks,
     ws_admin_links: wsAdminLinks, platform_admins: platAdmins,
-  } as Record<string, Array<Record<string, unknown>>>;
+  } as Record<string, Array<Record<string, unknown>>>);
   const stableHash = computeStableHash(collections);
   const volatileHash = computeVolatileHash(collections);
   const hourBucket = Math.floor(Date.now() / 3_600_000);
@@ -557,15 +562,15 @@ async function handleSyncData(req: NextRequest) {
     data_hash_version: 2,
     stable_hash: stableHash,
     volatile_hash: volatileHash,
-    accounts,
-    servers,
-    admins,
-    profiles,
-    platform_accounts: platAccounts,
-    oauth_links: oauthLinks,
-    login_links: loginLinks,
-    ws_admin_links: wsAdminLinks,
-    platform_admins: platAdmins,
+    accounts: collections.accounts,
+    servers: collections.servers,
+    admins: collections.admins,
+    profiles: collections.profiles,
+    platform_accounts: collections.platform_accounts,
+    oauth_links: collections.oauth_links,
+    login_links: collections.login_links,
+    ws_admin_links: collections.ws_admin_links,
+    platform_admins: collections.platform_admins,
     live_servers: liveServers,
     timestamp: Date.now(),
   });

@@ -11,6 +11,7 @@ import {
   SyncCollections,
 } from "../sync-hash";
 import { generateKeyPair, signMessage, verifyMessage } from "../crypto";
+import { collectionsForTier, mayReceiveFullSync } from "../sync-export";
 
 const H1 = "0123456789abcdef0123456789abcdef";
 const H2 = "fedcba9876543210fedcba9876543210";
@@ -65,4 +66,37 @@ test("signed unchanged answer verifies only for the same nonce, requester and bo
   assert.equal(await ok(NONCE, puller.publicKey, { ...rest, stable_hash: H2 }), false);
   assert.equal(await ok(NONCE, puller.publicKey, rest, other.publicKey), false);
   assert.equal(await verifyMessage(exporter.publicKey, "zz", "x"), false);
+});
+
+test("only official nodes receive credential and identity tables", () => {
+  const full = {
+    accounts: [{ id: 1, account_name: "a", account_password: "$7$x", account_email: "a@example.com" }],
+    servers: [{ id: 3, short_name: "srv" }],
+    admins: [{ id: 2, account_name: "op", account_password: "$7$y", email: "op@example.com" }],
+    profiles: [{ short_name: "srv", description: "d" }],
+    platform_accounts: [{ id: 5, username: "u", email: "u@example.com" }],
+    oauth_links: [{ id: 6, provider: "discord", provider_user_id: "123" }],
+    login_links: [{ id: 7, platform_account_id: 5, login_account_id: 1 }],
+    ws_admin_links: [{ id: 8, platform_account_id: 5, login_server_admin_id: 2 }],
+    platform_admins: [{ id: 9, login_account_id: 5, role: "admin" }],
+  };
+
+  assert.equal(mayReceiveFullSync("official"), true);
+  assert.deepEqual(collectionsForTier("official", full), full);
+
+  for (const tier of ["mesh", "", "OFFICIAL", undefined, null]) {
+    assert.equal(mayReceiveFullSync(tier), false);
+    const out = collectionsForTier(tier, full);
+    assert.deepEqual(out, {
+      accounts: [], servers: full.servers, admins: [], profiles: full.profiles,
+      platform_accounts: [], oauth_links: [], login_links: [], ws_admin_links: [], platform_admins: [],
+    });
+    const text = JSON.stringify(out);
+    assert.ok(!text.includes("$7$") && !text.includes("@example.com"), `tier ${tier} leaks credentials`);
+  }
+});
+
+test("a mesh export hashes differently from the full export", () => {
+  const full = { accounts: [{ id: 1, account_name: "a", account_password: "$7$x" }], servers: [{ id: 3, short_name: "srv" }] };
+  assert.notEqual(computeStableHash(collectionsForTier("mesh", full)), computeStableHash(full));
 });
