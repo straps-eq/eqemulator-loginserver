@@ -28,6 +28,17 @@ install -m 600 "$SRC/login.json" loginserver/login.json
 mkdir -p nginx/conf.d
 install -m 644 "$SRC/nginx-default.conf" nginx/conf.d/default.conf
 
+# Backups from before files.tar.gz existed have only the database and config.
+if [ -f "$SRC/files.tar.gz" ]; then
+  echo "Restoring uploads, TLS certificate and updater settings"
+  tar -xzf "$SRC/files.tar.gz" --no-same-owner
+  # The web container runs as uid 1001 and writes new banners here.
+  if [ -d uploads ]; then sudo chown -R 1001:1001 uploads 2>/dev/null || chmod -R a+rwX uploads; fi
+fi
+if [ -f "$SRC/crontab" ]; then
+  echo "The old host's crontab is in $SRC/crontab; install it with: crontab $SRC/crontab"
+fi
+
 echo "Starting MariaDB"
 docker compose up -d mariadb
 until [ "$(docker inspect -f '{{.State.Health.Status}}' eqemu-mariadb 2>/dev/null)" = "healthy" ]; do sleep 3; done
