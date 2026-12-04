@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse } from "next/server";
-import { getSession } from "@/lib/session";
+import { requireRole } from "@/lib/admin-auth";
 import { db } from "@/lib/db";
 import { loginAccounts } from "@/db/schema";
 import { eq } from "drizzle-orm";
@@ -13,8 +13,7 @@ interface ParsedRow {
 
 export async function POST(request: NextRequest) {
   try {
-    const session = await getSession();
-    if (!session.isLoggedIn || !session.adminRole) {
+    if (!(await requireRole("moderator"))) {
       return NextResponse.json({ error: "Forbidden" }, { status: 403 });
     }
 

@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse } from "next/server";
-import { getSession } from "@/lib/session";
+import { requireRole } from "@/lib/admin-auth";
 
 export const dynamic = "force-dynamic";
 
@@ -18,8 +18,7 @@ async function proxyToAgent(path: string): Promise<any> {
 }
 
 export async function GET(request: NextRequest) {
-  const session = await getSession();
-  if (!session.isLoggedIn || !session.isAdmin || session.adminRole !== "admin") {
+  if (!(await requireRole("admin"))) {
     return NextResponse.json({ error: "Forbidden" }, { status: 403 });
   }
 

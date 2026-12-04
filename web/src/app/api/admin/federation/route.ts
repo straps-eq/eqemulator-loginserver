@@ -1,34 +1,18 @@
 import { NextRequest, NextResponse } from "next/server";
-import { getSession } from "@/lib/session";
-import { db } from "@/lib/db";
-import { platformAdmins } from "@/db/schema";
-import { eq } from "drizzle-orm";
+import { requireRole } from "@/lib/admin-auth";
+import { AdminRole } from "@/lib/admin-role";
 import { APP_VERSION } from "@/lib/version";
 
-async function requireAdmin() {
-  const session = await getSession();
-  if (!session.isLoggedIn || !session.accountId) {
-    return null;
-  }
-  const adminCheck = await db
-    .select({ role: platformAdmins.role })
-    .from(platformAdmins)
-    .where(eq(platformAdmins.loginAccountId, session.accountId));
-  if (adminCheck.length === 0 || (adminCheck[0].role !== "admin" && adminCheck[0].role !== "moderator")) {
-    return null;
-  }
-  return session;
-}
-
-function isMasterAdmin(session: Awaited<ReturnType<typeof getSession>>) {
-  return session.adminRole === "admin";
+// Role as read from platform_admins by requireRole(), not the session cookie.
+function isMasterAdmin(auth: { role: AdminRole }) {
+  return auth.role === "admin";
 }
 
 /** GET — federation status overview for admin panel. */
 export async function GET() {
   try {
-    const session = await requireAdmin();
-    if (!session) {
+    const auth = await requireRole("moderator");
+    if (!auth) {
       return NextResponse.json({ error: "Forbidden" }, { status: 403 });
     }
 
@@ -127,8 +111,8 @@ export async function GET() {
 /** POST — federation actions: initialize, add_peer, update_config, sync, suspend, revoke, etc. */
 export async function POST(req: NextRequest) {
   try {
-    const session = await requireAdmin();
-    if (!session) {
+    const auth = await requireRole("moderator");
+    if (!auth) {
       return NextResponse.json({ error: "Forbidden" }, { status: 403 });
     }
 
@@ -143,7 +127,7 @@ export async function POST(req: NextRequest) {
 
     switch (action) {
       case "initialize": {
-        if (!isMasterAdmin(session)) {
+        if (!isMasterAdmin(auth)) {
           return NextResponse.json(
             { error: "Only master admins (role: admin) can create a new federation" },
             { status: 403 }
