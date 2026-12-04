@@ -9,6 +9,7 @@ This archive was made by `scripts/backup-offsite.sh`. It holds everything needed
 | `login.json` | Loginserver configuration, including its database password |
 | `nginx-default.conf` | The live nginx site config (domain, TLS paths, Cloudflare real-IP ranges) |
 | `files.tar.gz` | Uploaded server banners (`uploads/`), the TLS certificate (`certbot/conf/`), `updater.conf` and `versions.env`. Holds the certificate's private key. **Treat as secret.** |
+| `loginserver-data.tar.gz` | The loginserver data volume: opcode files for live, ToB, EQL and older clients, and schema files |
 | `crontab` | The old host's crontab (nightly backup and housekeeping) |
 | `VERSION` | Release tag and image digests that were running when the backup was taken |
 | `restore.sh` | Automates the steps below |
@@ -38,3 +39,7 @@ gunzip -c eqemu_login.sql.gz | docker exec -i eqemu-mariadb sh -c 'MYSQL_PWD="$M
 ```
 
 The dump contains `CREATE DATABASE` / `USE`, so it restores into the database name it came from. It replaces the tables it contains.
+
+## Prometheus history
+
+Prometheus metrics are kept in a separate archive, `prometheus-backup-<date>_0300.7z`, made by the 03:30 UTC run and stored in `daily/` and `weekly/` next to the main archives. Open it with the same passphrase and put its `prometheus-data.tar` next to `restore.sh` (or leave its `prometheus-backup-*` folder there); `restore.sh` loads it into the Prometheus volume before starting the stack. Without it Prometheus starts with no history.
