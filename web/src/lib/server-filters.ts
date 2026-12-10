@@ -9,7 +9,7 @@
 import { CLIENT_ORDER, type ClientId } from "./client-probe/labels";
 
 /** Chips always shown; other clients get a chip only when some world supports them. */
-export const PRIMARY_CLIENTS: ClientId[] = ["titanium", "rof2", "tob", "eql"];
+export const PRIMARY_CLIENTS: ClientId[] = ["titanium", "rof2", "tob"];
 
 /** The fields filtering needs, so this module doesn't pull in the DB layer. */
 export interface FilterableServer {
