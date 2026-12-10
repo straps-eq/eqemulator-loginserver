@@ -82,35 +82,6 @@ export function parsePatchOpcodes(text: string | undefined): ClientOpcodes {
   return op;
 }
 
-/**
- * World-side opcodes of the EQL patch, Nov 10 build (utils/patches/patch_EQL.conf
- * on the eql branch; worlds log "Registered patch [EQL]"). OP_ApproveWorld is unused,
- * and OP_GuildsList isn't mapped by the world yet, so the probe doesn't wait
- * for either. CLIENT_PROBE_EQL_OPCODES overrides these if a build changes them.
- */
-const EQL_WORLD_OPCODES = [
-  "OP_SendLoginInfo=0x21b1",
-  "OP_LogServer=0x2b52",
-  "OP_EnterWorld=0x5566",
-  "OP_PostEnterWorld=0x46e7",
-  "OP_ExpansionInfo=0x0f2f",
-  "OP_SendMaxCharacters=0x3ce4",
-  "OP_SendMembership=0x4050",
-  "OP_SendMembershipDetails=0x150b",
-  "OP_SendCharInfo=0x01de",
-].join(",");
-
-/** EverQuest Legends, probed with the world opcodes above. */
-function eqlClient(opcodes: string | undefined): ClientDef {
-  return {
-    id: "eql",
-    label: CLIENT_LABELS.eql,
-    serverName: "EQL",
-    loginInfoSize: LOGIN_INFO_SIZE,
-    opcodes: parsePatchOpcodes(opcodes),
-  };
-}
-
 export const CLIENTS: ClientDef[] = [
   {
     id: "titanium",
@@ -247,7 +218,6 @@ export const CLIENTS: ClientDef[] = [
       sendCharInfo: 0x5d1a,
     },
   },
-  eqlClient(process.env.CLIENT_PROBE_EQL_OPCODES || EQL_WORLD_OPCODES),
 ];
 
 export const CLIENT_IDS: ClientId[] = CLIENTS.map((c) => c.id);

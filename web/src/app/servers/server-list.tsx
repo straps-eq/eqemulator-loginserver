@@ -30,7 +30,7 @@ function clientName(c: ClientId): string {
 }
 
 /** Clients whose filter chip gets a gold star. */
-const STARRED: ClientId[] = ["tob", "eql"];
+const STARRED: ClientId[] = ["tob"];
 
 export function ServerList({ initial }: { initial: ServerData[] }) {
   const [servers, setServers] = useState<ServerData[]>(initial);

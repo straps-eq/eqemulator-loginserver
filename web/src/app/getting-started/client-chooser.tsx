@@ -39,20 +39,6 @@ const OPTIONS: ClientOption[] = [
     ),
   },
   {
-    id: "eql",
-    name: "EQ Legends",
-    clients: "EQ Legends (EQL)",
-    port: 15902,
-    badge: "New",
-    note: "For players using the EQ Legends client.",
-    warning: (
-      <>
-        EQ Legends players only see worlds that support EQL, so your list may be short (or empty)
-        while servers add it. Check with your server before switching clients.
-      </>
-    ),
-  },
-  {
     id: "titanium",
     name: "Titanium",
     clients: "Titanium",
