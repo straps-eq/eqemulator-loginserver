@@ -49,12 +49,10 @@ services:
       - "5999:5999/udp"
       - "15900:15900/udp"
       - "15901:15901/udp"
-      - "15902:15902/udp"
       - "5998:5998/tcp"
       - "5999:5999/tcp"
       - "15900:15900/tcp"
       - "15901:15901/tcp"
-      - "15902:15902/tcp"
     networks:
       - internal
 
@@ -93,8 +91,6 @@ services:
       - CLIENT_PROBE_INTERVAL_HOURS=${CLIENT_PROBE_INTERVAL_HOURS:-}
       - CLIENT_PROBE_CLIENTS=${CLIENT_PROBE_CLIENTS:-}
       - CLIENT_PROBE_CONCURRENCY=${CLIENT_PROBE_CONCURRENCY:-}
-      # Override the built-in EQL world opcodes (patch_EQL.conf names), only if a build changes them
-      - CLIENT_PROBE_EQL_OPCODES=${CLIENT_PROBE_EQL_OPCODES:-}
       - REDIS_URL=redis://redis:6379
       - UPGRADE_AGENT_TOKEN=${UPGRADE_AGENT_TOKEN}
     volumes:

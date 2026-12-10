@@ -25,12 +25,11 @@ type ServerData = PublicServer;
 /** Full client name for captions; ToB is introduced by its full name. */
 function clientName(c: ClientId): string {
   if (c === "tob") return "The Outer Brood (ToB)";
-  if (c === "eql") return "the EverQuest Legends client (EQL)";
   return `${CLIENT_TITLES[c]} (${CLIENT_LABELS[c]})`;
 }
 
 /** Clients whose filter chip gets a gold star. */
-const STARRED: ClientId[] = ["tob", "eql"];
+const STARRED: ClientId[] = ["tob"];
 
 export function ServerList({ initial }: { initial: ServerData[] }) {
   const [servers, setServers] = useState<ServerData[]>(initial);

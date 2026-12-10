@@ -47,70 +47,6 @@ export interface ClientDef {
 
 export const LOGIN_INFO_SIZE = 464;
 
-/** patch_<client>.conf names for the opcodes the probe uses. */
-const PATCH_NAMES: Record<keyof ClientOpcodes, string> = {
-  sendLoginInfo: "OP_SendLoginInfo",
-  guildsList: "OP_GuildsList",
-  logServer: "OP_LogServer",
-  approveWorld: "OP_ApproveWorld",
-  enterWorld: "OP_EnterWorld",
-  postEnterWorld: "OP_PostEnterWorld",
-  expansionInfo: "OP_ExpansionInfo",
-  sendMaxCharacters: "OP_SendMaxCharacters",
-  sendMembership: "OP_SendMembership",
-  sendMembershipDetails: "OP_SendMembershipDetails",
-  sendCharInfo: "OP_SendCharInfo",
-};
-
-/**
- * Opcodes in patch file form, "OP_SendLoginInfo=0x1234,OP_LogServer=0x...",
- * separated by commas, spaces or new lines. Unknown names and bad values are
- * ignored; anything not given stays 0 (not sent / not known).
- */
-export function parsePatchOpcodes(text: string | undefined): ClientOpcodes {
-  const op: ClientOpcodes = {
-    sendLoginInfo: 0, guildsList: 0, logServer: 0, approveWorld: 0, enterWorld: 0, postEnterWorld: 0,
-    expansionInfo: 0, sendMaxCharacters: 0, sendMembership: 0, sendMembershipDetails: 0, sendCharInfo: 0,
-  };
-  const byName = new Map(Object.entries(PATCH_NAMES).map(([k, n]) => [n.toLowerCase(), k as keyof ClientOpcodes]));
-  for (const part of (text || "").split(/[\s,;]+/)) {
-    const m = /^(OP_\w+)=(0x[0-9a-f]{1,4})$/i.exec(part.trim());
-    if (!m) continue;
-    const key = byName.get(m[1].toLowerCase());
-    if (key) op[key] = parseInt(m[2], 16);
-  }
-  return op;
-}
-
-/**
- * World-side opcodes of the EQL patch, Nov 10 build (utils/patches/patch_EQL.conf
- * on the eql branch; worlds log "Registered patch [EQL]"). OP_ApproveWorld is unused,
- * and OP_GuildsList isn't mapped by the world yet, so the probe doesn't wait
- * for either. CLIENT_PROBE_EQL_OPCODES overrides these if a build changes them.
- */
-const EQL_WORLD_OPCODES = [
-  "OP_SendLoginInfo=0x21b1",
-  "OP_LogServer=0x2b52",
-  "OP_EnterWorld=0x5566",
-  "OP_PostEnterWorld=0x46e7",
-  "OP_ExpansionInfo=0x0f2f",
-  "OP_SendMaxCharacters=0x3ce4",
-  "OP_SendMembership=0x4050",
-  "OP_SendMembershipDetails=0x150b",
-  "OP_SendCharInfo=0x01de",
-].join(",");
-
-/** EverQuest Legends, probed with the world opcodes above. */
-function eqlClient(opcodes: string | undefined): ClientDef {
-  return {
-    id: "eql",
-    label: CLIENT_LABELS.eql,
-    serverName: "EQL",
-    loginInfoSize: LOGIN_INFO_SIZE,
-    opcodes: parsePatchOpcodes(opcodes),
-  };
-}
-
 export const CLIENTS: ClientDef[] = [
   {
     id: "titanium",
@@ -247,7 +183,6 @@ export const CLIENTS: ClientDef[] = [
       sendCharInfo: 0x5d1a,
     },
   },
-  eqlClient(process.env.CLIENT_PROBE_EQL_OPCODES || EQL_WORLD_OPCODES),
 ];
 
 export const CLIENT_IDS: ClientId[] = CLIENTS.map((c) => c.id);

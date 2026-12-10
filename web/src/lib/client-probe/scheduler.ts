@@ -53,7 +53,7 @@ export function startClientProbeScheduler(): void {
       if (!enabled || runner.getProbeState().running) return;
       const { getAllProbeRows } = await import("./store");
       // A world counts as probed once it has a result for every probed client,
-      // so adding a client (like EQL) also gets every world tested for it.
+      // so adding a client also gets every world tested for it.
       const wanted = runner.probeClients().map((c) => c.id as string);
       const have = new Map<number, Set<string>>();
       for (const r of await getAllProbeRows()) {

@@ -1,5 +1,10 @@
 # EverQuest Legends (EQL) client
 
+> **Retired (December 2026).** eqemulator.dev no longer accepts the EQL client: port 15902 is off and no
+> longer published, and the website and client probe don't cover it. The loginserver code below still
+> ships, switched off, so a node could turn it back on. It would also need the port published and the
+> client probe's EQL support restored, which decides the worlds EQL players see.
+
 The loginserver can accept the EverQuest Legends client (eqgame.exe built Oct 12 2026, the same code line as the ToB #630 client) on its own port, **15902** (UDP, TCP also published). It is off by default. Titanium (5998), SoD/UF/RoF/RoF2 (5999), ToB (15900) and the live client (15901) are not affected.
 
 ## Login protocol

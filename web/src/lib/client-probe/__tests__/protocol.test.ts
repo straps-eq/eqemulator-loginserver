@@ -26,7 +26,7 @@ import {
   xorDecode,
   xorEncode,
 } from "../protocol";
-import { CLIENTS, LOGIN_INFO_SIZE, encodeLoginInfo, getClient, isProbeable, parsePatchOpcodes } from "../clients";
+import { CLIENTS, LOGIN_INFO_SIZE, encodeLoginInfo, getClient, isProbeable } from "../clients";
 import { classifyProbe, ProbeObservation } from "../classify";
 
 const session = (over: Partial<SessionParams> = {}): SessionParams => ({
@@ -209,24 +209,6 @@ test("each client has a distinct login opcode", () => {
   assert.equal(new Set(ops).size, ops.length);
   assert.equal(getClient("rof2")!.opcodes.sendLoginInfo, 0x7a09);
   assert.equal(getClient("tob")!.opcodes.sendLoginInfo, 0x722a);
-});
-
-test("EQL world opcodes come from patch file form and stay off until set", () => {
-  const eql = getClient("eql")!;
-  assert.equal(eql.serverName, "EQL");
-  assert.equal(isProbeable(eql), true);
-  assert.equal(eql.opcodes.sendLoginInfo, 0x21b1);
-  assert.equal(eql.opcodes.sendCharInfo, 0x01de);
-  assert.equal(eql.opcodes.guildsList, 0);
-
-  const op = parsePatchOpcodes("OP_SendLoginInfo=0x1a2b, OP_SendCharInfo=0x0c0d\nop_logserver=0x00ff OP_Bogus=0x1 OP_EnterWorld=zz");
-  assert.equal(op.sendLoginInfo, 0x1a2b);
-  assert.equal(op.sendCharInfo, 0x0c0d);
-  assert.equal(op.logServer, 0x00ff);
-  assert.equal(op.enterWorld, 0);
-  assert.equal(op.guildsList, 0);
-  assert.equal(isProbeable({ ...eql, opcodes: op }), true);
-  assert.equal(isProbeable({ ...eql, opcodes: parsePatchOpcodes("") }), false);
 });
 
 test("classification", () => {
