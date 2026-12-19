@@ -1049,6 +1049,12 @@ give each world to B together with its profile, in one transaction, on the
 node the world was registered on (its origin; the other node follows at its
 next sync). The profile keeps its id, text, banner and any claim:
 
+First check that the operator can still edit every profile afterwards: the
+account page edits one profile per world server account. Run the query of
+check 5 in "Worlds without an origin" for B as it will be after the move
+(B's profiles plus the moved one); if the moved profile or B's own would no
+longer be the first row, do not combine the accounts, and keep A. Otherwise:
+
 ```sql
 START TRANSACTION;
 UPDATE login_world_servers SET login_server_admin_id = <B> WHERE id = <world id> AND login_server_admin_id = <A>;
@@ -1058,14 +1064,10 @@ UPDATE server_profiles SET login_server_admin_id = <B> WHERE world_server_id = <
 COMMIT;
 ```
 
-Before that transaction, check that the operator can still edit every
-profile afterwards: the account page edits one profile per world server
-account. Run the query of check 5 in "Worlds without an origin" for B as it
-will be after the move (B's profiles plus the moved one); if the moved
-profile or B's own would no longer be the first row, do not combine the
-accounts, and keep A. After the next sync, open the account page as the
-operator on both sites and check each affected profile can be edited. Only
-then delete A on the account page.
+After the next sync, open the account page as the operator on the site of
+each world's origin node (a copy on the other site refuses edits by design)
+and check each affected profile can be edited. Only then delete A on the
+account page.
 
 To move a link to an operator's other website account, do it on every node
 that has the link, with that node's own ids: the sync keeps a link whose
