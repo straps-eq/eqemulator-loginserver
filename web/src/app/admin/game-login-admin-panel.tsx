@@ -24,7 +24,7 @@ interface Invite {
 interface PanelData {
   settings: Settings;
   upstreamLogin: "on" | "off";
-  sitePasswords?: { ready: boolean; waitingOn: string[] };
+  sitePasswords?: { ready: boolean; waitingOn: string[]; notHeardFrom?: string[] };
   isPrimaryNode: boolean;
   maxLimit: number;
   accountsWithAccess: number;
@@ -213,9 +213,24 @@ export function GameLoginAdminPanel() {
         )}
         {data.sitePasswords && !data.sitePasswords.ready && (
           <p className="text-sm text-amber-300" role="status">
-            A password can&apos;t be set on this site yet for a login that came from login.eqemulator.net. Waiting for an
-            update of: {data.sitePasswords.waitingOn.join(", ")}. An older login server would put the eqemulator.net
-            password back. Game logins made on this site are not affected.
+            A password can&apos;t be set on this site right now for a login that came from login.eqemulator.net.{" "}
+            {(() => {
+              const quiet = data.sitePasswords.notHeardFrom ?? [];
+              const outdated = data.sitePasswords.waitingOn.filter((n) => !quiet.includes(n));
+              return (
+                <>
+                  {outdated.length > 0 && <>Waiting for an update of: {outdated.join(", ")}. </>}
+                  {quiet.length > 0 && (
+                    <>
+                      No report in the last few minutes from: {quiet.join(", ")}. If a node is gone for good, change it
+                      to mesh or remove it under Federation.{" "}
+                    </>
+                  )}
+                </>
+              );
+            })()}
+            An older login server would put the eqemulator.net password back, so every official node has to say what
+            it runs. Game logins made on this site are not affected.
           </p>
         )}
         {!locked && !confirmUpstream && (

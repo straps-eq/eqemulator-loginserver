@@ -8,6 +8,7 @@ import {
   createBlock,
   isOwnSource,
   mayAskUpstream,
+  READINESS_MAX_AGE_SECONDS,
   sitePasswordReadiness,
   gameLoginNameError,
   gameLoginPasswordError,
@@ -156,17 +157,46 @@ test("a name and password go upstream only when no login here owns that password
 });
 
 test("a site password for an upstream login waits for every login server", () => {
-  assert.deepEqual(sitePasswordReadiness(true, []), { ready: true, waitingOn: [] });
-  assert.deepEqual(sitePasswordReadiness(true, [{ name: "node2", protocol: 3 }]), { ready: true, waitingOn: [] });
-  assert.deepEqual(sitePasswordReadiness(true, [{ name: "node2", protocol: 4 }]), { ready: true, waitingOn: [] });
+  const ok = { ready: true, waitingOn: [], notHeardFrom: [] };
+  const node = (protocol: number | null, reportedSecondsAgo: number | null = 20, name = "node2") =>
+    ({ name, protocol, reportedSecondsAgo });
+  assert.deepEqual(sitePasswordReadiness(true, []), ok);
+  assert.deepEqual(sitePasswordReadiness(true, [node(3)]), ok);
+  assert.deepEqual(sitePasswordReadiness(true, [node(4)]), ok);
   // This node's own loginserver is older than its website (the minutes of an upgrade, or a rollback).
-  assert.deepEqual(sitePasswordReadiness(false, []), { ready: false, waitingOn: ["the login server of this node"] });
-  // A standby on an older release, or one that has never reported.
-  assert.deepEqual(sitePasswordReadiness(true, [{ name: "node2", protocol: 2 }]), { ready: false, waitingOn: ["node2"] });
-  assert.deepEqual(sitePasswordReadiness(true, [{ name: "node2", protocol: null }]), { ready: false, waitingOn: ["node2"] });
+  assert.deepEqual(sitePasswordReadiness(false, []), {
+    ready: false, waitingOn: ["the login server of this node"], notHeardFrom: [],
+  });
+  // A standby on an older release, or one that reported no protocol.
+  assert.deepEqual(sitePasswordReadiness(true, [node(2)]), { ready: false, waitingOn: ["node2"], notHeardFrom: [] });
+  assert.deepEqual(sitePasswordReadiness(true, [node(null)]), { ready: false, waitingOn: ["node2"], notHeardFrom: [] });
   assert.deepEqual(
-    sitePasswordReadiness(false, [{ name: "node2", protocol: 3 }, { name: "node3", protocol: NaN }]),
-    { ready: false, waitingOn: ["the login server of this node", "node3"] }
+    sitePasswordReadiness(false, [node(3), node(NaN, 20, "node3")]),
+    { ready: false, waitingOn: ["the login server of this node", "node3"], notHeardFrom: [] }
+  );
+});
+
+test("what a standby reported counts for a few minutes only", () => {
+  const node = (reportedSecondsAgo: number | null, protocol: number | null = 3) =>
+    ({ name: "node2", protocol, reportedSecondsAgo });
+  const quiet = { ready: false, waitingOn: ["node2"], notHeardFrom: ["node2"] };
+  assert.equal(sitePasswordReadiness(true, [node(0)]).ready, true);
+  assert.equal(sitePasswordReadiness(true, [node(READINESS_MAX_AGE_SECONDS)]).ready, true);
+  // Ready yesterday says nothing about today.
+  assert.deepEqual(sitePasswordReadiness(true, [node(READINESS_MAX_AGE_SECONDS + 1)]), quiet);
+  assert.deepEqual(sitePasswordReadiness(true, [node(86400)]), quiet);
+  // Never reported at all.
+  assert.deepEqual(sitePasswordReadiness(true, [node(null)]), quiet);
+  assert.deepEqual(sitePasswordReadiness(true, [node(NaN)]), quiet);
+  // A report dated well into the future is not trusted either; a little clock drift is.
+  assert.deepEqual(sitePasswordReadiness(true, [node(-3600)]), quiet);
+  assert.equal(sitePasswordReadiness(true, [node(-5)]).ready, true);
+  // Quiet and outdated is reported as quiet: what it runs now is not known.
+  assert.deepEqual(sitePasswordReadiness(true, [node(600, 2)]), quiet);
+  // One quiet node holds everything back, however many are fine.
+  assert.equal(
+    sitePasswordReadiness(true, [{ name: "node3", protocol: 3, reportedSecondsAgo: 10 }, node(600)]).ready,
+    false
   );
 });
 

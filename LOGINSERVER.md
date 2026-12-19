@@ -272,8 +272,8 @@ Signature payload = timestamp + method + path + body
 | POST | `/v1/account/create/external` | Write token | Create an LSPX account with external ID |
 | POST | `/v1/account/credentials/validate/local` | Read token | Validate local account credentials |
 | POST | `/v1/account/credentials/validate/external` | Read token | Validate credentials against eqemulator.net |
-| POST | `/v1/account/credentials/update/local` | Write token | Update local account password hash |
-| POST | `/v1/account/credentials/update/external` | Write token | Update LSPX account password hash |
+| POST | `/v1/account/credentials/update/local` | Write token | Update a `local` account's password hash. Refused for a password set on the website |
+| POST | `/v1/account/credentials/update/external` | Write token | Always refused (400). The password of a login from login.eqemulator.net is checked there, or set by its owner on the website |
 | POST | `/v1/federation/auth_client` | Write token | Queue a ClientAuth packet for a world server |
 | GET | `/v1/own_accounts` | Read token | Says whether this loginserver keeps passwords set on the website (`revision`, `own_source`, `managed_passwords`) |
 | GET | `/probes/healthcheck` | None | Health check (exits process if DB is unreachable) |

@@ -20,8 +20,13 @@ What this patch does:
       - the switch is on. The website keeps it in platform_config
         (upstream_login = on | off, missing means on). It is read at most
         every 15 seconds, so turning it off needs no restart. Until it has
-        been read once, nothing is asked upstream. (A database the website
-        has not migrated yet, where the setting cannot exist, counts as on.)
+        been read once, nothing is asked upstream. Once it has been read,
+        its last answer stands while the database cannot be asked: no error
+        turns a switch that was off back on. (A database the website has not
+        migrated at all, with neither the setting's table readable nor the
+        password_managed column there, counts as on. A database that has the
+        column but will not let this server read the setting does not: the
+        switch counts as not read there.)
       - it has not gone silent. After 3 checks in a row without a login
         reply (timeout, no DNS, or a dropped connection) the server stops
         asking for 2 minutes, then lets exactly one check through; each
@@ -29,9 +34,15 @@ What this patch does:
         kind (accepted or refused) clears it. While it waits, a login that
         would have needed login.eqemulator.net is refused at once instead
         of holding every other player up for 1.5 seconds,
-      - no more than 4 checks are under way, which is what the worker
-        threads take at once, so a check never waits in line behind others.
+      - no more than 3 checks are under way. The 4 worker threads take
+        them at once, so a check never waits in line behind others, and one
+        thread is always free for the health check, which runs on the same
+        threads.
     The web API check used by the website's claim form follows the same rules.
+
+    A check is counted out again however it ends, an exception included, and
+    a reply from login.eqemulator.net that is too short or cannot be read is
+    treated as no answer instead of being read past its end.
 
   * A password set on the website (login_accounts.password_managed = 1) is
     the only password of that login. It is never checked against, or replaced
@@ -48,6 +59,14 @@ What this patch does:
     does not manage it). When that write changes nothing the login is
     refused. The old code wrote the row as it had read it, which could undo
     a password set on the website while the login was in flight.
+
+    Every such write goes through one function (SaveCheckedPassword), which
+    never touches a login made on the website or a password set there: the
+    password learned from login.eqemulator.net, the replacement of an
+    old-style hash at login, and the password update of the web API and the
+    command line. POST /v1/account/credentials/update/external, which gave a
+    login from login.eqemulator.net any password the caller sent, now
+    refuses every request.
 
     The account update a trusted world may send for a "local" login follows
     the same rule.
@@ -71,6 +90,10 @@ Log lines the watchdog in scripts/upgrade-agent.js reads are unchanged. New:
   LSPX | Upstream answering again
   LSPX | Not asking upstream for [name] reason [switched off | switch not read yet | paused | one check after the pause is under way | busy | password set on the website]
   LSPX | Login refused for [name] upstream account id [N] is not the saved id [M]
+  LSPX | Upstream switch could not be read, it stays [on|off]
+  LSPX | Upstream switch cannot be read (...), not asking upstream until it can
+  LSPX | Upstream sent a login reply of [N] bytes, not an answer
+  LSPX | Upstream check for [name] failed [reason]
 
 The web API gets GET /v1/own_accounts, which says what this build does. The
 website reads it before it sets a password on an "eqemu" login.
@@ -275,14 +298,20 @@ inline bool ConfirmNoLogin(const std::string &username, const std::string &sourc
 	return row[0] && std::atoi(row[0]) == 0;
 }
 
-// login.eqemulator.net accepted this password for a saved "eqemu" login whose
-// saved hash did not match: keep the new hash. One statement, and it changes
-// the row only while it is still the row that was checked: same login, same
-// old hash, and no password set on the website in the meantime. Returns an
-// empty login when nothing was written; the caller refuses the login then.
-inline LoginAccountsRepository::LoginAccounts SaveUpstreamPassword(
+// The one way this server replaces a stored password by itself: with a
+// password that has just been checked (by login.eqemulator.net, against an
+// older kind of hash of the same password, or by whoever holds a write token
+// for the web API or runs the command line). One statement, and it changes
+// the row only while it is still the row that was read: same login, same old
+// hash. It never changes a login made on the website or a password set
+// there, whether that was so when the row was read or happened since. When
+// the database cannot say whether a password was set on the website, nothing
+// is written. `only_source` narrows it to logins of one source. Returns an
+// empty login when nothing was written.
+inline LoginAccountsRepository::LoginAccounts SaveCheckedPassword(
 	LoginAccountsRepository::LoginAccounts a,
-	const std::string &password
+	const std::string &password,
+	const std::string &only_source = ""
 )
 {
 	const auto column = ManagedColumn();
@@ -298,11 +327,13 @@ inline LoginAccountsRepository::LoginAccounts SaveUpstreamPassword(
 	auto r = database.QueryDatabase(
 		fmt::format(
 			"UPDATE login_accounts SET account_password = '{}', updated_at = NOW() "
-			"WHERE id = {} AND account_name = '{}' AND source_loginserver = 'eqemu' AND account_password = '{}'{}",
+			"WHERE id = {} AND account_name = '{}' AND account_password = '{}' AND source_loginserver <> '{}'{}{}",
 			Strings::Escape(e.password),
 			a.id,
 			Strings::Escape(a.account_name),
 			Strings::Escape(a.account_password),
+			Strings::Escape(Source()),
+			only_source.empty() ? "" : fmt::format(" AND source_loginserver = '{}'", Strings::Escape(only_source)),
 			column == Column::Present ? " AND password_managed = 0" : ""
 		)
 	);
@@ -313,6 +344,17 @@ inline LoginAccountsRepository::LoginAccounts SaveUpstreamPassword(
 	a.account_password = e.password;
 
 	return a;
+}
+
+// login.eqemulator.net accepted this password for a saved "eqemu" login whose
+// saved hash did not match: keep the new hash, under the rules above. The
+// caller refuses the login when nothing was written.
+inline LoginAccountsRepository::LoginAccounts SaveUpstreamPassword(
+	LoginAccountsRepository::LoginAccounts a,
+	const std::string &password
+)
+{
+	return SaveCheckedPassword(a, password, "eqemu");
 }
 
 // A trusted world may update a "local" login it shares with this server
@@ -359,13 +401,17 @@ constexpr int64_t LONGEST_PAUSE   = 1800;
 constexpr int64_t SWITCH_REFRESH  = 15;
 constexpr int64_t SWITCH_UNREAD   = 2;    // look again this soon while it has never been read
 constexpr int64_t SWITCH_NO_TABLE = 60;
-constexpr int     MOST_AT_ONCE    = 4;    // worker threads of the task runner
+// The task runner has 4 worker threads, and the health check runs on it too:
+// one of them is always left for it.
+constexpr int     MOST_AT_ONCE    = 3;
 
 struct State {
 	std::mutex mutex;
 	bool       switched_on    = true;
-	bool       switch_known   = false;  // the database has answered at least once
+	bool       switch_known   = false;  // there is a value to go by
+	bool       switch_read    = false;  // and it is what the table itself last said
 	bool       switch_tried   = false;
+	std::string switch_note;            // the last thing logged about a failed read
 	int64_t    switch_next_at = 0;
 	int        silent_in_row  = 0;
 	int64_t    pause_seconds  = 0;
@@ -381,8 +427,18 @@ inline State &Get()
 }
 
 // The website keeps the switch in platform_config (upstream_login = on | off).
-// No row means on. A value read earlier stands while the database cannot
-// answer; before the first answer the switch counts as off.
+// No row means on.
+//
+// Once the table has answered, its last answer stands until it answers
+// again: no error of any kind turns a switch that was read as off back on.
+// Before the first answer the switch counts as off. There is one exception,
+// and it needs both halves every time it is used: the table cannot be read
+// because it is not there or this server may not read it (1146, 1142), and
+// login_accounts has no password_managed column either. That is a database
+// the website's migrations have not reached at all, where nobody can have
+// turned the switch off, so it is on, as it was before this patch. A missing
+// right on a database that has been migrated is not that: the switch may well
+// be off there, and it counts as not read.
 inline bool SwitchedOn()
 {
 	auto &s = Get();
@@ -398,38 +454,48 @@ inline bool SwitchedOn()
 		"SELECT config_value FROM platform_config WHERE config_key = 'upstream_login' LIMIT 1"
 	);
 	if (!r.Success()) {
-		// 1142: no SELECT on the table, 1146: no such table. The website's
-		// migration has not run on this database, so nobody can have turned
-		// the switch off there: it is on, as it was before this patch.
-		if (r.ErrorNumber() == 1142 || r.ErrorNumber() == 1146) {
-			if (!s.switch_known || !s.switched_on) {
-				LogInfo("LSPX | Upstream switch has no setting to read (website not migrated yet), it is [on]");
-			}
+		const bool no_table = r.ErrorNumber() == 1142 || r.ErrorNumber() == 1146;
+
+		std::string note;
+		if (s.switch_read) {
+			// What the table last said stands.
+			note             = fmt::format("could not be read, it stays [{}]", s.switched_on ? "on" : "off");
+			s.switch_next_at = now + SWITCH_REFRESH;
+		}
+		else if (no_table && OwnAccounts::ManagedColumn() == OwnAccounts::Column::Absent) {
+			note             = "has no setting to read (website not migrated yet), it is [on]";
 			s.switch_known   = true;
 			s.switched_on    = true;
 			s.switch_next_at = now + SWITCH_NO_TABLE;
-			return true;
 		}
-
-		if (!s.switch_known) {
-			LogWarning("LSPX | Upstream switch could not be read, not asking upstream until it can");
+		else {
+			note = no_table
+				? "cannot be read (this server's database user has no SELECT on platform_config, see migration 017), not asking upstream until it can"
+				: "could not be read, not asking upstream until it can";
+			s.switch_known   = false;
+			s.switch_next_at = now + SWITCH_UNREAD;
 		}
-		s.switch_next_at = now + (s.switch_known ? SWITCH_REFRESH : SWITCH_UNREAD);
+		if (note != s.switch_note) {
+			LogWarning("LSPX | Upstream switch {}", note);
+			s.switch_note = note;
+		}
 
 		return s.switch_known && s.switched_on;
 	}
 	s.switch_next_at = now + SWITCH_REFRESH;
+	s.switch_note.clear();
 
 	bool on = true;
 	if (r.RowCount() > 0) {
 		auto row = r.begin();
 		on = !(row[0] && std::string(row[0]) == "off");
 	}
-	if (on != s.switched_on) {
+	if (!s.switch_read || on != s.switched_on) {
 		LogInfo("LSPX | Upstream switched [{}]", on ? "on" : "off");
 	}
 	s.switched_on  = on;
 	s.switch_known = true;
+	s.switch_read  = true;
 
 	return on;
 }
@@ -500,7 +566,7 @@ inline bool MayAsk(const std::string &username)
 }
 
 // The start of a check that is really sent. True means go, and Report() must
-// follow exactly once.
+// follow exactly once: the caller makes an Attempt right away, which does that.
 inline bool Begin(const std::string &username)
 {
 	const std::string why = Refusal(true);
@@ -559,6 +625,29 @@ inline void Report(bool answered)
 		s.silent_in_row
 	);
 }
+
+// One check that passed Begin(). Report() follows exactly once, when the
+// check is over, however it ends: a normal return, an early one, or an
+// exception on the way. Without it a check that ended badly stayed counted
+// as under way for good, and a few of those stopped every later check.
+class Attempt {
+public:
+	Attempt() = default;
+	Attempt(const Attempt &) = delete;
+	Attempt &operator=(const Attempt &) = delete;
+
+	~Attempt()
+	{
+		try {
+			Report(answered);
+		}
+		catch (...) {
+		}
+	}
+
+	// upstream sent a login reply that could be read, whatever it said
+	bool answered = false;
+};
 
 // May a wrong password for this saved "eqemu" login be checked upstream?
 inline bool MayCheckPassword(uint32_t account_id, const std::string &username)
@@ -688,6 +777,31 @@ s = insert_before(
     f"{f} upstream account creation",
 )
 
+# An old kind of hash matched and is replaced by a current one. That write
+# said nothing when it changed no row (the login got another password while
+# this one was being checked), and the login went through all the same.
+s = replace_once(
+    s,
+    "\t\tLoginAccountsRepository::UpdateAccountPassword(database, a, c.password);\n"
+    "\n"
+    "\t\treturn true;\n",
+    "\t\t// Only while the row is still the one that was checked, and never over\n"
+    "\t\t// a password set on the website. If nothing was written, the login is\n"
+    "\t\t// not the one this password was checked against any more.\n"
+    "\t\tif (!OwnAccounts::SaveCheckedPassword(a, c.password).id) {\n"
+    "\t\t\tLogWarning(\n"
+    '\t\t\t\t"Login [{}] loginserver [{}] changed while its password was being checked, login refused",\n'
+    "\t\t\t\tc.username,\n"
+    "\t\t\t\tc.source_loginserver\n"
+    "\t\t\t);\n"
+    "\n"
+    "\t\t\treturn false;\n"
+    "\t\t}\n"
+    "\n"
+    "\t\treturn true;\n",
+    f"{f} old hash upgrade",
+)
+
 # A successful login no longer writes the password back.
 s = replace_once(
     s,
@@ -723,8 +837,11 @@ body = insert_after(
     "\t\treturn 0;\n"
     "\t}\n"
     "\n"
-    "\t// set when upstream sent a login reply, whatever it said\n"
-    "\tbool upstream_answered = false;\n"
+    "\t// Begin() counted this check in. The count is given back when this\n"
+    "\t// function is left, whichever way that is.\n"
+    "\tUpstreamLogin::Attempt attempt;\n"
+    "\t// set when upstream sent a login reply that could be read, whatever it said\n"
+    "\tbool &upstream_answered = attempt.answered;\n"
     "\n",
     f"{f} gate",
 )
@@ -737,7 +854,12 @@ body = replace_once(
     body,
     "\t\t\tbool   running = true;\n\t\t\tuint32 ret     = 0;\n",
     "\t\t\tbool   running = true;\n\t\t\tuint32 ret     = 0;\n"
-    "\t\t\tauto   attempt_alive = std::make_shared<bool>(true);\n",
+    "\t\t\tauto   attempt_alive = std::make_shared<bool>(true);\n"
+    "\t\t\t// cleared when this check is over, however it ends\n"
+    "\t\t\tstruct AttemptOver {\n"
+    "\t\t\t\tstd::shared_ptr<bool> alive;\n"
+    "\t\t\t\t~AttemptOver() { *alive = false; }\n"
+    "\t\t\t} attempt_over{attempt_alive};\n",
     f"{f} attempt flag",
 )
 body = replace_once(
@@ -762,11 +884,61 @@ body = replace_once(
     "\t\t\t\t\t\tmgr.Connect(addr, port);\n",
     f"{f} name lookup",
 )
+# What login.eqemulator.net sends is read with care: a reply too short to
+# hold an answer used to be read past its end, and anything thrown while a
+# packet is handled stays inside the handler instead of leaving through the
+# event loop.
 body = replace_once(
     body,
-    "\t\t\treturn ret;\n",
-    "\t\t\t*attempt_alive = false;\n\n\t\t\treturn ret;\n",
-    f"{f} attempt over",
+    "\t\t\t\t[&](std::shared_ptr<EQ::Net::ReliableStreamConnection> conn, const EQ::Net::Packet &p) {\n"
+    "\t\t\t\t\tauto opcode = p.GetUInt16(0);\n"
+    "\t\t\t\t\tswitch (opcode) {\n",
+    "\t\t\t\t[&](std::shared_ptr<EQ::Net::ReliableStreamConnection> conn, const EQ::Net::Packet &p) {\n"
+    "\t\t\t\t\ttry {\n"
+    "\t\t\t\t\tauto opcode = p.GetUInt16(0);\n"
+    "\t\t\t\t\tswitch (opcode) {\n",
+    f"{f} packet handler start",
+)
+body = replace_once(
+    body,
+    "\t\t\t\t\t\tcase 0x0018: {\n"
+    "\t\t\t\t\t\t\tauto encrypt_size = p.Length() - 12;\n",
+    "\t\t\t\t\t\tcase 0x0018: {\n"
+    "\t\t\t\t\t\t\t// 12 bytes of header, then at least two cipher blocks: the\n"
+    "\t\t\t\t\t\t\t// account id sits at offset 8 of what they hold.\n"
+    "\t\t\t\t\t\t\tif (p.Length() < 12 + 16) {\n"
+    '\t\t\t\t\t\t\t\tLogWarning("LSPX | Upstream sent a login reply of [{}] bytes, not an answer", p.Length());\n'
+    "\t\t\t\t\t\t\t\tret     = 0;\n"
+    "\t\t\t\t\t\t\t\trunning = false;\n"
+    "\t\t\t\t\t\t\t\tbreak;\n"
+    "\t\t\t\t\t\t\t}\n"
+    "\n"
+    "\t\t\t\t\t\t\tauto encrypt_size = p.Length() - 12;\n",
+    f"{f} reply length",
+)
+body = replace_once(
+    body,
+    "\t\t\t\t\t\t\tbreak;\n"
+    "\t\t\t\t\t\t}\n"
+    "\t\t\t\t\t}\n"
+    "\t\t\t\t}\n"
+    "\t\t\t);\n"
+    "\n"
+    "\t\t\tauto s = Strings::Split(server.options.GetEQEmuLoginServerAddress(), ':');\n",
+    "\t\t\t\t\t\t\tbreak;\n"
+    "\t\t\t\t\t\t}\n"
+    "\t\t\t\t\t}\n"
+    "\t\t\t\t\t}\n"
+    "\t\t\t\t\tcatch (const std::exception &e) {\n"
+    '\t\t\t\t\t\tLogWarning("LSPX | Upstream sent something that could not be read [{}], not an answer", e.what());\n'
+    "\t\t\t\t\t\tret     = 0;\n"
+    "\t\t\t\t\t\trunning = false;\n"
+    "\t\t\t\t\t}\n"
+    "\t\t\t\t}\n"
+    "\t\t\t);\n"
+    "\n"
+    "\t\t\tauto s = Strings::Split(server.options.GetEQEmuLoginServerAddress(), ':');\n",
+    f"{f} packet handler end",
 )
 body = replace_once(
     body,
@@ -778,8 +950,20 @@ body = replace_once(
 body = replace_once(
     body,
     "\treturn res.get();\n",
-    "\tauto upstream_account_id = res.get();\n"
-    "\tUpstreamLogin::Report(upstream_answered);\n"
+    "\t// Whatever went wrong on the worker comes out here. It is not a login,\n"
+    "\t// and it does not go further up: `attempt` reports the check as over.\n"
+    "\tuint64 upstream_account_id = 0;\n"
+    "\ttry {\n"
+    "\t\tupstream_account_id = res.get();\n"
+    "\t}\n"
+    "\tcatch (const std::exception &e) {\n"
+    '\t\tLogError("LSPX | Upstream check for [{}] failed [{}]", c.username, e.what());\n'
+    "\t\tupstream_account_id = 0;\n"
+    "\t}\n"
+    "\tcatch (...) {\n"
+    '\t\tLogError("LSPX | Upstream check for [{}] failed", c.username);\n'
+    "\t\tupstream_account_id = 0;\n"
+    "\t}\n"
     "\n"
     "\treturn upstream_account_id;\n",
     f"{f} report",
@@ -787,20 +971,34 @@ body = replace_once(
 s = s[:i] + body + s[j:]
 
 # The password update of the web API and the command line said "updated"
-# whatever happened.
+# whatever happened, and wrote over any password, one set on the website
+# included.
 s = replace_once(
     s,
     "\tLoginAccountsRepository::UpdateAccountPassword(database, a, c.password);\n",
-    "\tif (!LoginAccountsRepository::UpdateAccountPassword(database, a, c.password).id) {\n"
+    "\t// A login made on the website, and any password set there, is changed on\n"
+    "\t// the website only. Said here for the log; the write below refuses the\n"
+    "\t// same by itself, in its own statement.\n"
+    "\tif (OwnAccounts::IsPasswordManaged(a.id)) {\n"
     "\t\tLogError(\n"
-    '\t\t\t"account [{}] source_loginserver [{}] password not updated, the login changed in the meantime",\n'
+    '\t\t\t"account [{}] source_loginserver [{}] password not updated, it is set on the website",\n'
+    "\t\t\tc.username,\n"
+    "\t\t\tc.source_loginserver\n"
+    "\t\t);\n"
+    "\n"
+    "\t\treturn false;\n"
+    "\t}\n"
+    "\n"
+    "\tif (!OwnAccounts::SaveCheckedPassword(a, c.password).id) {\n"
+    "\t\tLogError(\n"
+    '\t\t\t"account [{}] source_loginserver [{}] password not updated, the login changed in the meantime or its password is set on the website",\n'
     "\t\t\tc.username,\n"
     "\t\t\tc.source_loginserver\n"
     "\t\t);\n"
     "\n"
     "\t\treturn false;\n"
     "\t}\n",
-    f"{f} password update result",
+    f"{f} password update guard",
 )
 write(f, s)
 
@@ -865,6 +1063,32 @@ write(f, s)
 f = "loginserver/loginserver_webserver.cpp"
 s = read(f)
 s = insert_after(s, '#include "loginserver/login_server.h"', INCLUDE, f"{f} include")
+
+# POST /v1/account/credentials/update/external gave a login that came from
+# login.eqemulator.net whatever password the caller sent. Such a login has
+# the password that is checked there, or the one its owner set on the
+# website; this server changes neither on request. The route stays, so a
+# caller gets an answer, and the answer is no.
+route = (
+    '\t\t\t"/v1/account/credentials/update/external", [](const httplib::Request &request, httplib::Response &res) {\n'
+    "\t\t\t\tif (!LoginserverWebserver::TokenManager::AuthCanWrite(request, res)) {\n"
+    "\t\t\t\t\treturn;\n"
+    "\t\t\t\t}\n"
+)
+assert s.count(route) == 1, f"{f}: update/external route not found exactly once"
+i = s.find(route) + len(route)
+j = s.find("\t\t\t}\n\t\t);\n", i)
+assert j > i, f"{f}: end of the update/external route not found"
+assert s[i:j].count("AccountManagement::UpdateLoginserverUserCredentials(c)") == 1, f"{f}: update/external route is not what it was"
+s = (
+    s[:i]
+    + "\n"
+    "\t\t\t\tJson::Value response;\n"
+    "\t\t\t\tres.status = HTTP_RESPONSE_BAD_REQUEST;\n"
+    '\t\t\t\tresponse["error"] = "Not available: the password of a login from another login server is not changed here";\n'
+    "\t\t\t\tLoginserverWebserver::SendResponse(response, res);\n"
+    + s[j:]
+)
 s = insert_before(
     s,
     '\t\tapi.Post(\n\t\t\t"/v1/account/credentials/validate/external"',

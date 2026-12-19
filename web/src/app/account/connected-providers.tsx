@@ -23,6 +23,8 @@ function linkErrorMessage(provider: string, reason: string | null): string {
   switch (reason) {
     case "link_session_changed":
       return `${label} was not connected, because a different account was logged in when you started. Press Connect again.`;
+    case "has_provider":
+      return `This account already has a ${label} account connected. Unlink that one first if you want to connect a different one.`;
     case "already_signed_in":
       return `${label} was not connected. To add it to this account, press Connect next to ${label} below.`;
     default:

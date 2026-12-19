@@ -10,7 +10,7 @@ import { eq, and } from "drizzle-orm";
 import { createScryptHash } from "@/lib/scrypt-verify";
 import { appendChangelog } from "@/lib/federation/changelog";
 import { encryptString } from "@/lib/federation/crypto";
-import { profileRowForAdmin } from "@/lib/server-profile-store";
+import { ProfileHeldByOther, profileRowForAdmin } from "@/lib/server-profile-store";
 
 // Verify the caller owns this admin account
 async function verifyOwnership(adminId: number, platformAccountId: number) {
@@ -90,7 +90,17 @@ export async function PUT(
       // The profile row of this world server account, made when there is
       // none. Before the world has connected once it has no world to
       // belong to yet and waits under the account (server-profile-store.ts).
-      const row = await profileRowForAdmin(adminId);
+      let row;
+      try {
+        row = await profileRowForAdmin(adminId);
+      } catch (err) {
+        if (!(err instanceof ProfileHeldByOther)) throw err;
+        console.warn(`[profile] world server account ${adminId}: ${err.message}`);
+        return NextResponse.json(
+          { error: "This world's profile is kept under a different world server account, so it was not changed. Ask an admin to look at it." },
+          { status: 409 }
+        );
+      }
       await db
         .update(serverProfiles)
         .set({

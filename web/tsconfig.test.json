@@ -22,6 +22,7 @@
     "src/lib/__tests__/activity.test.ts",
     "src/lib/__tests__/game-login.test.ts",
     "src/lib/__tests__/sign-in.test.ts",
-    "src/lib/federation/__tests__/sync-accounts.test.ts"
+    "src/lib/federation/__tests__/sync-accounts.test.ts",
+    "src/lib/__tests__/world-origin.test.ts"
   ]
 }

@@ -1,13 +1,16 @@
 /**
- * Where an operator's server profile lives, and the one place that tidies
- * the table.
+ * Where an operator's server profile lives.
  *
  * A profile belongs to a world server row. An operator can write one before
  * their world has connected for the first time, when there is no such row
  * yet: the profile then waits with no world (world_server_id NULL, or 0 in
  * rows from older versions) under the operator's world server account, and
- * is attached when the world appears. Nothing here deletes a profile that
- * still has its operator.
+ * is attached when the world appears.
+ *
+ * Nothing here deletes a profile, and nothing here guesses. A waiting profile
+ * is attached only to a world that was registered on this node, belongs to
+ * the same world server account, and is the only such world without a
+ * profile. Anything less certain is left waiting and reported.
  */
 import type { PoolConnection } from "mysql2/promise";
 import { pool } from "@/lib/db";
@@ -18,16 +21,27 @@ function isDuplicate(err: unknown): boolean {
   return typeof err === "object" && err !== null && (err as { code?: string }).code === "ER_DUP_ENTRY";
 }
 
-/** The world server of a world server account: its own row on this node first, lowest id. */
-export async function worldServerIdForAdmin(adminId: number, exec: Exec = pool): Promise<number | null> {
+/**
+ * The worlds registered on this node that belong to a world server account.
+ * A copy of another node's world is never one of them, whatever number its
+ * owner column holds: on that row the number is the other node's.
+ */
+export async function ownWorldIdsForAdmin(adminId: number, exec: Exec = pool): Promise<number[]> {
   const [rows] = await exec.execute(
-    `SELECT id FROM login_world_servers
-      WHERE login_server_admin_id = ?
-      ORDER BY (federation_source_node_id IS NULL OR federation_source_node_id = 0) DESC, id
-      LIMIT 1`,
+    // A row that is connected here (or nowhere) and has no origin on record
+    // yet was registered here a moment ago: the sync records it within a
+    // minute, and a copy always has its origin written before it turns local.
+    `SELECT lws.id
+       FROM login_world_servers lws
+       LEFT JOIN world_server_origins o ON o.world_server_id = lws.id
+      WHERE lws.login_server_admin_id = ?
+        AND (o.origin_node_id = 0
+             OR (o.world_server_id IS NULL
+                 AND (lws.federation_source_node_id IS NULL OR lws.federation_source_node_id = 0)))
+      ORDER BY lws.id`,
     [adminId]
   ) as unknown as [Array<{ id: number }>];
-  return rows.length > 0 ? Number(rows[0].id) : null;
+  return rows.map((r) => Number(r.id));
 }
 
 export interface ProfileRow {
@@ -37,15 +51,30 @@ export interface ProfileRow {
   created: boolean;
 }
 
+/** A world's profile is held by another world server account; nothing was changed. */
+export class ProfileHeldByOther extends Error {
+  constructor(public worldServerId: number, public heldByAdminId: number) {
+    super(`profile of world ${worldServerId} is held by world server account ${heldByAdminId}`);
+  }
+}
+
 /**
  * The profile row an operator's edit goes to, made when there is none:
  * the one under their world server account, else the one an admin already
- * made for their world (a tier override), else a new one.
+ * made for their one world (a tier override, which has no operator on it),
+ * else a new one.
+ *
+ * A profile that names a different world server account is never taken
+ * over: that throws ProfileHeldByOther and the caller says so.
  */
 export async function profileRowForAdmin(adminId: number): Promise<ProfileRow> {
   const find = async (): Promise<ProfileRow | null> => {
+    // The attached row first: a second row left waiting must not catch the edits.
     const [rows] = await pool.execute(
-      `SELECT id, world_server_id FROM server_profiles WHERE login_server_admin_id = ? ORDER BY id LIMIT 1`,
+      `SELECT id, world_server_id FROM server_profiles
+        WHERE login_server_admin_id = ?
+        ORDER BY (world_server_id IS NULL OR world_server_id = 0), id
+        LIMIT 1`,
       [adminId]
     ) as unknown as [Array<{ id: number; world_server_id: number | null }>];
     if (rows.length === 0) return null;
@@ -53,19 +82,36 @@ export async function profileRowForAdmin(adminId: number): Promise<ProfileRow> {
   };
 
   const own = await find();
-  if (own) return own;
+  if (own) {
+    if (own.worldServerId !== null) return own;
+    // Their profile is still waiting. If their world has connected since,
+    // and it is certain which one it is for, it is attached now.
+    const { attached } = await attachWaitingProfiles(pool, adminId);
+    return attached > 0 ? (await find()) ?? own : own;
+  }
 
-  const worldServerId = await worldServerIdForAdmin(adminId);
+  // One world of their own, and only one: with two there is no telling which
+  // of them the profile is for.
+  const worlds = await ownWorldIdsForAdmin(adminId);
+  const worldServerId = worlds.length === 1 ? worlds[0] : null;
   if (worldServerId !== null) {
-    // The world is this account's (login_world_servers says so), so a
-    // profile already made for it is this operator's profile.
-    const [adopted] = await pool.execute(
-      `UPDATE server_profiles SET login_server_admin_id = ?, updated_at = NOW() WHERE world_server_id = ?`,
-      [adminId, worldServerId]
-    ) as unknown as [{ affectedRows: number }];
-    if (adopted.affectedRows > 0) {
+    const [existing] = await pool.execute(
+      `SELECT id, login_server_admin_id FROM server_profiles WHERE world_server_id = ? LIMIT 1`,
+      [worldServerId]
+    ) as unknown as [Array<{ id: number; login_server_admin_id: number | null }>];
+    if (existing.length > 0) {
+      const holder = Number(existing[0].login_server_admin_id || 0);
+      if (holder > 0 && holder !== adminId) throw new ProfileHeldByOther(worldServerId, holder);
+      // Nobody is named on it. The statement repeats that, so a profile that
+      // got an operator a moment ago is not taken from them.
+      await pool.execute(
+        `UPDATE server_profiles SET login_server_admin_id = ?, updated_at = NOW()
+          WHERE id = ? AND world_server_id = ? AND (login_server_admin_id IS NULL OR login_server_admin_id = 0)`,
+        [adminId, existing[0].id, worldServerId]
+      );
       const row = await find();
       if (row) return row;
+      throw new ProfileHeldByOther(worldServerId, holder);
     }
   }
 
@@ -84,50 +130,79 @@ export async function profileRowForAdmin(adminId: number): Promise<ProfileRow> {
   }
 }
 
+export interface AttachResult {
+  attached: number;
+  /** Waiting profiles left as they are because the match is not certain. */
+  unclear: Array<{ profileId: number; adminId: number; reason: string }>;
+}
+
 /**
- * Attaches waiting profiles to their world and removes only what nobody can
- * reach any more.
+ * Attaches a waiting profile to its world when that is certain, and deletes
+ * nothing.
  *
- * 1. A profile with no world (never connected, or its world row is gone)
- *    whose operator now has a world without a profile is attached to it.
- * 2. A profile is deleted only when it has neither a world nor an operator:
- *    no world server row and no world server account. Until this version a
- *    profile was deleted as soon as it had no world, which took an
- *    operator's text with it if they wrote it before connecting.
+ * A profile is waiting when it has no world: it was written before the world
+ * first connected, or the row it pointed at is gone. It is attached when all
+ * of this holds:
+ * - it names a world server account, and that account was made on this node;
+ * - exactly one world registered on this node belongs to that account;
+ * - that world has no profile yet.
+ * A profile nobody can match stays in the table. Until this version one was
+ * deleted as soon as it had no world.
+ *
+ * Runs with the sync housekeeping for every account, and for one account
+ * (`onlyAdminId`) when its operator saves their profile, which is what a node
+ * that is not part of a federation relies on.
  */
-export async function tidyServerProfiles(exec: Exec = pool): Promise<{ attached: number; removed: number }> {
-  let attached = 0;
+export async function attachWaitingProfiles(exec: Exec = pool, onlyAdminId: number | null = null): Promise<AttachResult> {
+  const result: AttachResult = { attached: 0, unclear: [] };
   const [waiting] = await exec.execute(
     `SELECT sp.id, sp.login_server_admin_id AS admin_id
        FROM server_profiles sp
        LEFT JOIN login_world_servers lws ON lws.id = sp.world_server_id
       WHERE lws.id IS NULL AND sp.login_server_admin_id > 0
-      ORDER BY sp.id`
+        AND (? IS NULL OR sp.login_server_admin_id = ?)
+      ORDER BY sp.id`,
+    [onlyAdminId, onlyAdminId]
   ) as unknown as [Array<{ id: number; admin_id: number }>];
+  // Two waiting profiles of one account: neither is attached by guessing.
+  const perAdmin = new Map<number, number>();
+  for (const w of waiting) perAdmin.set(Number(w.admin_id), (perAdmin.get(Number(w.admin_id)) || 0) + 1);
+
   for (const w of waiting) {
-    const [free] = await exec.execute(
-      `SELECT lws.id FROM login_world_servers lws
-         LEFT JOIN server_profiles p ON p.world_server_id = lws.id
-        WHERE lws.login_server_admin_id = ? AND p.id IS NULL
-        ORDER BY (lws.federation_source_node_id IS NULL OR lws.federation_source_node_id = 0) DESC, lws.id
-        LIMIT 1`,
-      [w.admin_id]
+    const adminId = Number(w.admin_id);
+    const profileId = Number(w.id);
+    if ((perAdmin.get(adminId) || 0) > 1) {
+      result.unclear.push({ profileId, adminId, reason: "the account has more than one waiting profile" });
+      continue;
+    }
+    const [admins] = await exec.execute(
+      `SELECT id FROM login_server_admins
+        WHERE id = ? AND (federation_source_node_id IS NULL OR federation_source_node_id = 0) LIMIT 1`,
+      [adminId]
     ) as unknown as [Array<{ id: number }>];
-    if (free.length === 0) continue;
+    if (admins.length === 0) continue; // another node's account, or none: its world is not registered here
+    const worlds = await ownWorldIdsForAdmin(adminId, exec);
+    if (worlds.length === 0) continue; // the world has not connected yet
+    if (worlds.length > 1) {
+      result.unclear.push({ profileId, adminId, reason: `the account has ${worlds.length} worlds here` });
+      continue;
+    }
+    const [taken] = await exec.execute(
+      `SELECT id FROM server_profiles WHERE world_server_id = ? LIMIT 1`, [worlds[0]]
+    ) as unknown as [Array<{ id: number }>];
+    if (taken.length > 0) {
+      result.unclear.push({ profileId, adminId, reason: `world ${worlds[0]} already has profile ${taken[0].id}` });
+      continue;
+    }
     try {
-      await exec.execute(`UPDATE server_profiles SET world_server_id = ? WHERE id = ?`, [free[0].id, w.id]);
-      attached++;
+      await exec.execute(
+        `UPDATE server_profiles SET world_server_id = ? WHERE id = ? AND login_server_admin_id = ?`,
+        [worlds[0], profileId, adminId]
+      );
+      result.attached++;
     } catch (err) {
       if (!isDuplicate(err)) throw err;
     }
   }
-
-  const [gone] = await exec.execute(
-    `DELETE sp FROM server_profiles sp
-       LEFT JOIN login_world_servers lws ON lws.id = sp.world_server_id
-       LEFT JOIN login_server_admins a ON a.id = sp.login_server_admin_id
-      WHERE lws.id IS NULL AND a.id IS NULL`
-  ) as unknown as [{ affectedRows: number }];
-
-  return { attached, removed: gone.affectedRows };
+  return result;
 }

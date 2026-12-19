@@ -25,6 +25,9 @@ export const loginAccounts = mysqlTable(
     // 1 once the password was set on this site; the loginserver then never
     // asks the upstream loginserver about this account.
     passwordManaged: tinyint("password_managed").notNull().default(0),
+    // Counts the times the site set or switched off this login's password.
+    // It travels with the password, so nodes can tell older from newer.
+    credentialRev: int("credential_rev").notNull().default(0),
     lastIpAddress: varchar("last_ip_address", { length: 80 }).notNull().default(""),
     lastLoginDate: datetime("last_login_date").notNull(),
     createdAt: datetime("created_at"),
@@ -102,6 +105,8 @@ export const accountLoginLinks = mysqlTable(
     linkedAt: datetime("linked_at"),
     /** When the owner last proved the login's password here; null for links from before migration 017. */
     provenAt: datetime("proven_at"),
+    /** The node this link was taken from by the sync; null for a link made on this node. */
+    receivedFromNodeId: int("received_from_node_id"),
   },
   (table) => ({
     loginAccountIdx: uniqueIndex("uq_login_account").on(table.loginAccountId),

@@ -224,8 +224,8 @@ export async function createGameLogin(input: {
         await conn.execute(
           `INSERT INTO login_accounts
              (id, account_name, account_password, account_email, source_loginserver, password_managed,
-              last_ip_address, last_login_date, created_at, updated_at)
-           VALUES (?, ?, ?, '', ?, 1, '', NOW(), NOW(), NOW())`,
+              credential_rev, last_ip_address, last_login_date, created_at, updated_at)
+           VALUES (?, ?, ?, '', ?, 1, UNIX_TIMESTAMP(), '', NOW(), NOW(), NOW())`,
           [id, input.name, input.passwordHash, OWN_SOURCE]
         );
         await conn.execute(
@@ -298,6 +298,33 @@ export async function getOwnedLoginHash(platformAccountId: number, login: OwnedL
 }
 
 /**
+ * Every password the site sets, and every login it switches off, raises the
+ * login's credential_rev in the same statement. The number travels with the
+ * password to the standbys, which take a pushed password only when its
+ * number is higher than the one they hold: two changes that arrive in the
+ * wrong order end on the later one, on every node.
+ *
+ * The new number is the old one plus one, or the current time in seconds
+ * when that is higher. Counting from the clock keeps the order after this
+ * database is restored from a backup: the restored numbers are older than
+ * the ones the standbys hold, and the next change here must still win.
+ *
+ * LAST_INSERT_ID(expr) makes the server hand the new number back with the
+ * result of the UPDATE, so it is the number of this change and not of one
+ * that came right after it.
+ */
+const BUMP_REV = "credential_rev = LAST_INSERT_ID(GREATEST(credential_rev + 1, UNIX_TIMESTAMP()))";
+
+function newRev(result: { affectedRows: number; insertId: number }): number | null {
+  if (!(result.affectedRows > 0)) return null;
+  const rev = Number(result.insertId);
+  return Number.isInteger(rev) && rev > 0 ? rev : null;
+}
+
+/** What a password change did: nothing, or the login's new credential_rev. */
+export type PasswordChange = { changed: false } | { changed: true; rev: number | null };
+
+/**
  * A player's own change. One statement: the password is written only while
  * the login is still linked to that website account and still the login that
  * was checked, so a link or an id that moved in between changes nothing. A
@@ -315,7 +342,7 @@ export async function setOwnedGameLoginPassword(
   login: OwnedLogin,
   passwordHash: string,
   provenHash: string | null = null
-): Promise<boolean> {
+): Promise<PasswordChange> {
   const params: (string | number)[] = [passwordHash, login.id, login.accountName, platformAccountId, DISABLED_PASSWORD];
   let proof = " AND l.proven_at IS NOT NULL";
   if (provenHash !== null) {
@@ -326,12 +353,13 @@ export async function setOwnedGameLoginPassword(
     `UPDATE login_accounts la
        JOIN account_login_links l ON l.login_account_id = la.id
         SET la.account_password = ?, la.password_managed = 1, la.updated_at = NOW(),
+            la.credential_rev = LAST_INSERT_ID(GREATEST(la.credential_rev + 1, UNIX_TIMESTAMP())),
             l.proven_at = COALESCE(l.proven_at, NOW())
       WHERE la.id = ? AND la.account_name = ? AND l.platform_account_id = ?
         AND la.account_password <> ?${proof}`,
     params
-  ) as unknown as [{ affectedRows: number }];
-  return result.affectedRows > 0;
+  ) as unknown as [{ affectedRows: number; insertId: number }];
+  return result.affectedRows > 0 ? { changed: true, rev: newRev(result) } : { changed: false };
 }
 
 /**
@@ -342,13 +370,13 @@ export async function setGameLoginPassword(
   loginAccountId: number,
   accountName: string,
   passwordHash: string
-): Promise<boolean> {
+): Promise<PasswordChange> {
   const [result] = await pool.execute(
-    `UPDATE login_accounts SET account_password = ?, password_managed = 1, updated_at = NOW()
+    `UPDATE login_accounts SET account_password = ?, password_managed = 1, updated_at = NOW(), ${BUMP_REV}
       WHERE id = ? AND account_name = ? AND account_password <> ?`,
     [passwordHash, loginAccountId, accountName, DISABLED_PASSWORD]
-  ) as unknown as [{ affectedRows: number }];
-  return result.affectedRows > 0;
+  ) as unknown as [{ affectedRows: number; insertId: number }];
+  return result.affectedRows > 0 ? { changed: true, rev: newRev(result) } : { changed: false };
 }
 
 /**
@@ -391,7 +419,7 @@ export async function disableOwnGameLogin(loginAccountId: number, accountName: s
   try {
     await conn.beginTransaction();
     const [result] = await conn.execute(
-      `UPDATE login_accounts SET account_password = ?, password_managed = 1, updated_at = NOW()
+      `UPDATE login_accounts SET account_password = ?, password_managed = 1, updated_at = NOW(), ${BUMP_REV}
         WHERE id = ? AND account_name = ? AND source_loginserver = ?`,
       [DISABLED_PASSWORD, loginAccountId, accountName, OWN_SOURCE]
     ) as unknown as [{ affectedRows: number }];

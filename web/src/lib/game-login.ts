@@ -49,28 +49,49 @@ export function mayAskUpstream(rows: Array<{ source: string | null | undefined; 
 
 export interface SitePasswordReadiness {
   ready: boolean;
-  /** Who still runs a loginserver that would undo a password set here. */
+  /** Who still runs a loginserver that would undo a password set here, or has not said lately what it runs. */
   waitingOn: string[];
+  /** Those of waitingOn that have not reported within the time allowed. */
+  notHeardFrom: string[];
 }
+
+/**
+ * How old a standby's report may be and still count. Nodes report to each
+ * other once a minute, so three minutes is two missed reports and some slack.
+ */
+export const READINESS_MAX_AGE_SECONDS = 180;
 
 /**
  * May the site set a password on a login that came from the upstream
  * loginserver? Only when this node's loginserver and every official standby
  * keep such a password (federation protocol 3 or higher, see
- * lib/managed-passwords.ts). A standby that has never reported counts as not
- * ready.
+ * lib/managed-passwords.ts), and each standby has said so within the last
+ * few minutes. What a node reported yesterday says nothing about the
+ * loginserver it runs today: it may have been rolled back, or replaced by an
+ * older image, since. A standby that has never reported, or not lately,
+ * counts as not ready.
  */
 export function sitePasswordReadiness(
   localLoginserverReady: boolean,
-  officialPeers: Array<{ name: string; protocol: number | null }>,
-  neededProtocol = 3
+  officialPeers: Array<{ name: string; protocol: number | null; reportedSecondsAgo: number | null }>,
+  neededProtocol = 3,
+  maxAgeSeconds = READINESS_MAX_AGE_SECONDS
 ): SitePasswordReadiness {
   const waitingOn: string[] = [];
+  const notHeardFrom: string[] = [];
   if (!localLoginserverReady) waitingOn.push("the login server of this node");
   for (const p of officialPeers) {
-    if (p.protocol === null || !(p.protocol >= neededProtocol)) waitingOn.push(p.name);
+    const age = p.reportedSecondsAgo;
+    // A report dated in the future (clocks apart) is as good as none.
+    const fresh = age !== null && Number.isFinite(age) && age >= -60 && age <= maxAgeSeconds;
+    if (!fresh) {
+      waitingOn.push(p.name);
+      notHeardFrom.push(p.name);
+    } else if (p.protocol === null || !(p.protocol >= neededProtocol)) {
+      waitingOn.push(p.name);
+    }
   }
-  return { ready: waitingOn.length === 0, waitingOn };
+  return { ready: waitingOn.length === 0, waitingOn, notHeardFrom };
 }
 
 /** True for a login made on this site, however its source name is written. */

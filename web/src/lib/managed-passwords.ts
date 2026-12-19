@@ -11,6 +11,8 @@
  * website and its loginserver both keep site-set passwords, 2 otherwise.
  * That covers the minutes of an upgrade when the new website is already up
  * and the new loginserver is not, and a standby that has not been upgraded.
+ * A report counts for a few minutes only: a standby that has gone quiet is
+ * treated like one that is not ready, until it reports again or is demoted.
  *
  * Logins made on the site (source "eqdev") need none of this: no
  * loginserver, old or new, asks the upstream about them.
@@ -72,14 +74,16 @@ let cached: { value: boolean; until: number } | null = null;
 /**
  * True when this node's loginserver keeps passwords set on the site: it is
  * the build with that rule and its database has the column the rule reads.
- * A yes is remembered for 30 seconds, a no for 10.
+ * A yes is remembered for 30 seconds, a no for 10, for the status this node
+ * reports and the admin page. `fresh` asks the loginserver now: a password
+ * is only ever set on an answer given for that request.
  */
-export async function localLoginserverKeepsPasswords(): Promise<boolean> {
+export async function localLoginserverKeepsPasswords(fresh = false): Promise<boolean> {
   const now = Date.now();
-  if (cached && now < cached.until) return cached.value;
+  if (!fresh && cached && now < cached.until) return cached.value;
   const answer = await askLoginserver();
   const value = !!answer && Number(answer.revision) >= 2 && answer.managed_passwords === true;
-  cached = { value, until: now + (value ? 30_000 : 10_000) };
+  cached = { value, until: Date.now() + (value ? 30_000 : 10_000) };
   return value;
 }
 
@@ -91,22 +95,31 @@ export async function reportedProtocol(): Promise<number> {
 
 /**
  * Whether the site may set a password on a login that is not one of its own,
- * and who it is waiting for when it may not.
+ * and who it is waiting for when it may not. A standby counts only while its
+ * last report is a few minutes old at most (game-login.ts). The routes that
+ * set a password pass `fresh` and call this as the last thing before the
+ * write, so the answer is from that moment and not from an earlier request.
  */
-export async function getSitePasswordReadiness(): Promise<SitePasswordReadiness> {
-  const local = await localLoginserverKeepsPasswords();
-  let peers: Array<{ name: string; protocol: number | null }> = [];
+export async function getSitePasswordReadiness(options: { fresh?: boolean } = {}): Promise<SitePasswordReadiness> {
+  const local = await localLoginserverKeepsPasswords(options.fresh === true);
+  let peers: Array<{ name: string; protocol: number | null; reportedSecondsAgo: number | null }> = [];
   try {
     const [rows] = await pool.execute(
-      `SELECT name, federation_protocol FROM federation_nodes
+      `SELECT name, federation_protocol, TIMESTAMPDIFF(SECOND, last_status_at, NOW()) AS age
+         FROM federation_nodes
         WHERE is_self = 0 AND status = 'active' AND is_approved = 1 AND node_tier = 'official'`
-    ) as unknown as [Array<{ name: string; federation_protocol: number | null }>];
-    peers = rows.map((r) => ({ name: r.name, protocol: r.federation_protocol === null ? null : Number(r.federation_protocol) }));
+    ) as unknown as [Array<{ name: string; federation_protocol: number | null; age: number | null }>];
+    peers = rows.map((r) => ({
+      name: r.name,
+      protocol: r.federation_protocol === null ? null : Number(r.federation_protocol),
+      reportedSecondsAgo: r.age === null ? null : Number(r.age),
+    }));
   } catch (err) {
     // The status columns are missing (migration 012) or the table cannot be
     // read: nothing is known about the standbys, so nothing is assumed.
     console.error("[managed-passwords] reading the standbys' status failed:", err);
-    return { ready: false, waitingOn: ["the other login nodes (their status cannot be read)"] };
+    const unknown = "the other login nodes (their status cannot be read)";
+    return { ready: false, waitingOn: [unknown], notHeardFrom: [unknown] };
   }
   return sitePasswordReadiness(local, peers);
 }

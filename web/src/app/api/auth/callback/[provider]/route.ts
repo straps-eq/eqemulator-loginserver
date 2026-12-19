@@ -17,6 +17,7 @@ import { decideNewIdentity, parseIntent, providerOwnsMailbox, routeCallback } fr
 import { getSession } from "@/lib/session";
 import { db } from "@/lib/db";
 import { platformAccounts, platformOauthLinks, platformAdmins, worldServerAdminLinks } from "@/db/schema";
+import { attachProviderIdentity } from "@/lib/provider-links";
 import { eq, and, asc } from "drizzle-orm";
 import { rateLimit } from "@/lib/rate-limit";
 import { generateMfaCode, sendMfaCode } from "@/lib/email";
@@ -123,19 +124,19 @@ export async function GET(
   }
 
   if (route.action === "link") {
-    // Connect this provider to the account that asked for it.
-    try {
-      await db.insert(platformOauthLinks).values({
-        platformAccountId: route.accountId,
-        provider,
-        providerUserId: profile.id,
-        providerEmail: profile.email || null,
-        createdAt: new Date(),
-      });
-    } catch (err) {
-      if (!isDuplicateEntry(err)) throw err;
-      // The same identity was connected by another request a moment ago.
-      return NextResponse.redirect(`${BASE_URL}/account?link_error=${provider}&link_reason=linked_elsewhere`);
+    // Connect this provider to the account that asked for it: one identity
+    // per provider, decided under a lock on the account (lib/provider-links.ts).
+    const attached = await attachProviderIdentity({
+      accountId: route.accountId,
+      provider,
+      providerUserId: profile.id,
+      providerEmail: profile.email || null,
+    });
+    if (attached !== "linked") {
+      console.warn(`[oauth] ${provider} not connected to account ${route.accountId}: ${attached}`);
+      return NextResponse.redirect(
+        `${BASE_URL}/account?link_error=${provider}&link_reason=${attached === "has_provider" ? "has_provider" : "linked_elsewhere"}`
+      );
     }
 
     console.log(`[oauth] Linked ${provider} to account ${session.accountName || route.accountId} (${profile.email})`);
@@ -198,13 +199,18 @@ export async function GET(
       accountId = decision.accountId;
       accountName = verifiedMatches[0].username;
 
-      await db.insert(platformOauthLinks).values({
-        platformAccountId: accountId,
+      // The check above was made on what was read a moment ago. This one
+      // is made under a lock on the account, and it is the one that counts.
+      const attached = await attachProviderIdentity({
+        accountId,
         provider,
         providerUserId: profile.id,
         providerEmail: profile.email,
-        createdAt: new Date(),
       });
+      if (attached !== "linked") {
+        console.warn(`[oauth] ${provider} not auto-linked to account ${accountId}: ${attached}`);
+        return NextResponse.redirect(`${BASE_URL}/login?error=email_in_use`);
+      }
 
       console.log(`[oauth] Auto-linked ${provider} to existing account ${accountName} (email match: ${profile.email})`);
     } else {
@@ -293,11 +299,6 @@ export async function GET(
     console.error("[oauth-callback] unhandled error:", err);
     return NextResponse.redirect(`${BASE_URL}/login?error=auth_failed`);
   }
-}
-
-function isDuplicateEntry(err: unknown): boolean {
-  const e = err as { code?: string; cause?: { code?: string } } | null;
-  return e?.code === "ER_DUP_ENTRY" || e?.cause?.code === "ER_DUP_ENTRY";
 }
 
 /** Generate a username from the provider profile name. */

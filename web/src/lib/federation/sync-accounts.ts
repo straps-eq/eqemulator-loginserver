@@ -1,19 +1,39 @@
 /**
- * Which node's copy of a game login wins when account rows are synced. Pure
- * rules, unit tested; applyFullDataSync and the password_sync endpoint use them.
+ * Who has the say over game logins, and how a standby brings its copy in
+ * line. Pure rules, unit tested; the sync, the password_sync endpoint and the
+ * link reconciliation all use them.
  *
- * Game logins have one owner, the master: their passwords and their ids. The
- * master takes no login from another node, by sync or by push, and a standby
- * takes them only from the master. Before this, every official node took the
- * others' rows and hashes, so a node holding an old hash put it back, and a
- * node that was wrong (or had been broken into) could give the master a
- * password or a login of its choosing.
+ * Game logins have one owner, the master: their names, ids, passwords and
+ * the links that say which website account they belong to. The master takes
+ * none of that from another node, by sync, by push or as a timestamp
+ * refresh, and a standby takes it only from the master. Before this, every
+ * official node took the others' rows and hashes, so a node holding an old
+ * hash put it back, and a node that was wrong (or had been broken into)
+ * could give the master a password or a login of its choosing.
  *
  * A login a standby learns on its own during a failover (a first login,
  * checked with the upstream loginserver) stays on that standby. The master
  * learns the same login from the same place when the player next logs in
  * there, under the same id, because the id is the upstream one.
  */
+
+/**
+ * The one question every path that writes game logins or their links asks
+ * first: does this node take them from that sender? Only a standby does, and
+ * only from the master. A node that does not know its own role takes nothing.
+ */
+export function acceptsGameLogins(input: {
+  /** This node is the federation master; null when it does not know yet. */
+  selfIsMaster: boolean | null;
+  /** The sender is the federation master. */
+  senderIsMaster: boolean;
+  /** The sender's tier as this node has it. A mesh node holds no logins to give. */
+  senderTier?: string | null;
+}): boolean {
+  if (input.selfIsMaster !== false) return false;
+  if (!input.senderIsMaster) return false;
+  return input.senderTier !== "mesh";
+}
 
 /**
  * - "full": write the row with its password and the password_managed flag.
@@ -30,8 +50,29 @@ export function accountApplyMode(input: {
   /** password_managed of the incoming row, null from a sender too old to send it. */
   incomingManaged: boolean | null;
 }): AccountApplyMode {
-  if (!input.senderIsMaster || input.receiverIsMaster) return "skip";
+  if (!acceptsGameLogins({ selfIsMaster: input.receiverIsMaster, senderIsMaster: input.senderIsMaster })) return "skip";
   return input.incomingManaged === null ? "legacy" : "full";
+}
+
+/**
+ * credential_rev as sent: a whole number from 0 up, or null from a sender too
+ * old to count (its passwords are then taken as before, without comparing).
+ */
+export function parseRev(value: unknown): number | null {
+  if (typeof value !== "number" || !Number.isInteger(value) || value < 0 || value > 4294967295) return null;
+  return value;
+}
+
+/**
+ * May a password that arrives with this revision replace the one held here?
+ * The master counts every password it sets or switches off. A full copy of
+ * the master's row is taken unless this node already holds a newer one (a
+ * push that overtook the copy on its way). A push is taken only when it is
+ * newer, so two pushes that arrive in the wrong order end on the later one.
+ */
+export function revAllows(kind: "sync" | "push", incoming: number | null, local: number): boolean {
+  if (incoming === null) return true;
+  return kind === "sync" ? incoming >= local : incoming > local;
 }
 
 /** Reads the flag as sent in a sync payload (0/1, boolean, or missing). */
@@ -98,20 +139,82 @@ export function planAccountWrite(input: {
   return input.localIdForIdentity === null ? "insert" : "remap";
 }
 
+/** A row of account_login_links as the standby holds it. */
+export interface LocalLink {
+  id: number;
+  platformAccountId: number;
+  loginAccountId: number;
+  /** The node this row was taken from by the sync, null when it was made here. */
+  receivedFrom: number | null;
+}
+
+export interface LinkPlan {
+  /** Local rows the master's link replaces. */
+  remove: number[];
+  /** Local rows of other logins that hold the master's link id: they keep existing under a fresh id. */
+  move: number[];
+  write: "insert" | "update";
+  /**
+   * Only for "update": the row already says the same account owns the login,
+   * so its proof may stay when the master is too old to send one. In every
+   * other case the proof is exactly what the master sent, or none: a new
+   * owner never inherits the last owner's proof.
+   */
+  sameOwner: boolean;
+}
+
 /**
- * Which local link ids a standby removes because the master no longer has
- * them. Only ids up to the master's highest are candidates: a standby
- * numbers the rows it makes itself far above the master's. When more than a
- * quarter of the master's list (and more than 25 links) would go, nothing
- * does.
+ * How a standby stores one link the master sent, given the local rows that
+ * share its id or its login. The table allows one link per login and one row
+ * per id, so both are looked at before anything is written. Called only for a
+ * login the standby holds under the master's id and identity.
  */
-export function staleLinkIds(masterIds: number[], localIds: number[]): { ids: number[]; refused: boolean } {
+export function planLinkApply(input: {
+  master: { id: number; platformAccountId: number; loginAccountId: number };
+  /** The local row with the master's link id. */
+  byId: LocalLink | null;
+  /** The local link of the same login. */
+  byLogin: LocalLink | null;
+  masterNodeId: number;
+}): LinkPlan {
+  const { master, byId, byLogin, masterNodeId } = input;
+  const remove: number[] = [];
+  const move: number[] = [];
+
+  // The login is linked here under another row than the master's: the
+  // master's link for that login is the one that counts.
+  if (byLogin && byLogin.id !== master.id) remove.push(byLogin.id);
+
+  const sameRow = byId !== null && byId.loginAccountId === master.loginAccountId;
+  if (byId && !sameRow) {
+    // The master's link id is held here by the link of another login. One
+    // the master sent earlier is no longer what the master has under that
+    // id; one made on this node keeps existing under an id of its own.
+    if (byId.receivedFrom === masterNodeId) remove.push(byId.id);
+    else move.push(byId.id);
+  }
+
+  return {
+    remove,
+    move,
+    write: sameRow ? "update" : "insert",
+    sameOwner: sameRow && byId !== null && byId.platformAccountId === master.platformAccountId,
+  };
+}
+
+/**
+ * Which links a standby removes because the master no longer has them.
+ * Only rows it took from the master are looked at, never one made on this
+ * node, and only when the master said its list is complete (the caller's
+ * check). Nothing is removed when more than 25 links would go at once and
+ * that is also more than a quarter of the links taken from the master: that
+ * looks like a list cut short, not like decisions.
+ */
+export function removableLinkIds(masterIds: number[], receivedIds: number[]): { ids: number[]; refused: boolean } {
   const master = new Set(masterIds.filter((id) => Number.isInteger(id) && id > 0));
-  if (master.size === 0) return { ids: [], refused: false };
-  let highest = 0;
-  master.forEach((id) => { if (id > highest) highest = id; });
-  const ids = localIds.filter((id) => Number.isInteger(id) && id > 0 && id <= highest && !master.has(id));
-  const refused = ids.length > Math.max(25, Math.floor(master.size / 4));
+  const received = receivedIds.filter((id) => Number.isInteger(id) && id > 0);
+  const ids = received.filter((id) => !master.has(id));
+  const refused = ids.length > 25 && ids.length > Math.floor(received.length / 4);
   return { ids, refused };
 }
 
@@ -122,6 +225,8 @@ export interface PasswordUpdate {
   source: string;
   passwordHash: string;
   managed: boolean;
+  /** The login's credential_rev after this change; null from a master too old to count. */
+  rev: number | null;
 }
 
 /**
@@ -138,11 +243,13 @@ export function parsePasswordUpdate(raw: unknown): PasswordUpdate | null {
   if (typeof u.source_loginserver !== "string" || u.source_loginserver.length === 0 || u.source_loginserver.length > 64) return null;
   if (typeof u.password_hash !== "string" || u.password_hash.length === 0 || u.password_hash.length > 512) return null;
   if (u.managed !== undefined && typeof u.managed !== "boolean") return null;
+  if (u.rev !== undefined && parseRev(u.rev) === null) return null;
   return {
     rowId: u.row_id,
     accountName: u.account_name,
     source: u.source_loginserver,
     passwordHash: u.password_hash,
     managed: u.managed === true,
+    rev: u.rev === undefined ? null : parseRev(u.rev),
   };
 }

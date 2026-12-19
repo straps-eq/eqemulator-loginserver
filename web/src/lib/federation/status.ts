@@ -105,8 +105,19 @@ export async function buildLocalStatus(): Promise<NodeStatusReport> {
   };
 }
 
-let statusColumnsMissing = false;
+/**
+ * When the status columns were last found missing (migration 012 not
+ * applied). They are looked for again every minute, so a node that gets the
+ * migration while it runs starts storing reports without a restart. Before,
+ * one miss switched status storing off for the life of the process.
+ */
+const STATUS_COLUMNS_RETRY_MS = 60_000;
+let statusColumnsMissingAt = 0;
 let statusColumnsWarned = false;
+
+function statusColumnsMissing(): boolean {
+  return statusColumnsMissingAt > 0 && Date.now() - statusColumnsMissingAt < STATUS_COLUMNS_RETRY_MS;
+}
 
 function isUnknownColumn(err: unknown): boolean {
   const e = err as { errno?: number; code?: string };
@@ -132,7 +143,7 @@ export async function storeNodeStatus(
   const protocol = Number.isInteger(protoNum) && protoNum > 0 && protoNum < 1000 ? protoNum : null;
   const updater = sanitizeUpdaterStatus(report.updater_status);
 
-  if (!statusColumnsMissing) {
+  if (!statusColumnsMissing()) {
     try {
       await pool.execute(
         `UPDATE federation_nodes
@@ -143,10 +154,11 @@ export async function storeNodeStatus(
           WHERE id = ?`,
         [version, protocol, updater ? JSON.stringify(updater) : null, nodeId]
       );
+      statusColumnsMissingAt = 0;
       return;
     } catch (err) {
       if (!isUnknownColumn(err)) throw err;
-      statusColumnsMissing = true;
+      statusColumnsMissingAt = Date.now();
       warnMissingColumns();
     }
   }
@@ -172,7 +184,7 @@ export interface NodeStatusRow {
 /** Read the status columns for all nodes (empty map before migration 012). */
 export async function getNodeStatusRows(): Promise<Map<number, NodeStatusRow>> {
   const out = new Map<number, NodeStatusRow>();
-  if (statusColumnsMissing) return out;
+  if (statusColumnsMissing()) return out;
   try {
     const [rows] = await pool.execute(
       `SELECT id, updater_status, federation_protocol, last_status_at FROM federation_nodes`
@@ -191,7 +203,7 @@ export async function getNodeStatusRows(): Promise<Map<number, NodeStatusRow>> {
     }
   } catch (err) {
     if (isUnknownColumn(err)) {
-      statusColumnsMissing = true;
+      statusColumnsMissingAt = Date.now();
       warnMissingColumns();
     } else {
       throw err;

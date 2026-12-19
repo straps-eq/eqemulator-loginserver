@@ -342,13 +342,23 @@ async function handlePasswordSync(req: NextRequest) {
     // decided in the statement itself, against the row as it is at the
     // moment of the write. A login that has been switched off stays off: a
     // push that was on its way when it was disabled must not bring it back.
+    // And the push has to be newer than what this node holds: the master
+    // numbers its password changes (credential_rev), so one that arrives
+    // after a later one changes nothing. A master too old to number them
+    // sends none and is taken as before.
     let affected = 0;
     if (senderIsMaster) {
       const [res] = await pool.execute(
         `UPDATE login_accounts
-            SET account_password = ?, password_managed = IF(? = 1, 1, password_managed)
-          WHERE id = ? AND account_name = ? AND source_loginserver = ? AND account_password <> ?`,
-        [update.passwordHash, update.managed ? 1 : 0, update.rowId, update.accountName, update.source, DISABLED_PASSWORD]
+            SET account_password = ?, password_managed = IF(? = 1, 1, password_managed),
+                credential_rev = COALESCE(?, credential_rev)
+          WHERE id = ? AND account_name = ? AND source_loginserver = ? AND account_password <> ?
+            AND (? IS NULL OR credential_rev < ?)`,
+        [
+          update.passwordHash, update.managed ? 1 : 0, update.rev,
+          update.rowId, update.accountName, update.source, DISABLED_PASSWORD,
+          update.rev, update.rev,
+        ]
       ) as unknown as [{ affectedRows: number }];
       affected = res.affectedRows;
     }
@@ -404,6 +414,7 @@ async function handleSyncData(req: NextRequest) {
       account_email: loginAccounts.accountEmail,
       source_loginserver: loginAccounts.sourceLoginserver,
       password_managed: loginAccounts.passwordManaged,
+      credential_rev: loginAccounts.credentialRev,
       last_login_date: loginAccounts.lastLoginDate,
       created_at: loginAccounts.createdAt,
       updated_at: loginAccounts.updatedAt,
@@ -440,16 +451,16 @@ async function handleSyncData(req: NextRequest) {
     .from(loginServerAdmins)
     .where(sql`account_name != '' AND account_name IS NOT NULL`);
 
-  // Export server profiles — match by world_server_id OR login_server_admin_id fallback
+  // Export the profiles that belong to a world. A profile an operator wrote
+  // before their world connected has no world yet; it is sent once it is
+  // attached to one here (lib/server-profile-store.ts), never guessed from
+  // the operator's account, which may run several worlds.
   const [profileRows] = await db.execute(
     sql`SELECT lws.short_name, sp.description, sp.website_url, sp.discord_url,
                sp.banner_image_url, sp.expansion_era, sp.custom_ruleset, sp.tags,
                sp.display_tier, sp.show_player_count
         FROM server_profiles sp
-        LEFT JOIN login_world_servers lws ON lws.id = sp.world_server_id
-        LEFT JOIN login_world_servers lws2 ON lws2.login_server_admin_id = sp.login_server_admin_id
-          AND (sp.world_server_id = 0 OR sp.world_server_id IS NULL) AND sp.login_server_admin_id > 0
-        WHERE COALESCE(lws.id, lws2.id) IS NOT NULL`
+        JOIN login_world_servers lws ON lws.id = sp.world_server_id`
   ) as unknown as [Array<Record<string, unknown>>];
 
   // Make relative banner URLs absolute so mesh nodes can display them
@@ -556,7 +567,7 @@ async function handleSyncData(req: NextRequest) {
   // servers, profiles and live status (see lib/federation/sync-export.ts).
   // Hashes are computed over what this node is actually sent.
   const { computeStableHash, computeVolatileHash } = await import("@/lib/federation/sync-hash");
-  const { collectionsForTier } = await import("@/lib/federation/sync-export");
+  const { collectionsForTier, mayReceiveFullSync } = await import("@/lib/federation/sync-export");
   const collections = collectionsForTier(auth.node.nodeTier, {
     accounts, servers, admins, profiles,
     platform_accounts: platAccounts, oauth_links: oauthLinks, login_links: loginLinks,
@@ -604,6 +615,10 @@ async function handleSyncData(req: NextRequest) {
     login_links: collections.login_links,
     ws_admin_links: collections.ws_admin_links,
     platform_admins: collections.platform_admins,
+    // The collections that are this node's whole list, not a part of it. A
+    // standby removes a link the master no longer has only when the master
+    // says so here; an empty or missing list alone never removes anything.
+    complete: mayReceiveFullSync(auth.node.nodeTier) ? ["login_links"] : [],
     live_servers: liveServers,
     timestamp: Date.now(),
   });

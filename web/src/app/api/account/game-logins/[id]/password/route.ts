@@ -77,18 +77,24 @@ export async function POST(
 
     // A login that came from login.eqemulator.net gets a password of its own
     // here only when every login server will keep it (lib/managed-passwords.ts).
-    if (!isOwnSource(login.sourceLoginserver)) {
-      const readiness = await getSitePasswordReadiness();
-      if (!readiness.ready) {
-        console.warn(`[game-login] password for login ${login.id} not set, waiting on: ${readiness.waitingOn.join(", ")}`);
-        return NextResponse.json(
-          {
-            error: "A password can't be set for this login just yet: the login servers are being updated. Try again in a little while.",
-            code: "login_servers_not_ready",
-          },
-          { status: 409 }
-        );
-      }
+    // Asked here so a request that cannot go through is refused before any
+    // password is checked, and once more right before the write below.
+    const needsReadyServers = !isOwnSource(login.sourceLoginserver);
+    const notReady = async (fresh: boolean): Promise<NextResponse | null> => {
+      const readiness = await getSitePasswordReadiness({ fresh });
+      if (readiness.ready) return null;
+      console.warn(`[game-login] password for login ${login.id} not set, waiting on: ${readiness.waitingOn.join(", ")}`);
+      return NextResponse.json(
+        {
+          error: "A password can't be set for this login just yet: the login servers are being updated. Try again in a little while.",
+          code: "login_servers_not_ready",
+        },
+        { status: 409 }
+      );
+    };
+    if (needsReadyServers) {
+      const refused = await notReady(false);
+      if (refused) return refused;
     }
 
     // The hash the current password is checked against, when the link has
@@ -131,7 +137,15 @@ export async function POST(
     }
 
     const hash = await createScryptHash(password as string);
-    if (!(await setOwnedGameLoginPassword(session.accountId, login, hash, provenHash))) {
+    // The login servers are asked again, now: checking and hashing took a
+    // moment, and the answer has to be the one of this write, not an earlier
+    // request's.
+    if (needsReadyServers) {
+      const refused = await notReady(true);
+      if (refused) return refused;
+    }
+    const change = await setOwnedGameLoginPassword(session.accountId, login, hash, provenHash);
+    if (!change.changed) {
       // The login was unlinked, switched off or given another password
       // while this request was under way.
       return NextResponse.json(
@@ -153,7 +167,8 @@ export async function POST(
       await broadcastPasswordChange(
         { id: login.id, accountName: login.accountName, source: login.sourceLoginserver },
         hash,
-        true
+        true,
+        change.rev
       );
     } catch (err) {
       console.error("[game-login] password broadcast failed:", err);

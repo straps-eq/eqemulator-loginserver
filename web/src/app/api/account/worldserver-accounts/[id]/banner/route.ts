@@ -5,7 +5,7 @@ import { worldServerAdminLinks, serverProfiles, loginWorldServers } from "@/db/s
 import { eq, and } from "drizzle-orm";
 import sharp from "sharp";
 import { appendChangelog } from "@/lib/federation/changelog";
-import { profileRowForAdmin } from "@/lib/server-profile-store";
+import { ProfileHeldByOther, profileRowForAdmin } from "@/lib/server-profile-store";
 import { writeFile, mkdir } from "fs/promises";
 import path from "path";
 
@@ -101,7 +101,17 @@ export async function POST(
     // The profile row of this world server account, made when there is none
     // (server-profile-store.ts). It used to be given the account's id as its
     // world when the world had not connected yet, which is another world's id.
-    const row = await profileRowForAdmin(adminId);
+    let row;
+    try {
+      row = await profileRowForAdmin(adminId);
+    } catch (err) {
+      if (!(err instanceof ProfileHeldByOther)) throw err;
+      console.warn(`[banner] world server account ${adminId}: ${err.message}`);
+      return NextResponse.json(
+        { error: "This world's profile is kept under a different world server account, so it was not changed. Ask an admin to look at it." },
+        { status: 409 }
+      );
+    }
     await db
       .update(serverProfiles)
       .set({ bannerImageUrl: bannerUrl, updatedAt: new Date() })

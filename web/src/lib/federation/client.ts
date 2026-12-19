@@ -268,7 +268,13 @@ export async function broadcastPasswordChange(
   login: { id: number; accountName: string; source: string | null },
   passwordHash: string,
   /** The password was set on this site: peers mark the login as managed here too. */
-  managed = false
+  managed = false,
+  /**
+   * The login's credential_rev after this change. A peer takes the password
+   * only when this is higher than the number it holds, so pushes that arrive
+   * out of order cannot put an older password back.
+   */
+  rev: number | null = null
 ): Promise<{ sent: number; errors: string[]; notApplied: string[] }> {
   const self = await getSelfNode();
   if (!self) return { sent: 0, errors: ["Not initialized"], notApplied: [] };
@@ -287,8 +293,8 @@ export async function broadcastPasswordChange(
   let sent = 0;
   const errors: string[] = [];
   // Peers that answered but changed nothing: they do not have the login yet
-  // (it arrives with their next sync, password included) or are too old to
-  // understand the push.
+  // (it arrives with their next sync, password included), already hold this
+  // change or a later one, or are too old to understand the push.
   const notApplied: string[] = [];
 
   for (const peer of peers) {
@@ -304,6 +310,7 @@ export async function broadcastPasswordChange(
             source_loginserver: login.source || "local",
             password_hash: passwordHash,
             ...(managed ? { managed: true } : {}),
+            ...(rev !== null ? { rev } : {}),
           }],
         },
         peer.tlsCertHash

@@ -2,15 +2,57 @@
 import { test } from "node:test";
 import { strict as assert } from "node:assert";
 import {
+  acceptsGameLogins,
   accountApplyMode,
   accountKey,
   managedFlag,
   normalizeSource,
   parsePasswordUpdate,
+  parseRev,
   parseSyncedAccount,
   planAccountWrite,
-  staleLinkIds,
+  planLinkApply,
+  removableLinkIds,
+  revAllows,
 } from "../sync-accounts";
+
+test("game logins are taken by a standby from the master, and by nobody else", () => {
+  assert.equal(acceptsGameLogins({ selfIsMaster: false, senderIsMaster: true, senderTier: "official" }), true);
+  assert.equal(acceptsGameLogins({ selfIsMaster: false, senderIsMaster: true }), true);
+  // The master takes them from no one, whatever the sender says it is.
+  assert.equal(acceptsGameLogins({ selfIsMaster: true, senderIsMaster: true, senderTier: "official" }), false);
+  assert.equal(acceptsGameLogins({ selfIsMaster: true, senderIsMaster: false, senderTier: "official" }), false);
+  // A standby takes them from no other standby.
+  assert.equal(acceptsGameLogins({ selfIsMaster: false, senderIsMaster: false, senderTier: "official" }), false);
+  // A node that does not know its own role yet takes nothing.
+  assert.equal(acceptsGameLogins({ selfIsMaster: null, senderIsMaster: true, senderTier: "official" }), false);
+  // A mesh node holds no logins to give.
+  assert.equal(acceptsGameLogins({ selfIsMaster: false, senderIsMaster: true, senderTier: "mesh" }), false);
+});
+
+test("a password's number is a whole number from 0 up, or not there", () => {
+  assert.equal(parseRev(0), 0);
+  assert.equal(parseRev(7), 7);
+  assert.equal(parseRev(4294967295), 4294967295);
+  for (const bad of [-1, 1.5, NaN, 4294967296, "7", null, undefined, [7], {}]) {
+    assert.equal(parseRev(bad), null);
+  }
+});
+
+test("an older password never replaces a newer one", () => {
+  // The master's full copy: taken unless this node already holds a newer one.
+  assert.equal(revAllows("sync", 5, 4), true);
+  assert.equal(revAllows("sync", 5, 5), true);
+  assert.equal(revAllows("sync", 4, 5), false);
+  // A push: only when it is newer, so the same push twice changes nothing
+  // and two pushes in the wrong order end on the later one.
+  assert.equal(revAllows("push", 6, 5), true);
+  assert.equal(revAllows("push", 5, 5), false);
+  assert.equal(revAllows("push", 4, 5), false);
+  // A master too old to number its changes is taken as before.
+  assert.equal(revAllows("sync", null, 9), true);
+  assert.equal(revAllows("push", null, 9), true);
+});
 
 test("a standby takes the master's copy, with the flag when it sends one", () => {
   assert.equal(accountApplyMode({ senderIsMaster: true, receiverIsMaster: false, incomingManaged: true }), "full");
@@ -99,33 +141,125 @@ test("an id held by a different login is a conflict: nothing is moved, no id is 
   assert.equal(planAccountWrite({ incomingId: 50, localIdForIdentity: 77, idHeldByOther: true }), "conflict");
 });
 
-test("links the master no longer has are removed, within limits", () => {
-  // Gone on the master, and an id the master could have given out.
-  assert.deepEqual(staleLinkIds([1, 2, 4], [1, 2, 3, 4]), { ids: [3], refused: false });
-  // A link made on this node has an id above the master's and is left alone.
-  assert.deepEqual(staleLinkIds([1, 2, 4], [1, 2, 4, 100123]), { ids: [], refused: false });
-  // An empty list from the master removes nothing.
-  assert.deepEqual(staleLinkIds([], [1, 2, 3]), { ids: [], refused: false });
+const MASTER = 1;
+const link = (id: number, platformAccountId: number, loginAccountId: number, receivedFrom: number | null = null) =>
+  ({ id, platformAccountId, loginAccountId, receivedFrom });
+
+test("a link the standby already has under the master's id is updated in place", () => {
+  const plan = planLinkApply({
+    master: { id: 10, platformAccountId: 7, loginAccountId: 500 },
+    byId: link(10, 7, 500, MASTER),
+    byLogin: link(10, 7, 500, MASTER),
+    masterNodeId: MASTER,
+  });
+  assert.deepEqual(plan, { remove: [], move: [], write: "update", sameOwner: true });
+});
+
+test("a link that changed owner on the master is updated, and the old owner's proof does not carry over", () => {
+  const plan = planLinkApply({
+    master: { id: 10, platformAccountId: 8, loginAccountId: 500 },
+    byId: link(10, 7, 500, MASTER),
+    byLogin: link(10, 7, 500, MASTER),
+    masterNodeId: MASTER,
+  });
+  assert.deepEqual(plan, { remove: [], move: [], write: "update", sameOwner: false });
+});
+
+test("a login unlinked and linked again on the master: the old row goes, the new one is written", () => {
+  // The master removed link 10 and made link 11 for the same login. The
+  // standby still holds 10. One link per login: 10 has to go before 11 fits.
+  const plan = planLinkApply({
+    master: { id: 11, platformAccountId: 8, loginAccountId: 500 },
+    byId: null,
+    byLogin: link(10, 7, 500, MASTER),
+    masterNodeId: MASTER,
+  });
+  assert.deepEqual(plan, { remove: [10], move: [], write: "insert", sameOwner: false });
+});
+
+test("a link made on the standby for the same login gives way to the master's", () => {
+  const plan = planLinkApply({
+    master: { id: 11, platformAccountId: 8, loginAccountId: 500 },
+    byId: null,
+    byLogin: link(100200, 7, 500, null),
+    masterNodeId: MASTER,
+  });
+  assert.deepEqual(plan, { remove: [100200], move: [], write: "insert", sameOwner: false });
+});
+
+test("the master's link id held here by another login's link", () => {
+  // Taken from the master earlier: no longer what the master has under that id.
+  assert.deepEqual(
+    planLinkApply({
+      master: { id: 11, platformAccountId: 8, loginAccountId: 500 },
+      byId: link(11, 3, 900, MASTER),
+      byLogin: null,
+      masterNodeId: MASTER,
+    }),
+    { remove: [11], move: [], write: "insert", sameOwner: false }
+  );
+  // Made on this node: it keeps existing, under an id of its own.
+  assert.deepEqual(
+    planLinkApply({
+      master: { id: 11, platformAccountId: 8, loginAccountId: 500 },
+      byId: link(11, 3, 900, null),
+      byLogin: null,
+      masterNodeId: MASTER,
+    }),
+    { remove: [], move: [11], write: "insert", sameOwner: false }
+  );
+  // Both at once: the login's old link and the row in the way.
+  assert.deepEqual(
+    planLinkApply({
+      master: { id: 11, platformAccountId: 8, loginAccountId: 500 },
+      byId: link(11, 3, 900, MASTER),
+      byLogin: link(10, 7, 500, MASTER),
+      masterNodeId: MASTER,
+    }),
+    { remove: [10, 11], move: [], write: "insert", sameOwner: false }
+  );
+});
+
+test("links the master no longer has are removed only from the ones it sent, within limits", () => {
+  // Gone on the master, whatever its id: the highest one too.
+  assert.deepEqual(removableLinkIds([1, 2], [1, 2, 3]), { ids: [3], refused: false });
+  assert.deepEqual(removableLinkIds([1, 2, 4], [1, 2, 3, 4]), { ids: [3], refused: false });
+  // Only rows taken from the master are looked at: the caller passes no others.
+  assert.deepEqual(removableLinkIds([1, 2, 4], [1, 2, 4]), { ids: [], refused: false });
   // Up to 25 at once is always fine.
-  const local = Array.from({ length: 30 }, (_, k) => k + 1);
-  assert.equal(staleLinkIds([1, 2, 3, 4, 30], local).ids.length, 25);
-  assert.equal(staleLinkIds([1, 2, 3, 4, 30], local).refused, false);
-  // More than that and more than a quarter of the master's list: a cut-off list, not a decision.
-  const many = Array.from({ length: 200 }, (_, k) => k + 1);
-  const cut = staleLinkIds([1, 2, 3, 200], many);
+  const thirty = Array.from({ length: 30 }, (_, k) => k + 1);
+  const most = removableLinkIds([1, 2, 3, 4, 30], thirty);
+  assert.equal(most.ids.length, 25);
+  assert.equal(most.refused, false);
+  // 26 of 30 is more than 25 and more than a quarter: a list cut short, not decisions.
+  const cut = removableLinkIds([1, 2, 3, 30], thirty);
+  assert.equal(cut.ids.length, 26);
   assert.equal(cut.refused, true);
-  // A big list that lost a few is applied.
-  const masterIds = many.filter((id) => id % 10 !== 0 || id === 200);
-  const few = staleLinkIds(masterIds, many);
-  assert.equal(few.refused, false);
-  assert.equal(few.ids.length, 19);
+  // 26 of 200 is more than 25 but not more than a quarter (50): applied.
+  const many = Array.from({ length: 200 }, (_, k) => k + 1);
+  const some = removableLinkIds(many.slice(26), many);
+  assert.equal(some.ids.length, 26);
+  assert.equal(some.refused, false);
+  // 51 of 200 is more than both: refused.
+  const tooMany = removableLinkIds(many.slice(51), many);
+  assert.equal(tooMany.ids.length, 51);
+  assert.equal(tooMany.refused, true);
+  // An empty list from the master is refused once it would remove more than that.
+  assert.equal(removableLinkIds([], many).refused, true);
+  assert.deepEqual(removableLinkIds([], [1, 2, 3]), { ids: [1, 2, 3], refused: false });
 });
 
 test("a password update is taken only in its exact shape", () => {
   const good = { table: "login_accounts", row_id: 100000000, account_name: "Player", source_loginserver: "eqdev", password_hash: "$7$abc", managed: true };
   assert.deepEqual(parsePasswordUpdate(good), {
-    rowId: 100000000, accountName: "Player", source: "eqdev", passwordHash: "$7$abc", managed: true,
+    rowId: 100000000, accountName: "Player", source: "eqdev", passwordHash: "$7$abc", managed: true, rev: null,
   });
+  // The change's number is optional (an older master sends none) and exact when sent.
+  assert.equal(parsePasswordUpdate({ ...good, rev: 4 })?.rev, 4);
+  assert.equal(parsePasswordUpdate({ ...good, rev: 0 })?.rev, 0);
+  for (const rev of ["4", -1, 1.5, NaN, null, [4], 4294967296]) {
+    assert.equal(parsePasswordUpdate({ ...good, rev }), null);
+  }
   // The flag is optional and off unless it is exactly true.
   assert.equal(parsePasswordUpdate({ ...good, managed: undefined })?.managed, false);
   assert.equal(parsePasswordUpdate({ ...good, managed: false })?.managed, false);

@@ -107,13 +107,22 @@ server would keep it:
 - every official node says the same about itself. A node reports federation
   protocol 3 in its heartbeat once both its website and its loginserver are
   on this version. A lower number, or none, counts as not ready.
+- every official node has said so within the last 3 minutes. Nodes report to
+  each other once a minute. What a node reported earlier says nothing about
+  the loginserver it runs now, so an official node that has gone quiet counts
+  as not ready until it reports again.
+
+The site asks all of this again as the last step before it writes the
+password, so the answer is never one from an earlier request.
 
 Until then the player is told to try again later, and the **Loginserver**
-tab shows which node the site is waiting for. This covers the minutes of an
-upgrade when the new website is already up and the new loginserver is not,
-and a standby that has not been upgraded yet. Logins made on this site
-(`eqdev`) are never held back: no loginserver, old or new, checks them with
-login.eqemulator.net.
+tab shows which node the site is waiting for, and whether that node needs an
+update or has not reported lately. This covers the minutes of an upgrade when
+the new website is already up and the new loginserver is not, a standby that
+has not been upgraded yet, and a standby that is down. If an official node is
+gone for good, change it to mesh or remove it under **Federation**; the site
+stops waiting for it. Logins made on this site (`eqdev`) are never held back:
+no loginserver, old or new, checks them with login.eqemulator.net.
 
 ### Proof on older links
 
@@ -144,6 +153,10 @@ the settings on the Loginserver tab also happen on that node only.
 - The master takes no game login and no password from any other node, not
   with the sync and not as a push. A node that was broken into, or just holds
   an older copy, cannot change who can log in.
+- That rule is one decision, made before anything is written, and every
+  path that touches game logins asks it: the full sync, the refresh of login
+  times that runs when nothing else changed, the password push, the links
+  and their removals. On the master the answer is always no.
 - An official standby takes game logins from the master only: new ones,
   changed passwords and disabled ones. A password change is also pushed to
   the official nodes at once, signed, and checked against the node's pinned
@@ -151,6 +164,20 @@ the settings on the Loginserver tab also happen on that node only.
   accepts it from the master only, and it is never applied to a disabled
   login. A push a node did not take is noted in the
   audit log (`notApplied`); the next sync brings the master's copy anyway.
+- The master numbers every password it sets and every login it switches off
+  (`login_accounts.credential_rev`, higher each time). The number travels
+  with the password. A standby takes a pushed password only when its number
+  is higher than the one it holds, and takes the master's full copy unless it
+  already holds a higher one. Two changes that arrive in the wrong order end
+  on the later one.
+- The number is the last one plus one, or the time of the change in seconds
+  when that is higher. So after the master's database is restored from a
+  backup, the next password set on the master still wins on every standby.
+  Until then a standby keeps the later password it already holds for a login
+  and says so in its log (`kept as they are: this node already holds a newer
+  password`). To make a standby take the master's copy of every login, run
+  `UPDATE login_accounts SET credential_rev = 0;` on the standby; it takes
+  them with the next sync that carries a change to any game login.
 - A login is matched by its source and name. If the id it arrives with is
   held by a different login on the standby, nothing is moved and nothing is
   overwritten: both rows stay as they are, the conflict is logged on every
@@ -158,8 +185,21 @@ the settings on the Loginserver tab also happen on that node only.
   someone looks at it. A standby's own copy of the same login under another
   id is moved to the master's id only when that id is free.
 - The links between website accounts and game logins follow the master too,
-  with their proof (`proven_at`) and their removals. A link the master
-  removed, or the link of a login it disabled, is removed on the standby.
+  with their proof (`proven_at`). A standby takes a link only for a login it
+  holds under the master's id and name; the link of a login that is in
+  conflict (previous point) is left alone. Links are matched by the login
+  they are for, so a login that was unlinked and linked again on the master
+  ends up with the master's new link, and a link that changed owner never
+  keeps the last owner's proof.
+- A standby remembers which links it took from the master
+  (`account_login_links.received_from_node_id`). When the master says its
+  list is complete and a link taken from it is no longer on that list, the
+  standby removes it. A link made on the standby itself is never removed this
+  way. Nothing is removed when more than 25 links would go at once and that
+  is also more than a quarter of the links the standby took from the master:
+  that looks like a list cut short, and it is logged instead. A master on an
+  older version does not say whether its list is complete, so nothing is
+  removed on its word.
 - Website accounts, their sign-in methods and the admin list are taken from
   the master only.
 - Which nodes are official is the master's decision. Every node follows the
@@ -174,6 +214,39 @@ id, the first time that player logs in there.
 
 A standby must run a version with migration 016 before Microsoft or Yahoo
 sign-in is switched on at the master, or it cannot store those links.
+
+## World servers and their profiles on more than one node
+
+A world server is registered on the node its operator set it up on. When it
+connects through another node for a while (a failover), the row gets that
+node's number in `federation_source_node_id`, so the game's server list can
+send players there. That number is routing and nothing else.
+
+Where a world was registered is kept separately and never changes
+(`world_server_origins`: 0 for a world registered on this node, otherwise
+the node its copy first came from). A node changes a world row, its owner or
+its profile on another node's word only when that node is the world's
+origin. A world registered here stays as its operator left it, wherever it
+is connected.
+
+Nothing removes a world server or a profile by itself:
+
+- A copy another node no longer lists stays, as an offline world.
+- A world nobody has reported for 10 minutes is shown as down, in the game
+  and on the site, until it is reported again. If it was registered here, it
+  goes back to being listed as this node's own.
+- A profile whose world has not connected yet waits under the operator's
+  world server account. It is attached once that account has exactly one
+  world registered here and that world has no profile. If that is not
+  certain (two worlds, two waiting profiles, a profile already there), it is
+  left waiting and the web log says why
+  (`operator profile(s) left waiting`).
+- An operator cannot take over a profile that is kept under another world
+  server account; the site says so and changes nothing.
+
+An operator can still delete their own world server account on their account
+page. Apart from that, taking a world or a profile out for good is done by
+hand in the database, after a backup; no part of the sync does it.
 
 ## Sign-in providers
 
@@ -207,8 +280,7 @@ Signing in with a provider identity the site has not seen before:
   provider runs that mailbox itself (a gmail.com or Google Workspace address
   at Google, a Yahoo mail address at Yahoo), exactly one account holds the
   address as a verified one, and that account has no identity from the same
-  provider yet. One account never ends up with two Google identities this
-  way.
+  provider yet. One account never ends up with two Google identities.
 - If the address already belongs to an account and any of that is not true,
   the sign-in is refused. The person signs in the way they did before and
   connects the new provider under **Sign-in Methods**. This is always the
@@ -224,6 +296,11 @@ provider is connected only to the account that pressed **Connect** and is
 still the one logged in when the provider sends the person back. Connecting
 starts only from that button on the account page. Opening a sign-in address
 directly, or from a link on another site, only ever signs in.
+
+An account holds one identity per provider. Connecting and unlinking are
+decided while the account is locked, so two requests at the same moment
+cannot both go through. A provider can be unlinked only while another
+provider stays connected: an account always keeps a way to sign in.
 
 New accounts are made by signing in with a provider. Email sign-up is closed;
 accounts that already have a website password keep using it.

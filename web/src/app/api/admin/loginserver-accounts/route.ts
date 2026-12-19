@@ -153,22 +153,31 @@ export async function POST(req: NextRequest) {
         // A login that came from login.eqemulator.net keeps a password set
         // here only on login servers that know the rule. Until every one of
         // them does, an older one would put the upstream password back.
+        // Written straight to the login's row, whatever its source. (The
+        // loginserver's own update call only finds "local" accounts.)
+        const hash = await createScryptHash(newPassword);
+        // Asked as the last thing before the write, of the login servers as
+        // they are now: a node counts only while its report is a few minutes
+        // old at most (lib/managed-passwords.ts).
         if (!isOwnSource(account.sourceLoginserver)) {
-          const readiness = await getSitePasswordReadiness();
+          const readiness = await getSitePasswordReadiness({ fresh: true });
           if (!readiness.ready) {
+            const outdated = readiness.waitingOn.filter((n) => !readiness.notHeardFrom.includes(n));
+            const parts: string[] = [];
+            if (outdated.length > 0) {
+              parts.push(`${outdated.join(", ")} still ${outdated.length === 1 ? "runs" : "run"} a login server that would undo this password (update ${outdated.length === 1 ? "it" : "them"} first)`);
+            }
+            if (readiness.notHeardFrom.length > 0) {
+              parts.push(`${readiness.notHeardFrom.join(", ")} ${readiness.notHeardFrom.length === 1 ? "has" : "have"} not reported in the last few minutes`);
+            }
             return NextResponse.json(
-              {
-                error: `Not yet: ${readiness.waitingOn.join(", ")} still ${readiness.waitingOn.length === 1 ? "runs" : "run"} a login server that would undo this password. Update ${readiness.waitingOn.length === 1 ? "it" : "them"} first.`,
-                code: "login_servers_not_ready",
-              },
+              { error: `Not yet: ${parts.join("; ")}.`, code: "login_servers_not_ready" },
               { status: 409 }
             );
           }
         }
-        // Written straight to the login's row, whatever its source. (The
-        // loginserver's own update call only finds "local" accounts.)
-        const hash = await createScryptHash(newPassword);
-        if (!(await setGameLoginPassword(account.id, account.accountName, hash))) {
+        const change = await setGameLoginPassword(account.id, account.accountName, hash);
+        if (!change.changed) {
           // Gone, or switched off: a disabled login is never given a password again.
           return NextResponse.json({ error: "Account not found or disabled" }, { status: 404 });
         }
@@ -182,7 +191,8 @@ export async function POST(req: NextRequest) {
           await broadcastPasswordChange(
             { id: account.id, accountName: account.accountName, source: account.sourceLoginserver },
             hash,
-            true
+            true,
+            change.rev
           );
         } catch (err) {
           console.error("[admin] password broadcast failed:", err);

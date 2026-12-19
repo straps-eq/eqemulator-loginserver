@@ -96,12 +96,9 @@ export async function validateExternalCredentials(username: string, password: st
   );
 }
 
-export async function updatePassword(username: string, newPassword: string) {
-  return apiRequest("POST", "/v1/account/credentials/update/local", {
-    username,
-    password: newPassword,
-  });
-}
+// There is no call for the loginserver's own password update here on
+// purpose. The site writes a game login's password itself, in one statement
+// that names the login and its owner (lib/game-login-store.ts).
 
 // ── Server APIs ──
 

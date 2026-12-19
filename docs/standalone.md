@@ -33,8 +33,11 @@ refused, puts things back to normal.
 
 While it is not asking, a login that would have needed login.eqemulator.net is
 refused at once and everyone else gets in without a delay. Nothing needs to be
-restarted. At most 4 checks are ever on their way at the same time, so a
-burst of them cannot queue up behind each other.
+restarted. At most 3 checks are ever on their way at the same time, so a
+burst of them cannot queue up behind each other, and the loginserver's own
+health check always has a free worker. A check is counted out again however
+it ends. A reply from login.eqemulator.net that is too short or cannot be
+read counts as no answer.
 
 In the loginserver log:
 
@@ -50,7 +53,7 @@ The reason is one of:
 |---|---|
 | `paused, N seconds left` | login.eqemulator.net went silent, see above. |
 | `one check after the pause is under way` | The pause is over and the one check that tests it has not come back yet. |
-| `busy` | 4 checks are already on their way. |
+| `busy` | 3 checks are already on their way. |
 | `switched off` | The switch below is off. |
 | `switch not read yet` | The loginserver has not been able to read the switch since it started. |
 | `password set on the website` | That login's password belongs to the site, so login.eqemulator.net has no say. |
@@ -75,10 +78,24 @@ node; standby nodes follow within a minute. The setting is the row
 A loginserver that has just started reads the setting before it asks
 anything. If the database cannot be read at that moment, it asks nothing
 until it can, so an "off" is never skipped because of a database hiccup. A
-value it has read before stands through a later hiccup. Logins made on the
-site and logins with a saved password work the whole time. On a database the
-website has not upgraded yet (no `platform_config` table to read) the switch
-counts as on, which is how every earlier version behaved.
+value it has read before stands through any later error, whatever the error
+is: a switch that was read as off is never turned back on by a failed read.
+Logins made on the site and logins with a saved password work the whole time.
+
+There is one case where the switch counts as on without having been read: a
+database the website has not upgraded at all. The loginserver takes that to
+be the case only when both are true: it cannot read `platform_config` (the
+table is missing, or its database user has no right to read it) and
+`login_accounts` has no `password_managed` column. That is how every earlier
+version behaved, and nobody can have turned the switch off there. If the
+column is there but the setting still cannot be read, the switch counts as
+not read and nothing is asked. The log says which:
+
+```
+LSPX | Upstream switch has no setting to read (website not migrated yet), it is [on]
+LSPX | Upstream switch cannot be read (this server's database user has no SELECT on platform_config, see migration 017), not asking upstream until it can
+LSPX | Upstream switch could not be read, it stays [off]
+```
 
 Turn it off when login.eqemulator.net is gone for good, or when nothing should
 be sent there any more.
@@ -94,6 +111,11 @@ The loginserver refuses a login rather than guess:
 - A password that came back as accepted is saved only over the exact hash
   that was checked. If the site set a password in the same moment, the site's
   password stays.
+- The same goes for every other password the loginserver writes by itself:
+  the replacement of an old-style hash at login, and the password update of
+  its web API and command line. None of them changes a login made on the
+  site or a password set there, and a login whose old-style hash could not
+  be replaced because the row changed in that moment is refused.
 - If login.eqemulator.net knows a name under a different account id than the
   one saved here, the login is refused and the saved login is left alone:
 

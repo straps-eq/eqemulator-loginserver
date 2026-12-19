@@ -57,7 +57,16 @@ export async function POST(request: NextRequest) {
       .from(loginAccounts)
       .where(eq(loginAccounts.accountName, username));
 
-    let matched: (typeof lsAccounts)[number] | null = null;
+    // The login that gets linked, and the stored hash that stands for the
+    // proof. Both come from the rows as they were read above, before any
+    // password was checked, or from a row this request made itself. Nothing
+    // is read again afterwards to stand in for it: the link below is made
+    // only while the login still holds exactly this hash, so a password set
+    // by someone else while this request was under way links nothing.
+    type Matched = { id: number; accountName: string; sourceLoginserver: string | null; accountPassword: string };
+    let matched: Matched | null = null;
+    const sameName = (a: { accountName: string }) => a.accountName.toLowerCase() === username.toLowerCase();
+    const sourceOf = (a: { sourceLoginserver: string | null }) => (a.sourceLoginserver ?? "").trim().toLowerCase() || "local";
 
     // Verify password against stored hash
     for (const acct of lsAccounts) {
@@ -73,15 +82,10 @@ export async function POST(request: NextRequest) {
       const localId = Number(localResult.data?.data?.account_id);
       if (localResult.ok && Number.isInteger(localId) && localId > 0) {
         // The API checked one "local" account and says which: that one is
-        // linked, not another login that shares its name.
-        const rows = await db.select().from(loginAccounts).where(eq(loginAccounts.id, localId)).limit(1);
-        if (
-          rows.length > 0 &&
-          rows[0].sourceLoginserver === "local" &&
-          rows[0].accountName.toLowerCase() === username.toLowerCase()
-        ) {
-          matched = rows[0];
-        }
+        // linked, not another login that shares its name, and as it was
+        // read before the check.
+        const checked = lsAccounts.find((a) => a.id === localId && sourceOf(a) === "local" && sameName(a));
+        if (checked) matched = checked;
       }
     }
 
@@ -101,42 +105,47 @@ export async function POST(request: NextRequest) {
       const extResult = await validateExternalCredentials(username, password);
       const upstreamId = Number(extResult.data?.data?.account_id);
       if (extResult.ok && Number.isInteger(upstreamId) && upstreamId > 0) {
-        // Cache the account locally with a scrypt hash of the password
-        const hash = await createScryptHash(password);
-        try {
-          await db.insert(loginAccounts).values({
-            id: upstreamId,
-            accountName: username,
-            accountPassword: hash,
-            accountEmail: "",
-            sourceLoginserver: UPSTREAM_SOURCE,
-            lastIpAddress: "",
-            lastLoginDate: new Date(),
-            createdAt: new Date(),
-            updatedAt: new Date(),
-          });
-        } catch (insertErr: unknown) {
-          // ID conflict — account may already exist with different name or was just synced
-          const msg = insertErr instanceof Error ? insertErr.message : "";
-          if (!msg.includes("Duplicate")) throw insertErr;
-        }
-
-        const cached = await db
-          .select()
-          .from(loginAccounts)
-          .where(eq(loginAccounts.id, upstreamId))
-          .limit(1);
-
-        // Only the upstream login that was just verified: if the id is held
-        // by a different login here, or its password has been set on this
-        // site in the meantime, there is nothing safe to link.
-        if (
-          cached.length > 0 &&
-          cached[0].sourceLoginserver === UPSTREAM_SOURCE &&
-          cached[0].accountName.toLowerCase() === username.toLowerCase() &&
-          cached[0].passwordManaged !== 1
-        ) {
-          matched = cached[0];
+        const saved = lsAccounts.find((a) => sourceOf(a) === UPSTREAM_SOURCE) ?? null;
+        if (saved) {
+          // The login is saved here already. It is the one the upstream
+          // means only under the same id, and it is linked as it was read
+          // before the upstream was asked. (One with a password set on this
+          // site never gets here: mayAskUpstream.)
+          if (saved.id === upstreamId && saved.passwordManaged !== 1) matched = saved;
+        } else {
+          // Not saved yet: save it with a scrypt hash of the password that
+          // was just checked. The row is this request's own, so its hash is
+          // known without reading it back.
+          const hash = await createScryptHash(password);
+          try {
+            await db.insert(loginAccounts).values({
+              id: upstreamId,
+              accountName: username,
+              accountPassword: hash,
+              accountEmail: "",
+              sourceLoginserver: UPSTREAM_SOURCE,
+              lastIpAddress: "",
+              lastLoginDate: new Date(),
+              createdAt: new Date(),
+              updatedAt: new Date(),
+            });
+            matched = { id: upstreamId, accountName: username, sourceLoginserver: UPSTREAM_SOURCE, accountPassword: hash };
+          } catch (insertErr: unknown) {
+            const msg = insertErr instanceof Error ? insertErr.message : "";
+            if (!msg.includes("Duplicate")) throw insertErr;
+            // The row appeared while this request was under way (the login
+            // server or the sync saved it), or the id is held by a different
+            // login. The first is safe to try again, when the row is read
+            // before the check; the second is nothing that can be linked.
+            const now = await db.select().from(loginAccounts).where(eq(loginAccounts.id, upstreamId)).limit(1);
+            if (now.length > 0 && sourceOf(now[0]) === UPSTREAM_SOURCE && sameName(now[0])) {
+              return NextResponse.json(
+                { error: "This game login changed while it was being linked. Try again." },
+                { status: 409 }
+              );
+            }
+            console.warn(`[link] upstream id ${upstreamId} for "${username}" is held by another login here; nothing linked`);
+          }
         }
       }
     }
