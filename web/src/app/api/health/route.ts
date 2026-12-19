@@ -85,9 +85,11 @@ export async function GET(request: Request) {
         query: `SELECT COUNT(*) AS cnt FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='server_profiles' AND COLUMN_NAME='world_server_id' AND IS_NULLABLE='YES'`,
       },
       // Keys the code relies on (one origin per world, one access row per
-      // account, invite codes unique).
+      // account, invite codes unique, one profile per world for the sync's
+      // profile upsert).
       ...[
         ["world_server_origins", "world_server_id"],
+        ["server_profiles", "world_server_id"],
         ["game_login_access", "platform_account_id"],
         ["game_login_invites", "code"],
       ].map(([table, column]) => ({

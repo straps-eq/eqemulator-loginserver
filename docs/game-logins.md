@@ -251,21 +251,37 @@ An older master also keeps its own housekeeping until it is upgraded. In
 1.7.19 that removes a world row routed through another node when a world of
 the same name is connected locally, or when that node stops listing it, and
 removes profiles whose world row is gone. So pause the 1.7.19 master's sync
-for the time between the two upgrades. On the master, in `/opt/eqemu`:
+for the time between the two upgrades. On the master, in `/opt/eqemu` (add
+`-f docker-compose.release.yml` to both `docker compose` commands on a node
+that runs that file):
 
 ```bash
 cp .env ~/env-before-release
 sed -i 's/^FEDERATION_SYNC_SECRET=.*/FEDERATION_SYNC_SECRET=/' .env
-docker compose up -d web       # recreates the website only; logins go on
+docker compose up -d --no-deps web    # recreates the website only; logins go on
+docker compose exec -T web sh -c 'test -z "$FEDERATION_SYNC_SECRET" && echo "sync paused" || echo "STILL SET"'
 ```
 
-Without that value 1.7.19 runs no sync cycle (and so no housekeeping), and
-a peer's "please sync" call does nothing either. Do not press **Sync Now**
-on the master meanwhile. The master's loginserver keeps answering logins,
-and the standby keeps reading the master's data. The master's upgrade puts
-the value back: before it, copy the line back from `~/env-before-release`
-(the upgrade recreates the website, which then picks it up). Take a backup
-of the master's database first in any case.
+The last line must print `sync paused` (it shows no value either way).
+Without that value 1.7.19 runs no sync cycle (and so no housekeeping), and a
+peer's "please sync" call does nothing either; its log still says
+`auto-sync started`, which means nothing here. The master's loginserver
+keeps answering logins, and the standby keeps reading the master's data.
+Two things still run on the master and are left alone for this short
+window: the admin **Sync Now** button (do not press it) and an operator
+deleting their own world server account on their account page.
+
+The 1.7.19 loginserver also still writes a world's owner when it
+reconnects, as it always has: a world that reconnects without its world
+server account login can lose its owner there. So owner corrections (the
+"Who owns a world" report) are made after the master's upgrade, not before,
+and the owner lists taken before the release are compared with the owners
+after it. The new standby never clears an owner because the master's row
+has none.
+
+The master's upgrade puts the value back: before it, copy the line back
+from `~/env-before-release` (the upgrade recreates the website, which then
+picks it up). Take a backup of the master's database first in any case.
 
 Do not roll the master's website back to 1.7.19 after this version ran
 there. 1.7.19's housekeeping removes every profile without a world row, and
@@ -487,45 +503,70 @@ tells the two apart. A world without an origin is changed by no other node,
 so it stays exactly as it is, and the web log lists such worlds when the
 list changes (`have no origin on record`).
 
-On a standby that has only ever held copies of the master's worlds, record
-them as copies after the upgrade, in the database:
+A standby's copies of the master's worlds are recorded as the master's one
+by one, from a reviewed list, and only once both nodes run this version.
+Once a row is on record as the master's copy, the master's next full sync
+replaces its profile with the master's, so each world on the list has to
+pass three checks first.
+
+1. **Its profile is the same on both nodes**, or what should stay has been
+   copied to the master's site. Run on each node (read only); the
+   fingerprint covers every profile field the sync writes, and the banner by
+   its file name. Compare the banner files themselves with
+   `sha256sum uploads/banners/*` on both nodes.
+
+   ```sql
+   SELECT w.id, w.short_name, w.federation_source_node_id AS routed_through, o.origin_node_id,
+          a.account_name AS owner, p.id AS profile_id,
+          LEFT(SHA2(CONCAT_WS('|', COALESCE(p.description, ''), COALESCE(p.website_url, ''), COALESCE(p.discord_url, ''),
+               COALESCE(SUBSTRING_INDEX(p.banner_image_url, '/', -1), ''), COALESCE(p.expansion_era, ''),
+               COALESCE(p.custom_ruleset, ''), COALESCE(p.tags, ''), COALESCE(p.display_tier, ''),
+               COALESCE(p.show_player_count, '')), 256), 12) AS profile_fingerprint
+     FROM login_world_servers w
+     LEFT JOIN world_server_origins o ON o.world_server_id = w.id
+     LEFT JOIN login_server_admins a ON a.id = w.login_server_admin_id
+     LEFT JOIN server_profiles p ON p.world_server_id = w.id
+    ORDER BY w.short_name, w.id;
+   -- profiles still waiting for their world
+   SELECT p.id, a.account_name, p.updated_at FROM server_profiles p
+     LEFT JOIN login_server_admins a ON a.id = p.login_server_admin_id
+    WHERE p.world_server_id IS NULL OR p.world_server_id = 0;
+   ```
+
+   A world that has a profile on one node and none on the other counts as
+   different.
+2. **Its owner is the same account on both nodes** (same name in the
+   `owner` column, and the same fingerprint in the account lists under
+   "World server accounts on more than one node").
+3. **Its operator can manage it on the master.** On the master (read only):
+
+   ```sql
+   SELECT w.short_name, a.account_name AS owner, COUNT(l.id) AS website_links
+     FROM login_world_servers w
+     LEFT JOIN login_server_admins a ON a.id = w.login_server_admin_id
+     LEFT JOIN world_server_admin_links l ON l.login_server_admin_id = a.id
+    WHERE w.short_name IN ('<name>', '<name>')
+    GROUP BY w.id;
+   ```
+
+   An owner with 0 website links on the master cannot edit that world's
+   profile there. Leave such a world out of the list: its record on the
+   standby stays as it is, and its operator goes on managing it there.
+
+Look at every world in the first query whose origin is 0 or empty although
+it is the master's: a master's world that once failed over to the standby
+got origin 0 from migration 017, including one that is connected to the
+standby right now (`routed_through` empty). Then, on the standby, with the
+ids that passed all three checks and the master's node id (the `id` of the
+master in `federation_nodes` on the standby):
 
 ```sql
+-- worlds with no origin yet
 INSERT IGNORE INTO world_server_origins (world_server_id, origin_node_id)
-SELECT id, federation_source_node_id FROM login_world_servers
- WHERE federation_source_node_id > 0 AND COALESCE(last_ip_address, '') = '';
-```
-
-Run it only where every such row is known to be a copy. Once a row is on
-record as the master's copy, the master's next full sync replaces its
-profile with the master's. So before running it, compare those worlds'
-profiles on both nodes (read only, on each node):
-
-```sql
-SELECT w.short_name, p.updated_at, LEFT(SHA2(CONCAT_WS('|', COALESCE(p.description, ''), COALESCE(p.website_url, ''),
-       COALESCE(p.discord_url, ''), COALESCE(p.banner_image_url, ''), COALESCE(p.expansion_era, ''),
-       COALESCE(p.custom_ruleset, ''), COALESCE(p.tags, '')), 256), 12) AS profile_fingerprint
-  FROM login_world_servers w JOIN server_profiles p ON p.world_server_id = w.id
- ORDER BY w.short_name;
-```
-
-A world whose fingerprint differs between the two nodes has a profile that
-was changed on the standby. Copy what should stay to the master's site
-first, or leave that world out of the statement and record it alone.
-
-Migration 017 already gave origin 0 (registered here) to every world that
-connected to the standby at some time, which includes the master's worlds
-that failed over to it. `INSERT IGNORE` does not change a record that is
-there. Review those one by one in the list further down (`origin_node_id`
-0 and `routed_through` the master), and correct a world that is really the
-master's with the `UPDATE` shown there, after comparing its profile as
-above.
-
-For a single world:
-
-```sql
-INSERT IGNORE INTO world_server_origins (world_server_id, origin_node_id)
-VALUES (<world id>, <the node it came from, or 0 for registered here>);
+SELECT id, <master node id> FROM login_world_servers WHERE id IN (<ids>);
+-- worlds migration 017 recorded as the standby's own
+UPDATE world_server_origins SET origin_node_id = <master node id>
+ WHERE origin_node_id = 0 AND world_server_id IN (<ids>);
 ```
 
 Then, on the same node, open **Admin**, **Federation** and press **Sync

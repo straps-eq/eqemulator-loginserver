@@ -480,8 +480,10 @@ async function handleSyncData(req: NextRequest) {
     })
     .from(loginWorldServers);
 
-  // Export server admins (full federation view, exclude blank/junk names)
-  const admins = !wants("admins") ? [] : await db
+  // Export server admins (full federation view, exclude blank/junk names).
+  // `own` says the row is this node's own account and not a copy it holds of
+  // another node's, so a receiver that gets one name twice knows which is which.
+  const admins = !wants("admins") ? [] : (await db
     .select({
       id: loginServerAdmins.id,
       account_name: loginServerAdmins.accountName,
@@ -490,9 +492,11 @@ async function handleSyncData(req: NextRequest) {
       last_name: loginServerAdmins.lastName,
       email: loginServerAdmins.email,
       registration_date: loginServerAdmins.registrationDate,
+      source: loginServerAdmins.federationSourceNodeId,
     })
     .from(loginServerAdmins)
-    .where(sql`account_name != '' AND account_name IS NOT NULL`);
+    .where(sql`account_name != '' AND account_name IS NOT NULL`))
+    .map(({ source, ...a }) => ({ ...a, own: !(Number(source ?? 0) > 0) }));
 
   // Export the profiles that belong to a world, with that world's id here, so
   // a receiver can tell which of two rows with one short name it belongs to.
@@ -650,8 +654,9 @@ async function handleSyncData(req: NextRequest) {
     // The collections that are this node's whole list, not a part of it. A
     // standby removes a link the master no longer has only when the master
     // says so here; an empty or missing list alone never removes anything.
-    // Said only when the links were really sent.
-    complete: givesGameLogins ? ["login_links"] : [],
+    // Said only when the links were really sent. "accounts" says the game
+    // logins were sent in full, so a standby may report what it kept back.
+    complete: givesGameLogins ? ["login_links", "accounts"] : [],
     live_servers: liveServers,
     live_servers_known: liveKnown,
     timestamp: Date.now(),

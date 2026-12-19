@@ -1,7 +1,7 @@
 import { db } from "@/lib/db";
 import { loginWorldServers, serverProfiles, platformConfig, federationNodes } from "@/db/schema";
 import { inArray, eq } from "drizzle-orm";
-import http from "http";
+import { readLocalServerList } from "@/lib/federation/local-server-list";
 import { dedupeLiveServers } from "@/lib/loginserver-api";
 import { getClientSupportSummaries, type ClientSupportSummary } from "@/lib/client-probe/store";
 import { activityFor, publicStatus, parseThresholds, DEFAULT_THRESHOLDS, type Activity, type ActivityThresholds } from "@/lib/activity";
@@ -73,24 +73,8 @@ let lastSyncTime = 0;
 const SYNC_INTERVAL_MS = 60_000;
 
 async function getLiveServers() {
-  const apiUrl = process.env.LOGINSERVER_API_URL || "http://loginserver:6000";
-  const token = process.env.LOGINSERVER_API_TOKEN || "";
-  return new Promise<any[]>((resolve) => {
-    const req = http.get(`${apiUrl}/v1/servers/list`, {
-      headers: { Authorization: `Bearer ${token}` },
-    }, (res) => {
-      let data = "";
-      res.on("data", (chunk) => data += chunk);
-      res.on("end", () => {
-        try {
-          const json = JSON.parse(data);
-          resolve(dedupeLiveServers(Array.isArray(json) ? json : []));
-        } catch { resolve([]); }
-      });
-    });
-    req.on("error", () => resolve([]));
-    req.setTimeout(5000, () => { req.destroy(); resolve([]); });
-  });
+  const list = await readLocalServerList();
+  return dedupeLiveServers((list ?? []) as any[]);
 }
 
 /** Activity thresholds from Admin -> tier settings; defaults if unset or unreadable. */

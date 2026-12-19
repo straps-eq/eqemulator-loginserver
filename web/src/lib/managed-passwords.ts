@@ -17,7 +17,7 @@
  * Logins made on the site (source "eqdev") need none of this: no
  * loginserver, old or new, asks the upstream about them.
  */
-import http from "http";
+import { boundedGet } from "@/lib/federation/local-server-list";
 import { pool } from "@/lib/db";
 import { FEDERATION_PROTOCOL, PROTOCOL_KEEPS_SITE_PASSWORDS } from "@/lib/version";
 import { sitePasswordReadiness, type SitePasswordReadiness } from "@/lib/game-login";
@@ -26,47 +26,15 @@ const API_URL = process.env.LOGINSERVER_API_URL || "http://loginserver:6000";
 const API_TOKEN = process.env.LOGINSERVER_API_TOKEN || "";
 
 /** What this node's loginserver says about itself, null when it does not answer or is too old to. */
-function askLoginserver(): Promise<{ revision?: unknown; managed_passwords?: unknown } | null> {
-  return new Promise((resolve) => {
-    let url: URL;
-    try {
-      url = new URL(`${API_URL}/v1/own_accounts`);
-    } catch {
-      resolve(null);
-      return;
-    }
-    const req = http.request(
-      {
-        hostname: url.hostname,
-        port: url.port,
-        path: url.pathname,
-        method: "GET",
-        headers: { Authorization: `Bearer ${API_TOKEN}` },
-      },
-      (res) => {
-        let data = "";
-        res.on("data", (chunk) => (data += chunk));
-        res.on("end", () => {
-          if (res.statusCode !== 200) {
-            resolve(null);
-            return;
-          }
-          try {
-            const parsed = JSON.parse(data);
-            resolve(parsed && typeof parsed === "object" ? parsed : null);
-          } catch {
-            resolve(null);
-          }
-        });
-      }
-    );
-    req.on("error", () => resolve(null));
-    req.setTimeout(3000, () => {
-      req.destroy();
-      resolve(null);
-    });
-    req.end();
-  });
+async function askLoginserver(): Promise<{ revision?: unknown; managed_passwords?: unknown } | null> {
+  const res = await boundedGet(`${API_URL}/v1/own_accounts`, { Authorization: `Bearer ${API_TOKEN}` }, { socketMs: 3000, deadlineMs: 5000 });
+  if (!res || res.statusCode !== 200) return null;
+  try {
+    const parsed = JSON.parse(res.body);
+    return parsed && typeof parsed === "object" ? parsed : null;
+  } catch {
+    return null;
+  }
 }
 
 let cached: { value: boolean; until: number } | null = null;

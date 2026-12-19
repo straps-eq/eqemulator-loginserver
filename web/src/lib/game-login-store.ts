@@ -177,7 +177,7 @@ const NAME_KEYS = ["source_loginserver_account_name", "uq_name_source"];
 
 export type CreateResult =
   | { ok: true; id: number }
-  | { ok: false; error: "name_taken" | "limit_reached" | "busy" };
+  | { ok: false; error: "name_taken" | "limit_reached" | "busy" | "out_of_ids" };
 
 /**
  * Creates a game login under our own source name with the next id of our
@@ -218,6 +218,10 @@ export async function createGameLogin(input: {
         conn
       );
       const id = nextOwnId(Math.max(Number(top[0]?.top ?? 0), Number(top[0]?.last ?? 0) || 0, floor));
+      if (id === null) {
+        console.error("[game-logins] no id left in the range for site-made logins (the highest is already the column's limit)");
+        return { ok: false, error: "out_of_ids" };
+      }
       await conn.beginTransaction();
       try {
         // The mark is written with the login, so it is never behind it.

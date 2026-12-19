@@ -192,6 +192,17 @@ fi
   eq "$ST_VERSION" 9.9.9 "kept upgrade recorded as running"
   eq "$(cat "$BLOCKED_FILE")" 9.9.9 "kept upgrade blocked for the timer"
   case "$(cat "$UNHEALTHY_FILE")" in "9.9.9: health check failed (x) (some containers may still run the previous images)") ok ;; *) bad "unhealthy file: $(cat "$UNHEALTHY_FILE")" ;; esac
+  # The install marker is written and read back before anything changes;
+  # a place it cannot be written makes the run stop first.
+  INSTALLING_FILE="$T/installing"
+  yes mark_installing
+  case "$(cat "$INSTALLING_FILE")" in "9.9.9 from 9.9.8, started "*) ok ;; *) bad "installing file: $(cat "$INSTALLING_FILE")" ;; esac
+  INSTALLING_FILE="$T/no-such-dir/installing"
+  no mark_installing
+  # A marker that cannot be written leaves the earlier one in place.
+  INSTALLING_FILE="$T/installing"; UNHEALTHY_FILE="$T/no-such-dir/unhealthy"
+  record_refused_rollback "health check failed (y)" 2>/dev/null
+  if [ -s "$INSTALLING_FILE" ]; then ok; else bad "install marker removed when the unhealthy marker could not be written"; fi
   echo "PASS=$PASS FAIL=$FAIL" >"$T/sub.result"
 )
 # shellcheck disable=SC1091

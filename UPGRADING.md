@@ -153,17 +153,25 @@ re-checks config, migrations and images and changes nothing if all match.
   lock as a run by hand, so the two never overlap. Then:
 
   ```bash
-  cd /opt/eqemu
-  scripts/deploy.sh X.Y.Z --dry-run      # the node's copy checks the signed release.json and fetches tag vX.Y.Z,
-                                         # refusing it unless it is the commit the signature names
-  git rev-parse vX.Y.Z                   # must start with the "commit ..." printed in "release.json verified"
-  git show vX.Y.Z:scripts/deploy.sh > ~/deploy-X.Y.Z.sh
-  EQEMU_DIR=/opt/eqemu bash ~/deploy-X.Y.Z.sh X.Y.Z --dry-run
-  EQEMU_DIR=/opt/eqemu bash ~/deploy-X.Y.Z.sh X.Y.Z
+  (
+    set -euo pipefail
+    cd /opt/eqemu
+    # The node's copy checks the signed release.json, fetches tag vX.Y.Z and
+    # refuses it unless it is the commit the signature names.
+    scripts/deploy.sh X.Y.Z --dry-run 2>&1 | tee ~/dry-X.Y.Z.log
+    C="$(git rev-parse --verify 'refs/tags/vX.Y.Z^{commit}')"
+    grep -q "release.json verified: X.Y.Z .*commit ${C:0:12})" ~/dry-X.Y.Z.log   # the tag is the signed commit
+    git show "$C:scripts/deploy.sh" > ~/deploy-X.Y.Z.sh
+    EQEMU_DIR=/opt/eqemu bash ~/deploy-X.Y.Z.sh X.Y.Z --dry-run
+    EQEMU_DIR=/opt/eqemu bash ~/deploy-X.Y.Z.sh X.Y.Z
+  )
   ```
 
-  The script comes from the tag the signature was checked against, not from
-  a download, and it checks the release's signature and digests again itself.
+  Paste it as one block. Each line runs only if the one before it
+  succeeded, so a failed dry run never leads to a script taken from a tag
+  that was not checked; the parentheses keep that rule out of your shell.
+  The script comes from the commit the signature names, not from a
+  download, and it checks the release's signature and digests again itself.
   Afterwards the node's own `scripts/deploy.sh` is the new one; set `auto`
   back if you want it.
 - **Undo the last upgrade:** `scripts/deploy.sh --rollback` (add `--dry-run`

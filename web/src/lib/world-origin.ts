@@ -75,25 +75,25 @@ export async function worldsWithoutOrigin(exec: Exec = pool): Promise<Array<{ id
 }
 
 /**
- * A world of this world server account (owned by it, or the world its
- * profile belongs to) whose origin is another node, with that node's address
- * when known. Its profile and banner follow that node's copy, so an edit made
- * here would be replaced by the next sync: such edits are made there.
+ * The world a profile row belongs to, when that world was registered on
+ * another node, with that node's address when known. Its profile and banner
+ * follow that node's copy, so an edit made here would be replaced by the
+ * next sync: such edits are made there. A profile waiting for its world, and
+ * a world registered here or without an origin, give null.
  */
 export async function profileKeptElsewhere(
-  adminId: number,
+  worldServerId: number | null,
   exec: Exec = pool
 ): Promise<{ shortName: string; originNodeId: number; endpoint: string | null } | null> {
+  if (!worldServerId || worldServerId <= 0) return null;
   const [rows] = await exec.execute(
     `SELECT lws.short_name, o.origin_node_id, fn.endpoint_url
        FROM login_world_servers lws
        JOIN world_server_origins o ON o.world_server_id = lws.id AND o.origin_node_id > 0
        LEFT JOIN federation_nodes fn ON fn.id = o.origin_node_id
-      WHERE lws.login_server_admin_id = ?
-         OR lws.id IN (SELECT sp.world_server_id FROM server_profiles sp
-                        WHERE sp.login_server_admin_id = ? AND sp.world_server_id > 0)
-      ORDER BY lws.id LIMIT 1`,
-    [adminId, adminId]
+      WHERE lws.id = ?
+      LIMIT 1`,
+    [worldServerId]
   ) as unknown as [Array<{ short_name: string; origin_node_id: number; endpoint_url: string | null }>];
   if (rows.length === 0) return null;
   return { shortName: rows[0].short_name, originNodeId: Number(rows[0].origin_node_id), endpoint: rows[0].endpoint_url || null };

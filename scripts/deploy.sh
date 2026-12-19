@@ -90,6 +90,10 @@ BLOCKED_FILE="$STATE_DIR/updater-blocked-version"
 # back; cleared by a successful run. While it exists the timer reports
 # needs_operator instead of "up to date".
 UNHEALTHY_FILE="$STATE_DIR/updater-unhealthy"
+# Written (and read back) before an install changes anything, removed only
+# when the run ends ok or the previous version is confirmed back. Left behind
+# by a run that was killed or kept a failed upgrade.
+INSTALLING_FILE="$STATE_DIR/updater-installing"
 VERSIONS_FILE="$EQEMU_DIR/versions.env"
 VERSIONS_PREV="$EQEMU_DIR/versions.env.previous"
 LOCK_FILE="$EQEMU_DIR/.upgrade.lock"
@@ -102,7 +106,7 @@ E_ROLLED_BACK=7; E_NEEDS_OPERATOR=8
 MODE=""; REQ_VERSION=""; OPT_NOW=0; OPT_DOWNGRADE=0; DRY_RUN=0; SKIP_PRECHECK=0; OPT_TEST_ROLLBACK=0
 TMP=""; STAGE=""; SNAP=""
 FINALIZED=0; CHANGED=0; ROLLING_BACK=0
-CONFIG_SWAPPED=0; NGINX_CHANGED=0; RESTARTED=0; ROLLBACK_REFUSED=0; UNSAFE_WHY=""; RUN_TARGET=""
+CONFIG_SWAPPED=0; NGINX_CHANGED=0; RESTARTED=0; ROLLBACK_REFUSED=0; UNSAFE_WHY=""; RUN_TARGET=""; RECOVERING=0
 CUR_VERSION=""; CUR_SOURCE=""; FIRST_RUN=0; PREV_COMMIT=""; PREV_HEAD_REF=""
 TAG_COMMIT=""; RESTART_SINCE=""
 ST_VERSION=""; ST_PREV_VERSION=""; ST_PENDING=""; ST_SCHEMA=""
@@ -276,7 +280,7 @@ finish() {
   if [ "$code" = 0 ]; then log "$result${msg:+: $msg}"; else log "RESULT $result (exit $code)${msg:+: $msg}"; err="$msg"; fi
   # The timer repeats every 15 min: only notify when the outcome changes.
   if [ "$MODE" = auto ] && [ "$(status_get last_result)" = "$result" ] && [ "$(status_get last_error)" = "$err" ]; then same=1; fi
-  if [ "$result" = ok ] && [ "$DRY_RUN" = 0 ]; then rm -f "$UNHEALTHY_FILE"; fi
+  if { [ "$result" = ok ] || [ "$result" = rolled_back ]; } && [ "$DRY_RUN" = 0 ]; then rm -f "$UNHEALTHY_FILE" "$INSTALLING_FILE"; fi
   write_status "$result" "$err"
   if [ "$same" = 0 ] && [ "$DRY_RUN" = 0 ]; then
     case "$result" in
@@ -307,6 +311,7 @@ on_exit() {
     if [ "$CHANGED" = 1 ] && [ "$ROLLING_BACK" = 0 ]; then
       log "unexpected error (exit $rc) after changes started: rolling back"
       if rollback_changes "unexpected error (exit $rc)"; then
+        rm -f "$INSTALLING_FILE"
         write_status rolled_back "unexpected error (exit $rc); rolled back"
         notify "rolled_back: unexpected error (exit $rc)"
         rc=$E_ROLLED_BACK
@@ -611,9 +616,9 @@ loginserver_grant_health() {
   [ "$n" = 0 ] && return 0
   # A table grant on platform_config or a grant on the whole database, for the
   # loginserver's user (eqemu_ls, as in migration 017), in this database.
-  n="$(db_query "SELECT (SELECT COUNT(*) FROM information_schema.TABLE_PRIVILEGES WHERE table_schema=DATABASE() AND table_name='platform_config' AND grantee LIKE '''eqemu\_ls''@%' AND privilege_type='SELECT') + (SELECT COUNT(*) FROM information_schema.SCHEMA_PRIVILEGES WHERE table_schema=DATABASE() AND grantee LIKE '''eqemu\_ls''@%' AND privilege_type='SELECT')" 2>/dev/null)" \
+  n="$(db_query "SELECT (SELECT COUNT(*) FROM information_schema.TABLE_PRIVILEGES WHERE table_schema=DATABASE() AND table_name='platform_config' AND grantee = '''eqemu_ls''@''%''' AND privilege_type='SELECT') + (SELECT COUNT(*) FROM information_schema.SCHEMA_PRIVILEGES WHERE table_schema=DATABASE() AND grantee = '''eqemu_ls''@''%''' AND privilege_type='SELECT')" 2>/dev/null)" \
     || { HEALTH_ERR="cannot read the loginserver's grants"; return 1; }
-  [ "$n" != 0 ] || { HEALTH_ERR="eqemu_ls has no SELECT on platform_config (migration 017 grant missing)"; return 1; }
+  [ "$n" != 0 ] || { HEALTH_ERR="'eqemu_ls'@'%' has no SELECT on platform_config (migration 017 grant missing)"; return 1; }
 }
 
 node_health() { HEALTH_ERR=""; web_health "${1:-}" && loginserver_health && loginserver_grant_health; }
@@ -1198,7 +1203,18 @@ record_refused_rollback() { # WHY
   [ -n "$RUN_TARGET" ] || return 0
   ST_VERSION="$RUN_TARGET"; ST_PENDING=""; ST_PREV_VERSION="$CUR_VERSION"
   echo "$RUN_TARGET" >"$BLOCKED_FILE" 2>/dev/null || true
-  printf '%s\n' "$RUN_TARGET: $1 (some containers may still run the previous images)" >"$UNHEALTHY_FILE" 2>/dev/null || true
+  if ! printf '%s\n' "$RUN_TARGET: $1 (some containers may still run the previous images)" 2>/dev/null >"$UNHEALTHY_FILE"; then
+    # The install marker written before the changes is still there, so the
+    # timer goes on refusing; say why this one is missing.
+    warn "could not write $UNHEALTHY_FILE; $INSTALLING_FILE stays and keeps the timer at needs_operator"
+  fi
+}
+
+# Before an install changes anything: write the install marker and read it
+# back. A run that cannot do that changes nothing.
+mark_installing() {
+  printf '%s\n' "$RUN_TARGET from $CUR_VERSION, started $(date -u +%Y-%m-%dT%H:%M:%SZ)" 2>/dev/null >"$INSTALLING_FILE" || return 1
+  [ -s "$INSTALLING_FILE" ]
 }
 
 # Restore versions.env.previous (falling back to :previous tags for any digest
@@ -1317,16 +1333,21 @@ main() {
   [ -n "$CUR_VERSION" ] || finish needs_operator "$E_PREFLIGHT" "cannot determine the running version (no versions.env, no image label, no git tag)"
 
   # After an upgrade that failed its checks and was kept (no automatic
-  # rollback), the timer reports needs_operator and changes nothing until an
-  # operator runs deploy.sh by hand and that run finishes ok. A quick health
-  # check here is not enough to clear it: some containers may still run the
-  # old images, and only a full run re-checks images, nginx, the loginserver
-  # and the heartbeat.
-  if [ "$MODE" = auto ] && [ -f "$UNHEALTHY_FILE" ] && [ "$DRY_RUN" = 0 ]; then
-    local was
-    was="$(head -c 500 "$UNHEALTHY_FILE" 2>/dev/null || true)"
-    ST_VERSION="$CUR_VERSION"
-    finish needs_operator "$E_NEEDS_OPERATOR" "a kept upgrade needs an operator ($was); run deploy.sh ${CUR_VERSION} by hand, which re-installs it and clears this once it finishes ok"
+  # rollback), or a run that ended before it could finish, the timer reports
+  # needs_operator and changes nothing until an operator runs deploy.sh by
+  # hand and that run finishes ok. A quick health check here is not enough to
+  # clear it: some containers may still run the old images, and only a full
+  # run re-checks images, nginx, the loginserver and the heartbeat.
+  local was=""
+  [ -f "$UNHEALTHY_FILE" ] && was="kept upgrade: $(head -c 300 "$UNHEALTHY_FILE" 2>/dev/null || true)"
+  [ -z "$was" ] && [ -f "$INSTALLING_FILE" ] && was="install not finished: $(head -c 300 "$INSTALLING_FILE" 2>/dev/null || true)"
+  if [ -n "$was" ] && [ "$DRY_RUN" = 0 ]; then
+    if [ "$MODE" = auto ]; then
+      ST_VERSION="$CUR_VERSION"
+      finish needs_operator "$E_NEEDS_OPERATOR" "an earlier upgrade needs an operator ($was); run deploy.sh ${CUR_VERSION} by hand, which re-installs it and clears this once it finishes ok"
+    fi
+    RECOVERING=1
+    log "recovering from: $was (every gate runs again, and the website is recreated)"
   fi
 
   # ── 1a. Decide the target from signed manifests ──
@@ -1415,6 +1436,7 @@ main() {
   pull_and_verify_images
 
   # ── 4. Config migration ──
+  mark_installing || finish failed "$E_FAIL" "cannot write $INSTALLING_FILE; nothing was changed"
   CHANGED=1
   notify "upgrading $CUR_VERSION -> $target (loginserver restarts last)"
   swap_config
@@ -1441,6 +1463,11 @@ main() {
   RESTARTED=1
   log "restart: docker compose up -d --remove-orphans (loginserver last)"
   compose_up_ordered
+  if [ "$RECOVERING" = 1 ]; then
+    # So the heartbeat gate sees this website start, whatever it checked last time.
+    log "restart: recreating the website for the recovery run"
+    compose up -d --no-deps --force-recreate web
+  fi
 
   # ── 7. Health gates ──
   if run_gates "$CF_SOAK" "$M_SCHEMA_VERSION"; then

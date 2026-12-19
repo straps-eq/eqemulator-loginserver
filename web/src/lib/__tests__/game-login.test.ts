@@ -133,6 +133,8 @@ test("ids for our own logins start at the reserved range and count up", () => {
   assert.equal(OWN_ID_START, 100_000_000);
   assert.equal(nextOwnId(null), OWN_ID_START);
   assert.equal(nextOwnId(undefined), OWN_ID_START);
+  assert.equal(nextOwnId(4_294_967_294), 4_294_967_295);
+  assert.equal(nextOwnId(4_294_967_295), null);
   assert.equal(nextOwnId(0), OWN_ID_START);
   assert.equal(nextOwnId(2_500_000), OWN_ID_START); // an upstream id is never a base
   assert.equal(nextOwnId(OWN_ID_START), OWN_ID_START + 1);

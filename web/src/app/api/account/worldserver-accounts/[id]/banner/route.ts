@@ -87,13 +87,6 @@ export async function POST(
       return NextResponse.json({ error: "Not authorized" }, { status: 403 });
     }
 
-    // A world registered on another node keeps its banner there (the next
-    // sync would replace one uploaded here).
-    const elsewhere = await profileKeptElsewhere(adminId);
-    if (elsewhere) {
-      return NextResponse.json({ error: profileKeptElsewhereMessage(elsewhere), code: "profile_elsewhere" }, { status: 409 });
-    }
-
     const declared = Number(request.headers.get("content-length") || 0);
     if (declared > MAX_FILE_SIZE + 64 * 1024) {
       return NextResponse.json({ error: "File too large (max 5MB)" }, { status: 400 });
@@ -153,6 +146,12 @@ export async function POST(
         { error: "This world's profile is kept under a different world server account, so it was not changed. Ask an admin to look at it." },
         { status: 409 }
       );
+    }
+    // The world of exactly this profile row: one registered on another node
+    // keeps its banner there (the next sync would replace one uploaded here).
+    const elsewhere = await profileKeptElsewhere(row.worldServerId);
+    if (elsewhere) {
+      return NextResponse.json({ error: profileKeptElsewhereMessage(elsewhere), code: "profile_elsewhere" }, { status: 409 });
     }
     // Save to disk
     try {

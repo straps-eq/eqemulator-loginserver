@@ -256,8 +256,15 @@ export function createBlock(input: CreateAccessInput): CreateBlock | null {
   return null;
 }
 
-/** The next free id in our range, given the highest id already in it. */
-export function nextOwnId(highestInRange: number | null | undefined): number {
+/** The largest id login_accounts.id can hold (INT UNSIGNED). */
+export const OWN_ID_MAX = 4_294_967_295;
+
+/**
+ * The next free id in our range, given the highest id already in it, or
+ * null when the range is used up (the column cannot hold the next one).
+ */
+export function nextOwnId(highestInRange: number | null | undefined): number | null {
   const top = Number(highestInRange ?? 0);
-  return top >= OWN_ID_START ? top + 1 : OWN_ID_START;
+  const next = top >= OWN_ID_START ? top + 1 : OWN_ID_START;
+  return next > OWN_ID_MAX ? null : next;
 }

@@ -103,12 +103,6 @@ export async function PUT(
     if (body.action === "update_profile") {
       const { description, websiteUrl, discordUrl, expansionEra } = body;
 
-      // A world registered on another node: its profile follows that node's
-      // copy, so a change saved here would be replaced by the next sync.
-      const elsewhere = await profileKeptElsewhere(adminId);
-      if (elsewhere) {
-        return NextResponse.json({ error: profileKeptElsewhereMessage(elsewhere), code: "profile_elsewhere" }, { status: 409 });
-      }
 
       // The profile row of this world server account, made when there is
       // none. Before the world has connected once it has no world to
@@ -123,6 +117,13 @@ export async function PUT(
           { error: "This world's profile is kept under a different world server account, so it was not changed. Ask an admin to look at it." },
           { status: 409 }
         );
+      }
+      // The world of exactly this profile row: when it was registered on
+      // another node, its profile follows that node's copy, and a change
+      // saved here would be replaced by the next sync.
+      const elsewhere = await profileKeptElsewhere(row.worldServerId);
+      if (elsewhere) {
+        return NextResponse.json({ error: profileKeptElsewhereMessage(elsewhere), code: "profile_elsewhere" }, { status: 409 });
       }
       await db
         .update(serverProfiles)

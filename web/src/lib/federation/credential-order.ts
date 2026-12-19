@@ -5,7 +5,7 @@
  * (parseCredentialReport, recoveryFloor, passwordOrderOf).
  */
 import { pool } from "@/lib/db";
-import { cacheGet, cacheSet } from "@/lib/redis";
+import { cacheDel, cacheGet, cacheSet } from "@/lib/redis";
 import { OWN_ID_START } from "@/lib/game-login";
 
 const HELD_BACK_KEY = "fed:credentials_held_back";
@@ -18,6 +18,16 @@ const HELD_BACK_TTL_SECONDS = 7 * 24 * 3600 + 3600;
 /** Called by the sync after it has gone through the master's game logins. */
 export async function noteHeldBack(count: number): Promise<void> {
   await cacheSet(HELD_BACK_KEY, String(Math.max(0, Math.floor(count))), HELD_BACK_TTL_SECONDS);
+}
+
+/**
+ * Called by the sync when it could not go through the master's game logins
+ * in full (the master did not send them all, or a row failed): the count is
+ * forgotten, so the node reports it as unknown and the next sync applies the
+ * master's data in full.
+ */
+export async function forgetHeldBack(): Promise<void> {
+  await cacheDel(HELD_BACK_KEY);
 }
 
 /** True when no held-back count is remembered: the next sync from the master must apply in full. */

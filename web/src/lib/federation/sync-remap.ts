@@ -159,3 +159,48 @@ export function planWsAdminLinks(wanted: WantedWsLink[], local: LocalWsLink[]): 
   });
   return { apply, skipped };
 }
+
+/**
+ * A sender can list one world server account name more than once: its own
+ * account and a copy it holds of another node's (older versions took
+ * those), or two copies. Per name this picks the row that stands for the
+ * account (`primary`), the rows that are certainly the same account (same
+ * hash) and so map to the same row here (`followers`), and names that
+ * cannot be settled (`unclear`: nothing for them is used or written).
+ * Rows of a name that are neither are left unmapped. Names compare as the
+ * database compares them (serverNameKey).
+ */
+export function pickAdminPrimaries<T extends { id?: unknown; account_name?: unknown; account_password?: unknown; own?: unknown }>(
+  admins: T[]
+): { primaries: Set<T>; followers: Map<T, T>; unclear: T[] } {
+  const groups = new Map<string, T[]>();
+  for (const a of admins) {
+    if (typeof a.account_name !== "string" || a.account_name.trim() === "") continue;
+    const k = serverNameKey(a.account_name);
+    const g = groups.get(k);
+    if (g) g.push(a); else groups.set(k, [a]);
+  }
+  const primaries = new Set<T>();
+  const followers = new Map<T, T>();
+  const unclear: T[] = [];
+  const hashOf = (a: T) => (typeof a.account_password === "string" ? a.account_password : "");
+  groups.forEach((g) => {
+    if (g.length === 1) { primaries.add(g[0]); return; }
+    const byId = [...g].sort((x, y) => idOf(x as Record<string, unknown>) - idOf(y as Record<string, unknown>));
+    let primary: T | null = null;
+    const own = byId.filter((a) => a.own === true);
+    if (own.length > 1) { unclear.push(...byId); return; }
+    if (own.length === 1) {
+      primary = own[0];
+    } else {
+      const h = hashOf(byId[0]);
+      if (h !== "" && byId.every((a) => hashOf(a) === h)) primary = byId[0];
+    }
+    if (!primary) { unclear.push(...byId); return; }
+    primaries.add(primary);
+    for (const a of byId) {
+      if (a !== primary && sameAdminHash(hashOf(primary), hashOf(a))) followers.set(a, primary);
+    }
+  });
+  return { primaries, followers, unclear };
+}

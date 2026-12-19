@@ -26,25 +26,8 @@ export async function getServer(segment: string) {
 
 /** Live row for a world from the loginserver, falling back to the federated cache. */
 export async function getLiveData(shortName: string, longName: string, worldId?: number) {
-  const http = require("http");
-  const apiUrl = process.env.LOGINSERVER_API_URL || "http://loginserver:6000";
-  const token = process.env.LOGINSERVER_API_TOKEN || "";
-  const servers: any[] = await new Promise((resolve) => {
-    const req = http.get(`${apiUrl}/v1/servers/list`, {
-      headers: { Authorization: `Bearer ${token}` },
-    }, (res: any) => {
-      let data = "";
-      res.on("data", (chunk: string) => data += chunk);
-      res.on("end", () => {
-        try {
-          const json = JSON.parse(data);
-          resolve(Array.isArray(json) ? json : []);
-        } catch { resolve([]); }
-      });
-    });
-    req.on("error", () => resolve([]));
-    req.setTimeout(5000, () => { req.destroy(); resolve([]); });
-  });
+  const { readLocalServerList } = await import("@/lib/federation/local-server-list");
+  const servers: any[] = ((await readLocalServerList()) ?? []) as any[];
 
   const local = servers.find(
     (s) => s.server_short_name === shortName || s.server_long_name === longName

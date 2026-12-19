@@ -1,7 +1,7 @@
 // Peer-side id translation in applyFullDataSync. Run with `npm test`.
 import { test } from "node:test";
 import { strict as assert } from "node:assert";
-import { buildAdminIdMap, remapAdminId, pickServerWinners, serverNameKey, sameAdminHash, isForeignOwner, planWsAdminLinks } from "../sync-remap";
+import { buildAdminIdMap, remapAdminId, pickServerWinners, serverNameKey, sameAdminHash, pickAdminPrimaries, isForeignOwner, planWsAdminLinks } from "../sync-remap";
 import { computeStableCollectionHashes } from "../sync-hash";
 
 test("admin ids are translated through the rows applied in the same sync", () => {
@@ -164,4 +164,33 @@ test("a same-name world server account is the same account only with the same ha
   assert.equal(sameAdminHash("", ""), false);
   assert.equal(sameAdminHash(null, "$7$abc"), false);
   assert.equal(sameAdminHash("$7$abc", undefined), false);
+});
+
+test("a name listed twice by the sender: own row wins, same hash follows, otherwise unclear", () => {
+  const own = { id: 10, account_name: "Alpha", account_password: "h1", own: true };
+  const echo = { id: 12, account_name: "alpha", account_password: "h1", own: false };
+  const other = { id: 13, account_name: "ALPHA ", account_password: "h2", own: false };
+  const r1 = pickAdminPrimaries([echo, own, other]);
+  assert.ok(r1.primaries.has(own));
+  assert.equal(r1.followers.get(echo), own);
+  assert.equal(r1.followers.has(other), false);
+  assert.deepEqual(r1.unclear, []);
+
+  // An older sender (no `own`): same hash -> lowest id, different -> unclear.
+  const a = { id: 5, account_name: "beta", account_password: "x" };
+  const b = { id: 3, account_name: "Beta", account_password: "x" };
+  const r2 = pickAdminPrimaries([a, b]);
+  assert.ok(r2.primaries.has(b));
+  assert.equal(r2.followers.get(a), b);
+  const c = { id: 7, account_name: "gamma", account_password: "x" };
+  const d = { id: 8, account_name: "gamma", account_password: "y" };
+  const r3 = pickAdminPrimaries([c, d]);
+  assert.equal(r3.primaries.size, 0);
+  assert.deepEqual(r3.unclear.map((u) => u.id), [7, 8]);
+
+  // Two rows that both say they are the sender's own: unclear.
+  const r4 = pickAdminPrimaries([{ id: 1, account_name: "d", account_password: "x", own: true }, { id: 2, account_name: "D", account_password: "x", own: true }]);
+  assert.equal(r4.unclear.length, 2);
+  // A single row is its own primary.
+  assert.equal(pickAdminPrimaries([{ id: 1, account_name: "solo", account_password: "" }]).primaries.size, 1);
 });
