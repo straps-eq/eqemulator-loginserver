@@ -146,9 +146,10 @@ the settings on the Loginserver tab also happen on that node only.
   an older copy, cannot change who can log in.
 - An official standby takes game logins from the master only: new ones,
   changed passwords and disabled ones. A password change is also pushed to
-  the official nodes at once, over the pinned connection. Only the master
-  sends that push, a standby accepts it from the master only, and it is never
-  applied to a disabled login. A push a node did not take is noted in the
+  the official nodes at once, signed, and checked against the node's pinned
+  certificate where one is stored. Only the master sends that push, a standby
+  accepts it from the master only, and it is never applied to a disabled
+  login. A push a node did not take is noted in the
   audit log (`notApplied`); the next sync brings the master's copy anyway.
 - A login is matched by its source and name. If the id it arrives with is
   held by a different login on the standby, nothing is moved and nothing is
