@@ -93,3 +93,13 @@ export function collectionsForTier<T extends Record<string, Array<Record<string,
   }
   return out as T;
 }
+
+/**
+ * Whether a node of `tier` is sent the collection `name` at all, so the
+ * exporter can leave a table it would send as an empty array unread.
+ * The same rule as collectionsForTier.
+ */
+export function collectionWanted(tier: string | null | undefined, name: string, givesGameLogins = true): boolean {
+  if (!mayReceiveFullSync(tier)) return PUBLIC_SYNC_COLLECTIONS.has(name);
+  return GAME_LOGIN_COLLECTIONS.has(name) ? givesGameLogins : true;
+}

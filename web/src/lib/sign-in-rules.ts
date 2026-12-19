@@ -151,6 +151,12 @@ export type NewIdentityDecision =
  * way nobody gets into an account, or gets a stranger's sign-in attached to
  * their own, by putting an address on a provider profile.
  *
+ * It is also refused when that account has a password. Whoever made a
+ * password account chose the password, and its address may have been
+ * confirmed by the mailbox's owner clicking a link they did not ask for. The
+ * owner of a password account connects a provider from the account page,
+ * signed in.
+ *
  * It is also refused when that account already signs in with this provider
  * under another identity. An address can pass from one person to another at
  * a provider (an organization reassigns a mailbox); a second identity of the
@@ -167,6 +173,8 @@ export function decideNewIdentity(input: {
   verifiedAccountIds: number[];
   /** The one matching account already has an identity of this provider connected. */
   targetHasProvider?: boolean;
+  /** The one matching account has a password. Unknown counts as yes. */
+  targetHasPassword?: boolean;
 }): NewIdentityDecision {
   if (!input.email) return { action: "refuse", error: "email_required" };
 
@@ -180,7 +188,8 @@ export function decideNewIdentity(input: {
     return { action: "create", emailVerified: input.emailVerified };
   }
 
-  if (input.emailVerified && input.ownsMailbox && input.verifiedAccountIds.length === 1 && !input.targetHasProvider) {
+  if (input.emailVerified && input.ownsMailbox && input.verifiedAccountIds.length === 1 &&
+      !input.targetHasProvider && input.targetHasPassword === false) {
     return { action: "link", accountId: input.verifiedAccountIds[0] };
   }
 

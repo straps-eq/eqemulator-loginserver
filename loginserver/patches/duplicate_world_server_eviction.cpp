@@ -13,8 +13,12 @@
 	// Evict the previous entry only when the new connection has proven it is the
 	// same server:
 	//
-	//   1. it authenticated against this server's registered admin credentials, or
+	//   1. it authenticated with the world server account that owns this world
+	//      (any valid account when the world has no owner on record yet), or
 	//   2. it originates from the same socket peer IP as the existing entry.
+	//
+	// A valid account that belongs to somebody else proves nothing about this
+	// world, so it cannot disconnect it.
 	//
 	// Both tests are evaluated only among connections already claiming the same
 	// long and short name, so distinct world servers that happen to share a public
@@ -26,7 +30,11 @@
 	// exactly as before, so an unauthenticated host cannot disconnect somebody
 	// else's world server by claiming its name.
 	if (server.server_manager->DoesServerExist(m_server_long_name, m_server_short_name, this)) {
-		const bool        is_authenticated = (c.admin_id != 0);
+		const auto registered_world = LoginWorldServersRepository::GetFromWorldContext(database, c);
+		const bool is_authenticated =
+				 c.admin_id != 0 &&
+				 (registered_world.login_server_admin_id == 0 ||
+				  registered_world.login_server_admin_id == c.admin_id);
 		const std::string new_peer_ip     = m_connection->Handle()->RemoteIP();
 
 		std::string existing_peer_ip = "unknown";
@@ -56,12 +64,14 @@
 		if (!may_replace) {
 			LogError(
 				"World server [{}] short_name [{}] tried to login but that name is already in use by "
-				"peer_ip [{}], and the new connection from peer_ip [{}] provided no valid credentials. "
-				"Rejecting to avoid displacing a live server.",
+				"peer_ip [{}], and the new connection from peer_ip [{}] did not prove the world's own "
+				"world server account (account id [{}], owner id [{}]). Rejecting to avoid displacing a live server.",
 				m_server_long_name,
 				m_server_short_name,
 				existing_peer_ip,
-				new_peer_ip
+				new_peer_ip,
+				c.admin_id,
+				registered_world.login_server_admin_id
 			);
 
 			return;

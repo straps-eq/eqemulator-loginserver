@@ -241,8 +241,17 @@ test("which provider runs which mailbox", () => {
 test("an email finds an account only when the provider runs the mailbox and one account holds it", () => {
   const verified = { email: "a@gmail.com", emailVerified: true };
   assert.deepEqual(
-    decideNewIdentity({ provider: "google", ...verified, ownsMailbox: true, verifiedAccountIds: [7] }),
+    decideNewIdentity({ provider: "google", ...verified, ownsMailbox: true, verifiedAccountIds: [7], targetHasPassword: false }),
     { action: "link", accountId: 7 }
+  );
+  // A password account is never joined this way: its owner connects the provider signed in.
+  assert.deepEqual(
+    decideNewIdentity({ provider: "google", ...verified, ownsMailbox: true, verifiedAccountIds: [7], targetHasPassword: true }),
+    { action: "refuse", error: "email_in_use" }
+  );
+  assert.deepEqual(
+    decideNewIdentity({ provider: "google", ...verified, ownsMailbox: true, verifiedAccountIds: [7] }),
+    { action: "refuse", error: "email_in_use" }
   );
   // Two accounts hold the address: none is picked.
   assert.deepEqual(
@@ -375,6 +384,7 @@ test("an email match does not add a second identity of a provider the account al
     emailVerified: true,
     ownsMailbox: true,
     verifiedAccountIds: [7],
+    targetHasPassword: false,
   };
   assert.deepEqual(decideNewIdentity(base), { action: "link", accountId: 7 });
   assert.deepEqual(decideNewIdentity({ ...base, targetHasProvider: false }), { action: "link", accountId: 7 });

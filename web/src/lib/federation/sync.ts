@@ -154,6 +154,12 @@ const LIVE_CACHE_TTL_MS = 90_000; // 90 seconds (sync runs every 60s)
 
 /** Servers reclaimed as local during this sync cycle — skip re-adoption. */
 const reclaimedServers = new Set<string>();
+/**
+ * Short names of the worlds connected to this node's loginserver, as read at
+ * the start of the current sync cycle. A peer that reports one of them as
+ * live on itself is not believed: the world is here.
+ */
+const liveHereNow = new Set<string>();
 
 /** How long a world's status from another node counts without being repeated. */
 const LIVE_STATUS_MAX_AGE_MINUTES = 10;
@@ -351,6 +357,7 @@ async function runSyncCycleOnce(): Promise<SyncCycleResult> {
   // Reclaim servers that reconnected to the local loginserver BEFORE syncing,
   // so the loginserver and the play requests see them as connected here.
   reclaimedServers.clear();
+  liveHereNow.clear();
   try {
     const http = await import("http");
     const apiUrl = process.env.LOGINSERVER_API_URL || "http://loginserver:6000";
@@ -371,6 +378,7 @@ async function runSyncCycleOnce(): Promise<SyncCycleResult> {
 
     if (localLive.length > 0) {
       const liveShortNames = localLive.map((s) => s.server_short_name);
+      for (const n of liveShortNames) if (n) liveHereNow.add(n);
       for (const shortName of liveShortNames) {
         try {
           const [rows] = await pool.execute(
@@ -1078,8 +1086,15 @@ async function applyFullDataSync(data: SyncDataResponse, sourceNodeId: number): 
     // Done before servers: a peer gives these rows its own ids, so the source's
     // login_server_admin_id values are translated through adminIdMap below.
     // Skip blank account names — these are junk records that cause duplication loops
+    //
+    // World server accounts are passwords, so they follow the rule for game
+    // logins: only the master's are written here. From any other node the
+    // copies already held are used to translate its world rows' owners, and
+    // nothing is added, changed or removed. A copy that another node sent
+    // could otherwise be the row the loginserver finds first for that name.
     const syncedAdminNames = new Set<string>();
     const adminPairs: Array<{ sourceId: unknown; localId: number }> = [];
+    const adminsNotTaken: string[] = [];
     for (const adm of data.admins) {
       try {
         if (!adm.account_name || (adm.account_name as string).trim() === "") continue;
@@ -1087,6 +1102,12 @@ async function applyFullDataSync(data: SyncDataResponse, sourceNodeId: number): 
           `SELECT id FROM login_server_admins WHERE account_name = ? AND federation_source_node_id = ? ORDER BY id LIMIT 1`,
           [adm.account_name, sourceNodeId] as (string | number)[]
         ) as unknown as [Array<{ id: number }>];
+
+        if (!takesLogins) {
+          if (existingAdm.length > 0) adminPairs.push({ sourceId: adm.id, localId: existingAdm[0].id });
+          else adminsNotTaken.push(String(adm.account_name));
+          continue;
+        }
 
         let localAdminId: number;
         if (existingAdm.length > 0) {
@@ -1120,6 +1141,12 @@ async function applyFullDataSync(data: SyncDataResponse, sourceNodeId: number): 
         console.error(`[sync_data] admin upsert error for ${adm.account_name}:`, err);
       }
     }
+
+    skipped += adminsNotTaken.length;
+    reportOnChange(`admins-not-taken:${sourceNodeId}`, adminsNotTaken, (items) =>
+      `[sync_data] node ${sourceNodeId} is not the master, so its ${items.length} world server account(s) without a copy here were not taken: `
+      + `${items.slice(0, 20).join(", ")}. World server accounts are made on the master.`
+    );
 
     // A world server account this node has as the sender's copy, which the
     // sender no longer lists, is removed only when nothing here points at
@@ -1800,8 +1827,7 @@ async function applyFullDataSync(data: SyncDataResponse, sourceNodeId: number): 
 
             if (localRows.length > 0) {
               // Adopt as federated so the C++ loginserver binary includes it
-              await adoptLocalWorld(conn, localRows[0].id, shortName, sourceNodeId);
-              rows = localRows;
+              if (await adoptLocalWorld(conn, localRows[0].id, shortName, sourceNodeId)) rows = localRows;
             }
           }
 
@@ -1966,13 +1992,20 @@ async function adoptLocalWorld(
   worldServerId: number,
   shortName: string,
   sourceNodeId: number
-): Promise<void> {
+): Promise<boolean> {
+  if (liveHereNow.has(shortName) || reclaimedServers.has(shortName)) {
+    reportOnChange(`live-here:${sourceNodeId}:${shortName}`, [shortName], () =>
+      `[sync_data] node ${sourceNodeId} reports world "${shortName}" (id ${worldServerId}) as live on itself, but it is connected here; the report is ignored`
+    );
+    return false;
+  }
   await recordWorldOrigin(conn, worldServerId, REGISTERED_HERE);
   await conn.execute(
     `UPDATE login_world_servers SET federation_source_node_id = ? WHERE id = ?`,
     [sourceNodeId, worldServerId]
   );
   console.log(`[sync_data] world "${shortName}" (id ${worldServerId}), registered here, is live on node ${sourceNodeId}`);
+  return true;
 }
 
 /** Update the live server cache and federation_server_status (changes frequently). */
@@ -2000,8 +2033,7 @@ async function applyLiveServers(liveServers: Array<Record<string, unknown>> | un
             [shortName] as string[]
           ) as unknown as [Array<{ id: number }>];
           if (localRows.length > 0) {
-            await adoptLocalWorld(conn, localRows[0].id, shortName, sourceNodeId);
-            rows = localRows;
+            if (await adoptLocalWorld(conn, localRows[0].id, shortName, sourceNodeId)) rows = localRows;
           }
         }
 

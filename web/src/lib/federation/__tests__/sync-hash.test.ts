@@ -11,7 +11,7 @@ import {
   SyncCollections,
 } from "../sync-hash";
 import { generateKeyPair, signMessage, verifyMessage } from "../crypto";
-import { collectionsForTier, mayReceiveFullSync, mayReceiveGameLogins, passwordSyncRecipients } from "../sync-export";
+import { collectionWanted, collectionsForTier, mayReceiveFullSync, mayReceiveGameLogins, passwordSyncRecipients } from "../sync-export";
 
 const H1 = "0123456789abcdef0123456789abcdef";
 const H2 = "fedcba9876543210fedcba9876543210";
@@ -171,4 +171,18 @@ test("an official node that may not have game logins still gets everything else"
   // A mesh node gets the public collections either way.
   assert.deepEqual(collectionsForTier("mesh", full, true), collectionsForTier("mesh", full, false));
   assert.deepEqual(collectionsForTier("mesh", full, false).accounts, []);
+});
+
+test("the exporter reads only the tables the node is sent, by the same rule", () => {
+  const names = ["accounts", "servers", "admins", "profiles", "platform_accounts", "oauth_links", "login_links", "ws_admin_links", "platform_admins"];
+  const full = Object.fromEntries(names.map((n) => [n, [{ x: 1 }]])) as Record<string, Array<Record<string, unknown>>>;
+  for (const tier of ["official", "mesh", "unknown", null]) {
+    for (const gives of [true, false]) {
+      const out = collectionsForTier(tier, full, gives);
+      for (const n of names) assert.equal(collectionWanted(tier, n, gives), out[n].length > 0, `${tier} ${gives} ${n}`);
+    }
+  }
+  assert.equal(collectionWanted("mesh", "accounts"), false);
+  assert.equal(collectionWanted("mesh", "admins"), false);
+  assert.equal(collectionWanted("mesh", "servers"), true);
 });

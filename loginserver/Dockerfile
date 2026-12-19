@@ -69,8 +69,9 @@ open(f,'w').write(s)" \
 #
 # This relocates the duplicate handling to after admin authentication (so
 # c.admin_id is populated) and only evicts when the new connection proves it is
-# the same server: valid admin credentials, or the same socket peer IP as the
-# existing same-named entry.
+# the same server: the world's own world server account (any valid account
+# while the world has no owner), or the same socket peer IP as the existing
+# same-named entry.
 COPY patches/duplicate_world_server_eviction.cpp /tmp/duplicate_world_server_eviction.cpp
 RUN python3 -c "\
 f='/build/source/loginserver/world_server.cpp'; \

@@ -75,7 +75,8 @@ export async function canSeeExactCounts(server: { loginServerAdminId: number | n
     const { getSession } = await import("@/lib/session");
     const session = await getSession();
     if (!session.isLoggedIn || !session.accountId) return false;
-    if (session.isAdmin) return true;
+    const { getCurrentAdminRole } = await import("@/lib/admin-auth");
+    if (await getCurrentAdminRole(session.accountId)) return true;
     const adminId = server.loginServerAdminId || 0;
     if (adminId <= 0) return false;
     const { worldServerAdminLinks } = await import("@/db/schema");

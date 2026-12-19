@@ -164,7 +164,7 @@ export async function GET(
     // decideNewIdentity (sign-in-rules.ts).
     const verifiedMatches = profile.email
       ? await db
-          .select({ id: platformAccounts.id, username: platformAccounts.username })
+          .select({ id: platformAccounts.id, username: platformAccounts.username, passwordHash: platformAccounts.passwordHash })
           .from(platformAccounts)
           .where(and(eq(platformAccounts.email, profile.email), eq(platformAccounts.emailVerified, 1)))
           .orderBy(asc(platformAccounts.id))
@@ -188,6 +188,7 @@ export async function GET(
       ownsMailbox: providerOwnsMailbox(provider, profile.email, profile.hostedDomain),
       verifiedAccountIds: verifiedMatches.map((a) => a.id),
       targetHasProvider: targetProviderLinks.length > 0,
+      targetHasPassword: verifiedMatches.length === 1 ? verifiedMatches[0].passwordHash !== null : undefined,
     });
 
     if (decision.action === "refuse") {

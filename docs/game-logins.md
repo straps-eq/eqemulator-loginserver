@@ -420,6 +420,16 @@ A world without an owner and without a profile is still claimed by the first
 world server account that connects under its name, as it is today. That is
 how an operator attaches a world they set up before making an account.
 
+### A second connection under a connected world's name
+
+While a world is connected, a new connection under the same name replaces it
+only when it comes from the same address, or when it signs in with the
+world's own world server account (any valid account while the world has no
+owner). A valid account that belongs to someone else is refused, and the
+loginserver logs `did not prove the world's own world server account` with
+both account ids. Before this version any valid world server account could
+replace a connected world.
+
 ### Worlds without an origin
 
 Migration 017 records an origin only where it can: a world that is connected
@@ -476,12 +486,17 @@ origin_node_id = ... WHERE world_server_id = ...`), followed by Sync Now.
   link to a website account or a profile on this node points at it, also
   after the other node stops listing it. The web log names the ones kept for
   that reason (`no longer lists ... They are kept`).
-- Every node sends the world server accounts it holds, its copies included,
-  so an account deleted on one node comes back as a copy from another and
-  can still be used to connect a world there. To take a world server
-  account out of use everywhere, delete it on every node, or change its
-  password first. This is how the sync has always worked; fixing it needs
-  the accounts to carry where they came from, which is a change of its own.
+- World server accounts are made on the master, and a node writes only the
+  master's. From any other node the copies already held are used to match
+  the owners of that node's worlds, and nothing is added, changed or removed;
+  the web log names the accounts that were not taken (`is not the master, so
+  its ... world server account(s) ... were not taken`). Before this version
+  every official node took every other node's accounts, so an account
+  deleted on the master came back as a copy from a standby. Copies the
+  master took that way before the upgrade stay where they are: to take one
+  out of use, delete it on the master (it is then removed from the standbys
+  by the sync, unless a world, link or profile there points at it) and
+  delete the master's own copy of it by hand, or change its password.
 - The links between website accounts and world server accounts follow the
   master. Which of them can be brought over is worked out before anything is
   written: a link whose world server account is linked here by a row that
@@ -550,6 +565,12 @@ account's last provider.
 
 New accounts are made by signing in with a provider. Email sign-up is closed;
 accounts that already have a website password keep using it.
+
+A first sign-in with a provider is joined to an existing account by its email
+address only when the provider runs that mailbox and says it verified the
+address, exactly one account holds the address as confirmed, and that account
+has no website password. The owner of a password account signs in with the
+password and connects the provider from the account page.
 
 ### Server owners and admins
 

@@ -25,6 +25,8 @@ import {
   wrapAppForStream,
   xorDecode,
   xorEncode,
+  MAX_FRAGMENT_TOTAL,
+  MAX_QUEUED_PER_STREAM,
 } from "../protocol";
 import { CLIENTS, LOGIN_INFO_SIZE, encodeLoginInfo, getClient, isProbeable, parsePatchOpcodes } from "../clients";
 import { classifyProbe, ProbeObservation } from "../classify";
@@ -252,4 +254,27 @@ test("classification", () => {
     "blocked"
   );
   assert.equal(classifyProbe(rof2, { ...base, appOpcodes: handshake }).status, "error");
+});
+
+test("a probed world cannot make the probe hold more than the limits", () => {
+  // A fragment that announces more than the limit ends the session at once.
+  const big = collect();
+  const head = Buffer.alloc(12);
+  head[0] = 0; head[1] = OP.Fragment; head.writeUInt16BE(0, 2); head.writeUInt32BE(MAX_FRAGMENT_TOTAL + 1, 4);
+  big.r.handle(head);
+  assert.equal(big.isDisconnected(), true);
+  assert.equal(big.app.length, 0);
+
+  // Packets far ahead are queued only up to the limit, and the rest are not acked.
+  const ahead = collect();
+  for (let seq = 1; seq <= MAX_QUEUED_PER_STREAM + 50; seq++) {
+    const p = Buffer.alloc(6);
+    p[0] = 0; p[1] = OP.Packet; p.writeUInt16BE(seq, 2);
+    ahead.r.handle(p);
+  }
+  assert.equal(ahead.sent.length, MAX_QUEUED_PER_STREAM);
+
+  // A compression bomb is refused instead of inflated.
+  const bomb = Buffer.concat([Buffer.from([0x00, 0x09, 0x5a]), zlib.deflateSync(Buffer.alloc(10 * 1024 * 1024))]);
+  assert.throws(() => decompressPass(bomb, 2));
 });

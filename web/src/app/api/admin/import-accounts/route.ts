@@ -3,8 +3,14 @@ import { requireRole } from "@/lib/admin-auth";
 import { db } from "@/lib/db";
 import { loginAccounts } from "@/db/schema";
 import { eq } from "drizzle-orm";
+import { OWN_ID_START } from "@/lib/game-login";
+import { isPrimaryNode } from "@/lib/game-login-store";
 
 export const dynamic = "force-dynamic";
+
+/** One request imports at most this many lines, from at most this many bytes. */
+const MAX_ROWS = 5000;
+const MAX_BYTES = 512 * 1024;
 
 interface ParsedRow {
   lsaccountId: number;
@@ -13,17 +19,40 @@ interface ParsedRow {
 
 export async function POST(request: NextRequest) {
   try {
-    if (!(await requireRole("moderator"))) {
-      return NextResponse.json({ error: "Forbidden" }, { status: 403 });
+    // Game logins are added by an admin, on the node that owns them.
+    if (!(await requireRole("admin"))) {
+      return NextResponse.json({ error: "Only admins can import game logins." }, { status: 403 });
+    }
+    if (!(await isPrimaryNode())) {
+      return NextResponse.json(
+        { error: "Game logins are imported on the federation master. This node receives them from it." },
+        { status: 409 }
+      );
     }
 
-    const { data } = await request.json();
+    const declared = Number(request.headers.get("content-length") || 0);
+    if (declared > MAX_BYTES) {
+      return NextResponse.json({ error: `Too much at once: send at most ${MAX_BYTES / 1024} KB per import.` }, { status: 413 });
+    }
+    const raw = await request.text();
+    if (raw.length > MAX_BYTES) {
+      return NextResponse.json({ error: `Too much at once: send at most ${MAX_BYTES / 1024} KB per import.` }, { status: 413 });
+    }
+    let data: unknown;
+    try {
+      data = (JSON.parse(raw) as { data?: unknown }).data;
+    } catch {
+      return NextResponse.json({ error: "No data provided" }, { status: 400 });
+    }
     if (!data || typeof data !== "string") {
       return NextResponse.json({ error: "No data provided" }, { status: 400 });
     }
 
     // Parse TSV/CSV: expect lines with lsaccount_id and name
     const lines = data.trim().split("\n");
+    if (lines.length > MAX_ROWS + 1) {
+      return NextResponse.json({ error: `Too many lines: import at most ${MAX_ROWS} at a time.` }, { status: 413 });
+    }
     const rows: ParsedRow[] = [];
     const errors: string[] = [];
 
@@ -48,6 +77,11 @@ export async function POST(request: NextRequest) {
 
       if (!lsaccountId || lsaccountId <= 0) {
         errors.push(`Line ${i + 1}: invalid lsaccount_id "${parts[0]}"`);
+        continue;
+      }
+      // Numbers from OWN_ID_START up are this login server's own (eqdev) logins.
+      if (lsaccountId >= OWN_ID_START) {
+        errors.push(`Line ${i + 1}: lsaccount_id ${lsaccountId} is in the range kept for this login server's own logins`);
         continue;
       }
       if (!name || name.length > 50) {

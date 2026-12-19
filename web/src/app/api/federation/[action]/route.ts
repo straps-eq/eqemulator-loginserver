@@ -422,8 +422,34 @@ async function handleSyncData(req: NextRequest) {
     return NextResponse.json({ error: auth.error }, { status: auth.status });
   }
 
+  // Game logins (rows, password hashes and their links) go out from the
+  // master only, and only to an official node that has reported, in the last
+  // few minutes, a version that keeps the rules they come with. An older
+  // node would update them by id alone, and an older master would take them
+  // from a standby by its old rules (mayReceiveGameLogins in sync-export.ts).
+  const { collectionsForTier, collectionWanted, mayReceiveGameLogins } = await import("@/lib/federation/sync-export");
+  let givesGameLogins = false;
+  try {
+    const { pool } = await import("@/lib/db");
+    const [capRows] = await pool.execute(
+      `SELECT federation_protocol, TIMESTAMPDIFF(SECOND, last_status_at, NOW()) AS age FROM federation_nodes WHERE id = ? LIMIT 1`,
+      [auth.node.id]
+    ) as unknown as [Array<{ federation_protocol: number | null; age: number | null }>];
+    givesGameLogins = capRows.length > 0 && mayReceiveGameLogins(self.isMaster, {
+      nodeTier: auth.node.nodeTier,
+      federationProtocol: capRows[0].federation_protocol === null ? null : Number(capRows[0].federation_protocol),
+      reportedSecondsAgo: capRows[0].age === null ? null : Number(capRows[0].age),
+    });
+  } catch (err) {
+    // The status columns cannot be read: nothing is known about the node, so it gets no game logins.
+    console.error(`[sync_data] reading what ${auth.node.name} last reported failed, no game logins sent:`, err);
+  }
+  // A table this node is not sent is not read either, so a node that gets
+  // only the public lists never makes this one read the credential tables.
+  const wants = (name: string) => collectionWanted(auth.node!.nodeTier, name, givesGameLogins);
+
   // Export loginserver accounts (with password hashes for auth replication)
-  const accounts = await db
+  const accounts = !wants("accounts") ? [] : await db
     .select({
       id: loginAccounts.id,
       account_name: loginAccounts.accountName,
@@ -455,7 +481,7 @@ async function handleSyncData(req: NextRequest) {
     .from(loginWorldServers);
 
   // Export server admins (full federation view, exclude blank/junk names)
-  const admins = await db
+  const admins = !wants("admins") ? [] : await db
     .select({
       id: loginServerAdmins.id,
       account_name: loginServerAdmins.accountName,
@@ -519,7 +545,7 @@ async function handleSyncData(req: NextRequest) {
   });
 
   // Export platform accounts (identity anchors)
-  const platAccounts = await db
+  const platAccounts = !wants("platform_accounts") ? [] : await db
     .select({
       id: platformAccounts.id,
       username: platformAccounts.username,
@@ -531,7 +557,7 @@ async function handleSyncData(req: NextRequest) {
     .from(platformAccounts);
 
   // Export OAuth links
-  const oauthLinks = await db
+  const oauthLinks = !wants("oauth_links") ? [] : await db
     .select({
       id: platformOauthLinks.id,
       platform_account_id: platformOauthLinks.platformAccountId,
@@ -543,7 +569,7 @@ async function handleSyncData(req: NextRequest) {
     .from(platformOauthLinks);
 
   // Export account-login links
-  const loginLinks = await db
+  const loginLinks = !wants("login_links") ? [] : await db
     .select({
       id: accountLoginLinks.id,
       platform_account_id: accountLoginLinks.platformAccountId,
@@ -554,7 +580,7 @@ async function handleSyncData(req: NextRequest) {
     .from(accountLoginLinks);
 
   // Export world server admin links
-  const wsAdminLinks = await db
+  const wsAdminLinks = !wants("ws_admin_links") ? [] : await db
     .select({
       id: worldServerAdminLinks.id,
       platform_account_id: worldServerAdminLinks.platformAccountId,
@@ -564,7 +590,7 @@ async function handleSyncData(req: NextRequest) {
     .from(worldServerAdminLinks);
 
   // Export platform admins
-  const platAdmins = await db
+  const platAdmins = !wants("platform_admins") ? [] : await db
     .select({
       id: platformAdmins.id,
       login_account_id: platformAdmins.loginAccountId,
@@ -584,28 +610,6 @@ async function handleSyncData(req: NextRequest) {
   // servers, profiles and live status (see lib/federation/sync-export.ts).
   // Hashes are computed over what this node is actually sent.
   const { computeStableHash, computeVolatileHash } = await import("@/lib/federation/sync-hash");
-  // Game logins (rows, password hashes and their links) go out from the
-  // master only, and only to an official node that has reported, in the last
-  // few minutes, a version that keeps the rules they come with. An older
-  // node would update them by id alone, and an older master would take them
-  // from a standby by its old rules (mayReceiveGameLogins in sync-export.ts).
-  const { collectionsForTier, mayReceiveGameLogins } = await import("@/lib/federation/sync-export");
-  let givesGameLogins = false;
-  try {
-    const { pool } = await import("@/lib/db");
-    const [capRows] = await pool.execute(
-      `SELECT federation_protocol, TIMESTAMPDIFF(SECOND, last_status_at, NOW()) AS age FROM federation_nodes WHERE id = ? LIMIT 1`,
-      [auth.node.id]
-    ) as unknown as [Array<{ federation_protocol: number | null; age: number | null }>];
-    givesGameLogins = capRows.length > 0 && mayReceiveGameLogins(self.isMaster, {
-      nodeTier: auth.node.nodeTier,
-      federationProtocol: capRows[0].federation_protocol === null ? null : Number(capRows[0].federation_protocol),
-      reportedSecondsAgo: capRows[0].age === null ? null : Number(capRows[0].age),
-    });
-  } catch (err) {
-    // The status columns cannot be read: nothing is known about the node, so it gets no game logins.
-    console.error(`[sync_data] reading what ${auth.node.name} last reported failed, no game logins sent:`, err);
-  }
   const collections = collectionsForTier(auth.node.nodeTier, {
     accounts, servers, admins, profiles,
     platform_accounts: platAccounts, oauth_links: oauthLinks, login_links: loginLinks,

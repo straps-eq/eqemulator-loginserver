@@ -6,13 +6,51 @@ import { eq, and } from "drizzle-orm";
 import sharp from "sharp";
 import { appendChangelog } from "@/lib/federation/changelog";
 import { ProfileHeldByOther, profileRowForAdmin } from "@/lib/server-profile-store";
-import { writeFile, mkdir } from "fs/promises";
+import { writeFile, mkdir, readdir, unlink } from "fs/promises";
+import { rateLimit } from "@/lib/rate-limit";
 import path from "path";
 
 const MAX_FILE_SIZE = 5 * 1024 * 1024; // 5MB
 const BANNER_MAX_WIDTH = 1200;
 const BANNER_MAX_HEIGHT = 400;
 const UPLOAD_DIR = path.join(process.cwd(), "public", "uploads", "banners");
+/** Uploads per world server account, and per website account, in UPLOAD_WINDOW_MS. */
+const UPLOADS_PER_WINDOW = 10;
+const UPLOAD_WINDOW_MS = 60 * 60 * 1000;
+/** Largest decoded image sharp is asked to read (pixels). */
+const MAX_INPUT_PIXELS = 40_000_000;
+
+/**
+ * Remove this account's earlier banner files that no profile names any more,
+ * keeping `keep`. Only files named banner-<adminId>-<number>.webp are
+ * touched. A file that cannot be removed is left and logged; the upload
+ * itself has already succeeded.
+ */
+async function removeOldBanners(adminId: number, keep: string): Promise<void> {
+  let names: string[];
+  let inUse: Set<string>;
+  try {
+    names = await readdir(UPLOAD_DIR);
+    const { pool } = await import("@/lib/db");
+    const [rows] = await pool.execute(
+      `SELECT banner_image_url FROM server_profiles WHERE banner_image_url LIKE ?`,
+      [`%/uploads/banners/banner-${adminId}-%`]
+    ) as unknown as [Array<{ banner_image_url: string | null }>];
+    inUse = new Set(rows.map((r) => path.basename(String(r.banner_image_url || ""))));
+  } catch (err) {
+    console.warn(`[banner] old banners of world server account ${adminId} not checked:`, err);
+    return;
+  }
+  const mine = new RegExp(`^banner-${adminId}-\\d+\\.webp$`);
+  for (const name of names) {
+    if (name === keep || inUse.has(name) || !mine.test(name)) continue;
+    try {
+      await unlink(path.join(UPLOAD_DIR, name));
+    } catch (err) {
+      console.warn(`[banner] could not remove old banner ${name}:`, err);
+    }
+  }
+}
 
 async function verifyOwnership(adminId: number, platformAccountId: number) {
   const links = await db
@@ -48,6 +86,20 @@ export async function POST(
       return NextResponse.json({ error: "Not authorized" }, { status: 403 });
     }
 
+    const declared = Number(request.headers.get("content-length") || 0);
+    if (declared > MAX_FILE_SIZE + 64 * 1024) {
+      return NextResponse.json({ error: "File too large (max 5MB)" }, { status: 400 });
+    }
+    for (const key of [`banner:admin:${adminId}`, `banner:account:${session.accountId}`]) {
+      const rl = await rateLimit(key, UPLOADS_PER_WINDOW, UPLOAD_WINDOW_MS);
+      if (!rl.ok) {
+        return NextResponse.json(
+          { error: "Too many banner uploads. Try again in a while." },
+          { status: 429, headers: { "Retry-After": String(Math.ceil(rl.retryAfterMs / 1000)) } }
+        );
+      }
+    }
+
     const formData = await request.formData();
     const file = formData.get("banner") as File | null;
     if (!file) {
@@ -68,7 +120,7 @@ export async function POST(
     // Resize to banner dimensions, convert to webp for efficiency
     let resized: Buffer;
     try {
-      resized = await sharp(buffer)
+      resized = await sharp(buffer, { limitInputPixels: MAX_INPUT_PIXELS })
         .resize(BANNER_MAX_WIDTH, BANNER_MAX_HEIGHT, {
           fit: "cover",
           position: "center",
@@ -80,6 +132,20 @@ export async function POST(
       return NextResponse.json({ error: "Failed to process image — file may be corrupted or unsupported" }, { status: 400 });
     }
 
+    // The profile row of this world server account, made when there is none
+    // (server-profile-store.ts). It used to be given the account's id as its
+    // world when the world had not connected yet, which is another world's id.
+    let row;
+    try {
+      row = await profileRowForAdmin(adminId);
+    } catch (err) {
+      if (!(err instanceof ProfileHeldByOther)) throw err;
+      console.warn(`[banner] world server account ${adminId}: ${err.message}`);
+      return NextResponse.json(
+        { error: "This world's profile is kept under a different world server account, so it was not changed. Ask an admin to look at it." },
+        { status: 409 }
+      );
+    }
     // Save to disk
     try {
       await mkdir(UPLOAD_DIR, { recursive: true });
@@ -98,20 +164,6 @@ export async function POST(
 
     const bannerUrl = `/uploads/banners/${filename}`;
 
-    // The profile row of this world server account, made when there is none
-    // (server-profile-store.ts). It used to be given the account's id as its
-    // world when the world had not connected yet, which is another world's id.
-    let row;
-    try {
-      row = await profileRowForAdmin(adminId);
-    } catch (err) {
-      if (!(err instanceof ProfileHeldByOther)) throw err;
-      console.warn(`[banner] world server account ${adminId}: ${err.message}`);
-      return NextResponse.json(
-        { error: "This world's profile is kept under a different world server account, so it was not changed. Ask an admin to look at it." },
-        { status: 409 }
-      );
-    }
     await db
       .update(serverProfiles)
       .set({ bannerImageUrl: bannerUrl, updatedAt: new Date() })
@@ -122,6 +174,9 @@ export async function POST(
       ...(row.created ? { world_server_id: row.worldServerId ?? 0, login_server_admin_id: adminId } : {}),
       banner_image_url: bannerUrl,
     });
+
+    // Only the banner the profile now names is kept.
+    await removeOldBanners(adminId, filename);
 
     return NextResponse.json({ bannerUrl });
   } catch (error) {
