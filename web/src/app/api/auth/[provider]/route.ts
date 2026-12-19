@@ -4,8 +4,14 @@ import {
   google,
   discord,
   isValidProvider,
+  isProviderConfigured,
+  isOidcProvider,
+  oidcClient,
   storeOAuthState,
 } from "@/lib/oauth";
+import { OIDC_PROVIDERS, buildAuthorizeUrl, createCodeVerifier, createState } from "@/lib/oidc";
+
+const BASE_URL = process.env.NEXT_PUBLIC_BASE_URL || process.env.NEXT_PUBLIC_SITE_URL || "https://eqemulator.dev";
 
 export async function GET(
   _request: NextRequest,
@@ -15,6 +21,23 @@ export async function GET(
 
   if (!isValidProvider(provider)) {
     return NextResponse.json({ error: "Invalid provider" }, { status: 400 });
+  }
+  if (!isProviderConfigured(provider)) {
+    return NextResponse.redirect(`${BASE_URL}/login?error=provider_unavailable`);
+  }
+
+  if (isOidcProvider(provider)) {
+    const client = oidcClient(provider);
+    const state = createState();
+    const codeVerifier = createCodeVerifier();
+    const url = buildAuthorizeUrl(OIDC_PROVIDERS[provider], {
+      clientId: client.clientId,
+      redirectUri: client.redirectUri,
+      state,
+      codeVerifier,
+    });
+    await storeOAuthState(state, codeVerifier);
+    return NextResponse.redirect(url);
   }
 
   const state = arctic.generateState();

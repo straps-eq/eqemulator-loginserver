@@ -263,7 +263,9 @@ const STRONG_HASH_PREFIXES = ["$7$", "$argon2id$"];
 export async function broadcastPasswordChange(
   table: string,
   rowId: number,
-  passwordHash: string
+  passwordHash: string,
+  /** The password was set on this site: peers mark the login as managed here too. */
+  managed = false
 ): Promise<{ sent: number; errors: string[] }> {
   const self = await getSelfNode();
   if (!self) return { sent: 0, errors: ["Not initialized"] };
@@ -283,7 +285,7 @@ export async function broadcastPasswordChange(
       const res = await federationPost<{ applied: number }>(
         peer.endpointUrl,
         "/api/federation/password_sync",
-        { updates: [{ table, row_id: rowId, password_hash: passwordHash }] }
+        { updates: [{ table, row_id: rowId, password_hash: passwordHash, ...(managed ? { managed: true } : {}) }] }
       );
       if (res.ok) {
         sent++;

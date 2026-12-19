@@ -6,6 +6,7 @@ import { AdminDashboard } from "./admin-dashboard";
 import { FederationDashboard } from "./federation-dashboard";
 import { ServersDashboard } from "./servers-dashboard";
 import { LoginserverAccountsDashboard } from "./loginserver-accounts-dashboard";
+import { GameLoginAdminPanel } from "./game-login-admin-panel";
 import { SystemDashboard } from "./system-dashboard";
 import { LogsDashboard } from "./logs-dashboard";
 
@@ -50,7 +51,12 @@ export function AdminTabs({ adminRole }: { adminRole: "admin" | "moderator" }) {
 
       {/* Tab content */}
       {activeTab === "accounts" && <AdminDashboard />}
-      {activeTab === "loginserver" && <LoginserverAccountsDashboard />}
+      {activeTab === "loginserver" && (
+        <div className="space-y-6">
+          {adminRole === "admin" && <GameLoginAdminPanel />}
+          <LoginserverAccountsDashboard />
+        </div>
+      )}
       {activeTab === "servers" && <ServersDashboard />}
       {activeTab === "federation" && <FederationDashboard adminRole={adminRole} />}
       {activeTab === "system" && <SystemDashboard />}

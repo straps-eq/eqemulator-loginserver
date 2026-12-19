@@ -1,6 +1,7 @@
 import * as arctic from "arctic";
 import { cookies } from "next/headers";
 import crypto from "crypto";
+import { OIDC_PROVIDERS, OidcProviderName } from "@/lib/oidc";
 
 const BASE = process.env.NEXT_PUBLIC_BASE_URL || "https://eqemulator.dev";
 
@@ -18,12 +19,42 @@ export const discord = new arctic.Discord(
   `${BASE}/api/auth/callback/discord`
 );
 
-export type OAuthProvider = "google" | "discord";
+export type OAuthProvider = "google" | "discord" | "microsoft" | "yahoo";
 
-const PROVIDERS = new Set<OAuthProvider>(["google", "discord"]);
+/** Every provider the site knows, in the order the buttons are shown. */
+export const ALL_PROVIDERS: OAuthProvider[] = ["google", "discord", "microsoft", "yahoo"];
+
+const PROVIDERS = new Set<OAuthProvider>(ALL_PROVIDERS);
 
 export function isValidProvider(p: string): p is OAuthProvider {
   return PROVIDERS.has(p as OAuthProvider);
+}
+
+function providerKeys(provider: OAuthProvider): { clientId: string; clientSecret: string } {
+  const prefix = provider.toUpperCase();
+  return {
+    clientId: process.env[`${prefix}_CLIENT_ID`] || "",
+    clientSecret: process.env[`${prefix}_CLIENT_SECRET`] || "",
+  };
+}
+
+/** A provider is offered only on a server that has its client id and secret. */
+export function isProviderConfigured(provider: OAuthProvider): boolean {
+  const { clientId, clientSecret } = providerKeys(provider);
+  return clientId !== "" && clientSecret !== "";
+}
+
+export function configuredProviders(): OAuthProvider[] {
+  return ALL_PROVIDERS.filter(isProviderConfigured);
+}
+
+export function isOidcProvider(provider: OAuthProvider): provider is OidcProviderName {
+  return provider in OIDC_PROVIDERS;
+}
+
+/** Client id, secret and redirect address for a provider handled in oidc.ts. */
+export function oidcClient(provider: OidcProviderName) {
+  return { ...providerKeys(provider), redirectUri: `${BASE}/api/auth/callback/${provider}` };
 }
 
 // ── State + PKCE helpers ──

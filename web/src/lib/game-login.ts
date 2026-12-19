@@ -1,0 +1,184 @@
+/**
+ * Rules for game logins created on this site. Kept free of DB and session
+ * imports so the rules can be unit tested; the database side is in
+ * game-login-store.ts.
+ *
+ * A game login is a row in login_accounts: the name and password a player
+ * types into the EQ client. Ours live under their own source name and in
+ * their own id range, because a world identifies a player by the pair
+ * (source name, account id):
+ *   - "eqemu" rows are logins first seen through login.eqemulator.net and
+ *     carry that server's account id.
+ *   - "local" is what a world's own private loginserver calls its accounts,
+ *     with ids from 1, so we never create "local" accounts.
+ */
+
+/** Source name of game logins created here. Permanent: worlds store it. */
+export const OWN_SOURCE = "eqdev";
+
+/** Source name of logins first seen through the upstream loginserver. */
+export const UPSTREAM_SOURCE = "eqemu";
+
+/**
+ * First id of the range reserved for our own logins. login_accounts has one
+ * id column shared by every source, so ours start far above any id
+ * login.eqemulator.net has handed out.
+ */
+export const OWN_ID_START = 100_000_000;
+
+/** Game logins one website account may hold before it can create no more. */
+export const DEFAULT_LOGIN_LIMIT = 20;
+export const MAX_LOGIN_LIMIT = 500;
+
+/**
+ * Name and password lengths every supported client can type. The old login
+ * screens stop at 15 characters, and the name still has to fit after the
+ * "eqdev:" prefix that is needed while a loginserver without plain-name
+ * lookup is running.
+ */
+export const NAME_MIN = 4;
+export const NAME_MAX = 15;
+export const PASSWORD_MIN = 8;
+export const PASSWORD_MAX = 15;
+export const GENERATED_PASSWORD_LENGTH = 12;
+
+/**
+ * Changing the password of a login that came from the upstream loginserver
+ * only holds once the loginserver honours login_accounts.password_managed.
+ * Until then a login with the old upstream password would put the old hash
+ * back, so the site does not offer it.
+ */
+export const UPSTREAM_PASSWORD_CHANGE = false;
+
+export type SignupMode = "invite" | "open";
+
+export function parseSignupMode(value: string | null | undefined): SignupMode {
+  return value === "open" ? "open" : "invite";
+}
+
+export function parseLoginLimit(value: string | null | undefined): number {
+  const n = Number.parseInt(String(value ?? ""), 10);
+  if (!Number.isInteger(n) || n < 1) return DEFAULT_LOGIN_LIMIT;
+  return Math.min(n, MAX_LOGIN_LIMIT);
+}
+
+/** Returns an error message, or null when the name is acceptable. */
+export function gameLoginNameError(name: unknown): string | null {
+  if (typeof name !== "string" || name.length === 0) return "Choose a name for your game login";
+  if (name.length < NAME_MIN || name.length > NAME_MAX) {
+    return `The name must be ${NAME_MIN} to ${NAME_MAX} characters`;
+  }
+  // Letters and digits only: the loginserver splits a typed name on ":" and
+  // the client sends it as plain ASCII.
+  if (!/^[A-Za-z][A-Za-z0-9]*$/.test(name)) {
+    return "The name must start with a letter and use only letters and numbers";
+  }
+  return null;
+}
+
+/** Returns an error message, or null when the password is acceptable. */
+export function gameLoginPasswordError(password: unknown, name?: string): string | null {
+  if (typeof password !== "string" || password.length === 0) return "Choose a password";
+  if (password.length < PASSWORD_MIN || password.length > PASSWORD_MAX) {
+    return `The password must be ${PASSWORD_MIN} to ${PASSWORD_MAX} characters`;
+  }
+  // Printable ASCII without spaces: what every client keyboard and the login
+  // packet carry unchanged.
+  if (!/^[\x21-\x7e]+$/.test(password)) {
+    return "The password can use letters, numbers and symbols, without spaces";
+  }
+  if (name && password.toLowerCase() === name.toLowerCase()) {
+    return "The password cannot be the same as the name";
+  }
+  return null;
+}
+
+/** An unbiased random index below `n` (n <= 256), from the platform CSPRNG. */
+function randomIndex(n: number): number {
+  const limit = 256 - (256 % n);
+  const buf = new Uint8Array(1);
+  for (;;) {
+    globalThis.crypto.getRandomValues(buf);
+    if (buf[0] < limit) return buf[0] % n;
+  }
+}
+
+function randomString(alphabet: string, length: number): string {
+  let out = "";
+  for (let i = 0; i < length; i++) out += alphabet[randomIndex(alphabet.length)];
+  return out;
+}
+
+// No 0/O, 1/l/I: the password is read off a web page and typed into a game.
+const PASSWORD_ALPHABET = "abcdefghjkmnpqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+
+/** A random password every client can type, about 69 bits. */
+export function generateGamePassword(length = GENERATED_PASSWORD_LENGTH): string {
+  return randomString(PASSWORD_ALPHABET, length);
+}
+
+const INVITE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+
+/** A new invite code, shown as XXXXX-XXXXX. */
+export function generateInviteCode(): string {
+  const raw = randomString(INVITE_ALPHABET, 10);
+  return `${raw.slice(0, 5)}-${raw.slice(5)}`;
+}
+
+/** The stored form of a typed invite code, or null when it cannot be one. */
+export function normalizeInviteCode(value: unknown): string | null {
+  if (typeof value !== "string") return null;
+  const raw = value.toUpperCase().replace(/[^A-Z0-9]/g, "");
+  if (raw.length !== 10) return null;
+  return `${raw.slice(0, 5)}-${raw.slice(5)}`;
+}
+
+export interface InviteState {
+  maxUses: number;
+  usedCount: number;
+  expiresAt: Date | null;
+  revokedAt: Date | null;
+}
+
+/** Why an invite cannot be used, or null when it can. */
+export function inviteError(invite: InviteState | null | undefined, now: Date = new Date()): string | null {
+  if (!invite) return "That invite code is not valid";
+  if (invite.revokedAt) return "That invite code is no longer valid";
+  if (invite.expiresAt && invite.expiresAt.getTime() <= now.getTime()) return "That invite code has expired";
+  if (invite.usedCount >= invite.maxUses) return "That invite code has been used up";
+  return null;
+}
+
+export interface CreateAccessInput {
+  signupMode: SignupMode;
+  /** Federation master, or a node that is not federated at all. */
+  isPrimaryNode: boolean;
+  isAdmin: boolean;
+  hasInviteAccess: boolean;
+  /** Game logins already linked to the website account, created or claimed. */
+  loginCount: number;
+  limit: number;
+}
+
+export type CreateBlock = "not_primary" | "invite_required" | "limit_reached";
+
+/** Why this website account cannot create a game login now, or null. */
+export function createBlock(input: CreateAccessInput): CreateBlock | null {
+  // Only one node hands out ids, so two nodes can never issue the same one.
+  if (!input.isPrimaryNode) return "not_primary";
+  if (input.signupMode !== "open" && !input.isAdmin && !input.hasInviteAccess) return "invite_required";
+  if (input.loginCount >= input.limit) return "limit_reached";
+  return null;
+}
+
+/** Whether a password set on this site holds for a login of this source. */
+export function canSetPassword(source: string | null | undefined): boolean {
+  if (source === UPSTREAM_SOURCE) return UPSTREAM_PASSWORD_CHANGE;
+  return true;
+}
+
+/** The next free id in our range, given the highest id already in it. */
+export function nextOwnId(highestInRange: number | null | undefined): number {
+  const top = Number(highestInRange ?? 0);
+  return top >= OWN_ID_START ? top + 1 : OWN_ID_START;
+}

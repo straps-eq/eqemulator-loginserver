@@ -19,6 +19,9 @@
     "src/lib/federation/__tests__/sync-remap.test.ts",
     "src/lib/__tests__/session-identity.test.ts",
     "src/lib/__tests__/server-filters.test.ts",
-    "src/lib/__tests__/activity.test.ts"
+    "src/lib/__tests__/activity.test.ts",
+    "src/lib/__tests__/game-login.test.ts",
+    "src/lib/__tests__/sign-in.test.ts",
+    "src/lib/federation/__tests__/sync-accounts.test.ts"
   ]
 }

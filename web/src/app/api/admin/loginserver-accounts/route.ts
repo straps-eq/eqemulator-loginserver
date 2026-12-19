@@ -8,7 +8,11 @@ import {
   accountLoginLinks,
 } from "@/db/schema";
 import { eq, sql } from "drizzle-orm";
-import { updatePassword } from "@/lib/loginserver-api";
+import { getCurrentAdminRole } from "@/lib/admin-auth";
+import { createScryptHash } from "@/lib/scrypt-verify";
+import { OWN_SOURCE, UPSTREAM_SOURCE, UPSTREAM_PASSWORD_CHANGE, gameLoginPasswordError } from "@/lib/game-login";
+import { auditGameLogin, isPrimaryNode, setGameLoginPassword } from "@/lib/game-login-store";
+import { broadcastPasswordChange } from "@/lib/federation/client";
 
 async function requireAdmin() {
   const session = await getSession();
@@ -83,6 +87,7 @@ export async function GET() {
     const totalAccounts = accounts.length;
     const lspxAccounts = accounts.filter((a) => a.sourceLoginserver === "eqemu").length;
     const localAccounts = accounts.filter((a) => a.sourceLoginserver === "local").length;
+    const ownAccounts = accounts.filter((a) => a.sourceLoginserver === OWN_SOURCE).length;
     const linkedAccounts = linkMap.size;
 
     return NextResponse.json({
@@ -91,6 +96,7 @@ export async function GET() {
         totalAccounts,
         lspxAccounts,
         localAccounts,
+        ownAccounts,
         linkedAccounts,
       },
     });
@@ -116,7 +122,7 @@ export async function POST(req: NextRequest) {
 
     // Verify the account exists
     const [account] = await db
-      .select({ id: loginAccounts.id, accountName: loginAccounts.accountName })
+      .select({ id: loginAccounts.id, accountName: loginAccounts.accountName, sourceLoginserver: loginAccounts.sourceLoginserver })
       .from(loginAccounts)
       .where(eq(loginAccounts.id, accountId));
 
@@ -126,15 +132,41 @@ export async function POST(req: NextRequest) {
 
     switch (action) {
       case "reset_password": {
+        // Setting a player's game password is as good as owning the login,
+        // so it takes the admin role and is written to the audit log.
+        if ((await getCurrentAdminRole(session.accountId!)) !== "admin") {
+          return NextResponse.json({ error: "Only an admin can reset a game password" }, { status: 403 });
+        }
+        // The master owns these passwords: set anywhere else, the next sync would undo it.
+        if (!(await isPrimaryNode())) {
+          return NextResponse.json({ error: "Reset game passwords on the main node" }, { status: 400 });
+        }
         const { newPassword } = body;
-        if (!newPassword || newPassword.length < 8 || newPassword.length > 128) {
-          return NextResponse.json({ error: "Password must be 8-128 characters" }, { status: 400 });
+        const passwordError = gameLoginPasswordError(newPassword, account.accountName);
+        if (passwordError) {
+          return NextResponse.json({ error: passwordError }, { status: 400 });
         }
-        const result = await updatePassword(account.accountName, newPassword);
-        if (!result.ok) {
-          return NextResponse.json({ error: result.error || "Failed to update password" }, { status: 500 });
+        // Written straight to the login's row, whatever its source. (The
+        // loginserver's own update call only finds "local" accounts.)
+        const hash = await createScryptHash(newPassword);
+        if (!(await setGameLoginPassword(account.id, hash))) {
+          return NextResponse.json({ error: "Account not found" }, { status: 404 });
         }
-        return NextResponse.json({ success: true, message: "Password reset" });
+        await auditGameLogin("game_login_password_reset_by_admin", {
+          loginAccountId: account.id,
+          accountName: account.accountName,
+          source: account.sourceLoginserver,
+          by: session.accountId,
+        });
+        try {
+          await broadcastPasswordChange("login_accounts", account.id, hash, true);
+        } catch (err) {
+          console.error("[admin] password broadcast failed:", err);
+        }
+        const upstreamNote = account.sourceLoginserver === UPSTREAM_SOURCE && !UPSTREAM_PASSWORD_CHANGE
+          ? " The login's old password also still works while the upstream loginserver answers for it."
+          : "";
+        return NextResponse.json({ success: true, message: `Password reset for ${account.accountName}.${upstreamNote}` });
       }
 
       case "delete": {

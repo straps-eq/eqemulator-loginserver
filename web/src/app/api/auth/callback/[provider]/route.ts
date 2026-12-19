@@ -1,19 +1,23 @@
 import { NextRequest, NextResponse } from "next/server";
 import { getClientIp } from "@/lib/client-ip";
-import type { OAuth2Tokens } from "arctic";
 import {
   google,
   discord,
   isValidProvider,
+  isProviderConfigured,
+  isOidcProvider,
+  oidcClient,
   consumeOAuthState,
   fetchGoogleProfile,
   fetchDiscordProfile,
   OAuthProfile,
 } from "@/lib/oauth";
+import { OIDC_PROVIDERS, completeSignIn } from "@/lib/oidc";
+import { decideNewIdentity } from "@/lib/sign-in-rules";
 import { getSession } from "@/lib/session";
 import { db } from "@/lib/db";
 import { platformAccounts, platformOauthLinks, platformAdmins, worldServerAdminLinks } from "@/db/schema";
-import { eq, and } from "drizzle-orm";
+import { eq, and, asc } from "drizzle-orm";
 import { rateLimit } from "@/lib/rate-limit";
 import { generateMfaCode, sendMfaCode } from "@/lib/email";
 import { cacheSet } from "@/lib/redis";
@@ -30,6 +34,9 @@ export async function GET(
 
   if (!isValidProvider(provider)) {
     return NextResponse.redirect(`${BASE_URL}/login?error=invalid_provider`);
+  }
+  if (!isProviderConfigured(provider)) {
+    return NextResponse.redirect(`${BASE_URL}/login?error=provider_unavailable`);
   }
 
   const ip = getClientIp(request);
@@ -52,18 +59,22 @@ export async function GET(
   }
 
   // Exchange code for tokens
-  let tokens: OAuth2Tokens;
   let profile: OAuthProfile;
 
   try {
-    if (provider === "google") {
+    if (isOidcProvider(provider)) {
       if (!codeVerifier) {
         return NextResponse.redirect(`${BASE_URL}/login?error=missing_verifier`);
       }
-      tokens = await google.validateAuthorizationCode(code, codeVerifier);
+      profile = await completeSignIn(OIDC_PROVIDERS[provider], { ...oidcClient(provider), code, codeVerifier });
+    } else if (provider === "google") {
+      if (!codeVerifier) {
+        return NextResponse.redirect(`${BASE_URL}/login?error=missing_verifier`);
+      }
+      const tokens = await google.validateAuthorizationCode(code, codeVerifier);
       profile = await fetchGoogleProfile(tokens.accessToken());
     } else if (provider === "discord") {
-      tokens = await discord.validateAuthorizationCode(code, null);
+      const tokens = await discord.validateAuthorizationCode(code, null);
       profile = await fetchDiscordProfile(tokens.accessToken());
     } else {
       return NextResponse.redirect(`${BASE_URL}/login?error=invalid_provider`);
@@ -92,6 +103,13 @@ export async function GET(
   const session = await getSession();
   const isLinkingToExisting = session.isLoggedIn && session.accountId && existingLink.length === 0;
 
+  if (session.isLoggedIn && session.accountId && existingLink.length > 0) {
+    // The identity is already connected. Stay on the account that is logged
+    // in rather than switching to whichever account holds the link.
+    const sameAccount = existingLink[0].platformAccountId === session.accountId;
+    return NextResponse.redirect(`${BASE_URL}/account${sameAccount ? "" : `?link_error=${provider}`}`);
+  }
+
   if (isLinkingToExisting) {
     // Link this provider to the currently logged-in account
     accountId = session.accountId!;
@@ -101,7 +119,7 @@ export async function GET(
       platformAccountId: accountId,
       provider,
       providerUserId: profile.id,
-      providerEmail: profile.email,
+      providerEmail: profile.email || null,
       createdAt: new Date(),
     });
 
@@ -125,23 +143,33 @@ export async function GET(
     accountId = accounts[0].id;
     accountName = accounts[0].username;
   } else {
-    // Matching or creating by email is only safe when the provider verified it;
-    // otherwise anyone could claim an account by putting its email on their profile.
-    if (!profile.emailVerified || !profile.email) {
-      return NextResponse.redirect(`${BASE_URL}/login?error=email_unverified`);
+    // A provider identity we have not seen, and nobody is logged in. An email
+    // address only matches an account when the provider verified it and the
+    // account's own address is verified (see sign-in-rules.ts).
+    const verifiedMatch = profile.email
+      ? await db
+          .select({ id: platformAccounts.id, username: platformAccounts.username })
+          .from(platformAccounts)
+          .where(and(eq(platformAccounts.email, profile.email), eq(platformAccounts.emailVerified, 1)))
+          .orderBy(asc(platformAccounts.id))
+          .limit(1)
+      : [];
+
+    const decision = decideNewIdentity({
+      provider,
+      email: profile.email,
+      emailVerified: profile.emailVerified,
+      verifiedAccountId: verifiedMatch.length > 0 ? verifiedMatch[0].id : null,
+    });
+
+    if (decision.action === "refuse") {
+      return NextResponse.redirect(`${BASE_URL}/login?error=${decision.error}`);
     }
 
-    // New OAuth link — check if email matches existing account (migration path)
-    const emailMatch = await db
-      .select()
-      .from(platformAccounts)
-      .where(eq(platformAccounts.email, profile.email))
-      .limit(1);
-
-    if (emailMatch.length > 0) {
-      // Auto-link to existing account
-      accountId = emailMatch[0].id;
-      accountName = emailMatch[0].username;
+    if (decision.action === "link") {
+      // Auto-link to the existing account with the same verified email
+      accountId = verifiedMatch[0].id;
+      accountName = verifiedMatch[0].username;
 
       await db.insert(platformOauthLinks).values({
         platformAccountId: accountId,
@@ -160,7 +188,7 @@ export async function GET(
         username,
         email: profile.email,
         passwordHash: null,
-        emailVerified: 1, // provider verified the email
+        emailVerified: decision.emailVerified ? 1 : 0,
         createdAt: new Date(),
       });
 

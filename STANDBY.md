@@ -119,10 +119,15 @@ docker restart eqemu-loginserver
 `setup.sh` keeps `live_opcodes` when it rebuilds `login.json`.
 
 Sign-in and email keys: copy `RESEND_API_KEY`, `RESEND_FROM_EMAIL` and the
-Google/Discord client IDs and secrets from the master's `.env`, then
+sign-in client IDs and secrets (Google, Discord, and Microsoft and Yahoo if
+the master uses them) from the master's `.env`, then
 `docker compose up -d web`. Leave `TURNSTILE_SECRET_KEY` empty. Add
 `https://login-node2.eqemulator.dev/api/auth/callback/google` and
-`.../callback/discord` as redirect URIs in the Google and Discord consoles.
+`.../callback/discord` (and `/microsoft`, `/yahoo`) as redirect URIs with each
+provider. See [docs/game-logins.md](docs/game-logins.md).
+
+Game logins are created and their passwords changed on the master only. The
+standby receives them with the account sync and takes logins for them.
 
 ## 4. Pin the release and turn on updates
 

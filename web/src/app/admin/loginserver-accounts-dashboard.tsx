@@ -12,6 +12,7 @@ import {
   Unlink,
   Lock,
   Upload,
+  Sparkles,
 } from "lucide-react";
 
 interface LinkedPlatform {
@@ -33,6 +34,7 @@ interface Stats {
   totalAccounts: number;
   lspxAccounts: number;
   localAccounts: number;
+  ownAccounts: number;
   linkedAccounts: number;
 }
 
@@ -41,7 +43,7 @@ export function LoginserverAccountsDashboard() {
   const [stats, setStats] = useState<Stats | null>(null);
   const [loading, setLoading] = useState(true);
   const [search, setSearch] = useState("");
-  const [sourceFilter, setSourceFilter] = useState<"all" | "eqemu" | "local">("all");
+  const [sourceFilter, setSourceFilter] = useState<"all" | "eqemu" | "eqdev" | "local">("all");
   const [actionLoading, setActionLoading] = useState<string | null>(null);
   const [resetPasswordId, setResetPasswordId] = useState<number | null>(null);
   const [newPassword, setNewPassword] = useState("");
@@ -97,8 +99,7 @@ export function LoginserverAccountsDashboard() {
       String(a.id).includes(search);
     const matchesSource =
       sourceFilter === "all" ||
-      (sourceFilter === "eqemu" && a.sourceLoginserver === "eqemu") ||
-      (sourceFilter === "local" && a.sourceLoginserver === "local");
+      a.sourceLoginserver === sourceFilter;
     return matchesSearch && matchesSource;
   });
 
@@ -118,9 +119,10 @@ export function LoginserverAccountsDashboard() {
     <div className="space-y-6">
       {/* Stats row */}
       {stats && (
-        <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
+        <div className="grid grid-cols-2 gap-3 sm:grid-cols-5">
           <StatCard icon={KeyRound} label="Total" value={stats.totalAccounts} />
           <StatCard icon={Globe} label="LSPX (eqemu)" value={stats.lspxAccounts} color="text-amber-400" />
+          <StatCard icon={Sparkles} label="Made here (eqdev)" value={stats.ownAccounts ?? 0} color="text-emerald-400" />
           <StatCard icon={HardDrive} label="Local" value={stats.localAccounts} color="text-frost-400" />
           <StatCard icon={Link2} label="Linked" value={stats.linkedAccounts} color="text-emerald-400" />
         </div>
@@ -152,7 +154,7 @@ export function LoginserverAccountsDashboard() {
           />
         </div>
         <div className="flex gap-1">
-          {(["all", "eqemu", "local"] as const).map((f) => (
+          {(["all", "eqemu", "eqdev", "local"] as const).map((f) => (
             <button
               key={f}
               onClick={() => { setSourceFilter(f); setPage(0); }}
@@ -162,7 +164,7 @@ export function LoginserverAccountsDashboard() {
                   : "bg-obsidian-800 text-parchment-400 border border-frost-400/8 hover:text-parchment-400"
               }`}
             >
-              {f === "all" ? "All" : f === "eqemu" ? "LSPX" : "Local"}
+              {f === "all" ? "All" : f === "eqemu" ? "LSPX" : f === "eqdev" ? "Made here" : "Local"}
             </button>
           ))}
         </div>
@@ -209,13 +211,17 @@ export function LoginserverAccountsDashboard() {
                     className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-xs font-medium ${
                       acct.sourceLoginserver === "eqemu"
                         ? "bg-amber-500/10 text-amber-400"
+                        : acct.sourceLoginserver === "eqdev"
+                        ? "bg-emerald-500/10 text-emerald-400"
                         : "bg-frost-400/10 text-frost-300"
                     }`}
                   >
                     {acct.sourceLoginserver === "eqemu" ? (
                       <><Globe className="h-3 w-3" /> LSPX</>
+                    ) : acct.sourceLoginserver === "eqdev" ? (
+                      <><Sparkles className="h-3 w-3" /> Made here</>
                     ) : (
-                      <><HardDrive className="h-3 w-3" /> Local</>
+                      <><HardDrive className="h-3 w-3" /> {acct.sourceLoginserver === "local" || !acct.sourceLoginserver ? "Local" : acct.sourceLoginserver}</>
                     )}
                   </span>
                 </td>
@@ -244,7 +250,8 @@ export function LoginserverAccountsDashboard() {
                       <div className="flex items-center gap-1">
                         <input
                           type="password"
-                          placeholder="New password"
+                          placeholder="8 to 15 characters"
+                          maxLength={15}
                           value={newPassword}
                           onChange={(e) => setNewPassword(e.target.value)}
                           className="w-32 rounded bg-obsidian-900 border border-frost-400/20 px-2 py-1 text-xs text-parchment-300 focus:border-frost-400/40 focus:outline-none"

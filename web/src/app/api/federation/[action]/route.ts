@@ -290,7 +290,7 @@ async function handlePasswordSync(req: NextRequest) {
     return NextResponse.json({ error: "Only official nodes may sync passwords" }, { status: 403 });
   }
 
-  let body: { updates?: Array<{ table: string; row_id: number; password_hash: string }> };
+  let body: { updates?: Array<{ table: string; row_id: number; password_hash: string; managed?: boolean }> };
   try {
     body = JSON.parse(bodyText);
   } catch {
@@ -309,8 +309,10 @@ async function handlePasswordSync(req: NextRequest) {
 
   const { pool } = await import("@/lib/db");
   const { auditLog } = await import("@/lib/federation/node");
+  const { accountApplyMode } = await import("@/lib/federation/sync-accounts");
   let applied = 0;
   let rejectedWeak = 0;
+  let rejectedNotMaster = 0;
 
   for (const update of body.updates) {
     const col = ALLOWED_PASSWORD_TABLES[update.table];
@@ -328,10 +330,34 @@ async function handlePasswordSync(req: NextRequest) {
 
     const conn = await pool.getConnection();
     try {
-      await conn.execute(
-        `UPDATE \`${update.table}\` SET \`${col}\` = ? WHERE id = ?`,
-        [update.password_hash, update.row_id]
-      );
+      if (update.table === "login_accounts") {
+        // A login whose password is managed on this site follows the master
+        // only, like the account sync (see lib/federation/sync-accounts.ts).
+        const [rows] = await conn.execute(
+          `SELECT source_loginserver, password_managed FROM login_accounts WHERE id = ? LIMIT 1`,
+          [update.row_id]
+        ) as unknown as [Array<{ source_loginserver: string | null; password_managed: number }>];
+        if (rows.length === 0) continue;
+        const mode = accountApplyMode({
+          senderIsMaster: auth.node.isMaster === 1,
+          source: rows[0].source_loginserver,
+          incomingManaged: update.managed === true ? true : null,
+          localManaged: Number(rows[0].password_managed) === 1,
+        });
+        if (mode === "skip") {
+          rejectedNotMaster++;
+          continue;
+        }
+        await conn.execute(
+          `UPDATE login_accounts SET account_password = ?, password_managed = IF(?, 1, password_managed) WHERE id = ?`,
+          [update.password_hash, mode === "full" ? 1 : 0, update.row_id]
+        );
+      } else {
+        await conn.execute(
+          `UPDATE \`${update.table}\` SET \`${col}\` = ? WHERE id = ?`,
+          [update.password_hash, update.row_id]
+        );
+      }
       applied++;
     } finally {
       conn.release();
@@ -342,9 +368,10 @@ async function handlePasswordSync(req: NextRequest) {
     count: body.updates.length,
     applied,
     rejectedWeakHash: rejectedWeak,
+    rejectedNotMaster,
   });
 
-  return NextResponse.json({ applied, rejected_weak_hash: rejectedWeak });
+  return NextResponse.json({ applied, rejected_weak_hash: rejectedWeak, rejected_not_master: rejectedNotMaster });
 }
 
 // ── Sync Data (full table export; credential tables for official nodes only) ──
@@ -372,6 +399,7 @@ async function handleSyncData(req: NextRequest) {
       account_password: loginAccounts.accountPassword,
       account_email: loginAccounts.accountEmail,
       source_loginserver: loginAccounts.sourceLoginserver,
+      password_managed: loginAccounts.passwordManaged,
       last_login_date: loginAccounts.lastLoginDate,
       created_at: loginAccounts.createdAt,
       updated_at: loginAccounts.updatedAt,
