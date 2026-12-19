@@ -576,7 +576,7 @@ export interface PasswordOrderView {
   ownMaxRev: number;
   /** The number the last recovery gave every login, null when there has been none. */
   recoveryRev: number | null;
-  nodes: Array<{ id: number; name: string; order: PasswordOrder; heldBack: number | null }>;
+  nodes: Array<{ id: number; name: string; order: PasswordOrder; heldBack: number | null; maxRev: number | null; ownIdMax: number | null }>;
   /** The nodes the last recovery went ahead without. */
   leftOut: Array<{ id: number; name: string }>;
   /** The stored list of nodes left out could not be read; the page says so. */
@@ -626,7 +626,18 @@ export async function getPasswordOrder(): Promise<PasswordOrderView> {
   return {
     ownMaxRev: own.maxRev,
     recoveryRev,
-    nodes: peers.map((p) => ({ id: p.id, name: p.name, order: passwordOrderOf(own.maxRev, p, 180, recoveryRev), heldBack: p.heldBack })),
+    // The page and the button use the same test of a complete report: a node
+    // the button would not count shows as not reported (or as ahead, which is
+    // worth seeing even then).
+    nodes: peers.map((p) => {
+      const order = passwordOrderOf(own.maxRev, p, 180, recoveryRev);
+      const complete = nodesNotCovered([p], 180, own.now, { start: OWN_ID_START, span: OWN_ID_PLAUSIBLE_SPAN }).length === 0;
+      return {
+        id: p.id, name: p.name,
+        order: complete || order === "ahead" ? order : "unknown" as PasswordOrder,
+        heldBack: p.heldBack, maxRev: p.maxRev, ownIdMax: p.ownIdMax,
+      };
+    }),
     leftOut,
     leftOutUnreadable,
   };
@@ -640,8 +651,12 @@ export type RecoverResult =
   /** Official nodes without a recent, complete report; nothing was changed. */
   | { ok: false; error: "not_covered"; notCovered: NodeRef[] };
 
-/** Website-made login ids a node may report and be believed: the range they are given out from. */
-const OWN_ID_PLAUSIBLE_SPAN = 100_000_000;
+/**
+ * Website-made login ids a node may report and be believed: from OWN_ID_START
+ * up to the largest value login_accounts.id (INT UNSIGNED) can hold, the same
+ * ids the report itself counts (id >= OWN_ID_START).
+ */
+const OWN_ID_PLAUSIBLE_SPAN = 4_294_967_296 - OWN_ID_START;
 
 /**
  * Declares this node's game logins and passwords the current ones. For the

@@ -6,6 +6,7 @@ import { eq, and } from "drizzle-orm";
 import sharp from "sharp";
 import { appendChangelog } from "@/lib/federation/changelog";
 import { ProfileHeldByOther, profileRowForAdmin } from "@/lib/server-profile-store";
+import { profileKeptElsewhere, profileKeptElsewhereMessage } from "@/lib/world-origin";
 import { writeFile, mkdir, readdir, unlink } from "fs/promises";
 import { rateLimit } from "@/lib/rate-limit";
 import path from "path";
@@ -84,6 +85,13 @@ export async function POST(
     const link = await verifyOwnership(adminId, session.accountId);
     if (!link) {
       return NextResponse.json({ error: "Not authorized" }, { status: 403 });
+    }
+
+    // A world registered on another node keeps its banner there (the next
+    // sync would replace one uploaded here).
+    const elsewhere = await profileKeptElsewhere(adminId);
+    if (elsewhere) {
+      return NextResponse.json({ error: profileKeptElsewhereMessage(elsewhere), code: "profile_elsewhere" }, { status: 409 });
     }
 
     const declared = Number(request.headers.get("content-length") || 0);

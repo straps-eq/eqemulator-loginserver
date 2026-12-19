@@ -12,6 +12,7 @@ import { appendChangelog } from "@/lib/federation/changelog";
 import { encryptString } from "@/lib/federation/crypto";
 import { isPrimaryNode, WORLD_ACCOUNTS_ON_MASTER } from "@/lib/game-login-store";
 import { ProfileHeldByOther, profileRowForAdmin } from "@/lib/server-profile-store";
+import { profileKeptElsewhere, profileKeptElsewhereMessage } from "@/lib/world-origin";
 
 // Verify the caller owns this admin account
 async function verifyOwnership(adminId: number, platformAccountId: number) {
@@ -53,9 +54,19 @@ export async function PUT(
 
     // Password reset
     if (body.action === "reset_password") {
-      // Changed here, the master's copy would put the old password back.
+      // A copy of the master's account, changed here, would get the old
+      // password back from the master. This node's own account (made here
+      // before world server accounts were master-only) is never written by
+      // the master's sync, so its operator can still change it here.
       if (!(await isPrimaryNode())) {
-        return NextResponse.json({ error: WORLD_ACCOUNTS_ON_MASTER, code: "not_primary" }, { status: 409 });
+        const [own] = await db
+          .select({ source: loginServerAdmins.federationSourceNodeId })
+          .from(loginServerAdmins)
+          .where(eq(loginServerAdmins.id, adminId))
+          .limit(1);
+        if (!own || Number(own.source ?? 0) > 0) {
+          return NextResponse.json({ error: WORLD_ACCOUNTS_ON_MASTER, code: "not_primary" }, { status: 409 });
+        }
       }
       const { password } = body;
       if (!password || password.length < 8) {
@@ -91,6 +102,13 @@ export async function PUT(
     // Update server profile
     if (body.action === "update_profile") {
       const { description, websiteUrl, discordUrl, expansionEra } = body;
+
+      // A world registered on another node: its profile follows that node's
+      // copy, so a change saved here would be replaced by the next sync.
+      const elsewhere = await profileKeptElsewhere(adminId);
+      if (elsewhere) {
+        return NextResponse.json({ error: profileKeptElsewhereMessage(elsewhere), code: "profile_elsewhere" }, { status: 409 });
+      }
 
       // The profile row of this world server account, made when there is
       // none. Before the world has connected once it has no world to

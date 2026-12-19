@@ -192,10 +192,9 @@ export async function getServerListWithCounts(): Promise<PublicServer[]> {
       const profile = profiles.find(
         (p) => p.worldServerId === d.id || ((d.loginServerAdminId || 0) > 0 && p.loginServerAdminId === d.loginServerAdminId)
       );
-      // Match with cached live data from federation
-      const liveFed = federatedLive.find(
-        (l: any) => l.server_short_name === d.shortName || l.server_long_name === d.longName
-      ) as Record<string, any> | undefined;
+      // Match with cached live data from federation: by the row each entry
+      // was written to here, and by name only for an entry without one.
+      const liveFed = cachedLiveFor(federatedLive, d);
       const manualTier = profile?.displayTier;
       const playersOnline = liveFed?.players_online ?? 0;
       const effectiveTier = manualTier || autoTier(playersOnline, thresholds);
@@ -245,9 +244,7 @@ export async function getServerListWithCounts(): Promise<PublicServer[]> {
       );
       // Check federated live cache — the server may be connected to a peer
       // loginserver via load-balanced DNS instead of this one
-      const liveFed = federatedLive.find(
-        (l: any) => l.server_short_name === d.shortName || l.server_long_name === d.longName
-      ) as Record<string, any> | undefined;
+      const liveFed = cachedLiveFor(federatedLive, d);
       const isLiveOnPeer = liveFed && (liveFed.server_status >= 0 || liveFed.zones_booted > 0);
       const playersOnline = liveFed?.players_online ?? 0;
       const manualTier = profile?.displayTier;
@@ -318,4 +315,18 @@ export async function getServerListWithCounts(): Promise<PublicServer[]> {
   }
 
   return allServers;
+}
+
+/**
+ * A world's entry in the federation live cache: the one written to this
+ * world's row here, and by name only for an entry cached without a row id.
+ */
+function cachedLiveFor(
+  cache: Array<Record<string, unknown>>,
+  d: { id: number; shortName: string; longName: string }
+): Record<string, any> | undefined {
+  return (cache.find((l) => Number(l.local_world_id) === d.id)
+    ?? cache.find(
+      (l) => l.local_world_id === undefined && (l.server_short_name === d.shortName || l.server_long_name === d.longName)
+    )) as Record<string, any> | undefined;
 }

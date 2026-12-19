@@ -28,7 +28,7 @@ interface PanelData {
   passwordOrder?: {
     ownMaxRev: number;
     recoveryRev?: number | null;
-    nodes: Array<{ id: number; name: string; order: "no_newer" | "ahead" | "recovery_pending" | "recovery_reported" | "unknown"; heldBack: number | null }>;
+    nodes: Array<{ id: number; name: string; order: "no_newer" | "ahead" | "recovery_pending" | "recovery_reported" | "unknown"; heldBack: number | null; maxRev?: number | null; ownIdMax?: number | null }>;
     leftOut?: Array<{ id: number; name: string }>;
     leftOutUnreadable?: boolean;
   };
@@ -322,7 +322,10 @@ export function GameLoginAdminPanel() {
                     {n.heldBack ? ` (${n.heldBack} kept back at its last sync)` : ""}
                   </span>
                 )}
-                {n.order === "unknown" && <span>no report in the last few minutes</span>}
+                {n.order === "unknown" && <span>no complete report in the last few minutes</span>}
+                <span className="text-parchment-400">
+                  {" "}(highest number {n.maxRev ?? "not reported"}, kept back {n.heldBack ?? "not reported"}, highest site login id {n.ownIdMax ?? "not reported"})
+                </span>
               </li>
             ))}
           </ul>

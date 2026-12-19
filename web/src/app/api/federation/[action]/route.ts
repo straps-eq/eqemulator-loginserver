@@ -521,29 +521,15 @@ async function handleSyncData(req: NextRequest) {
   });
 
   // Export live server data (players online, status, zones) from loginserver API
-  const http = await import("http");
   const { dedupeLiveServers } = await import("@/lib/loginserver-api");
-  const apiUrl = process.env.LOGINSERVER_API_URL || "http://loginserver:6000";
-  const token = process.env.LOGINSERVER_API_TOKEN || "";
-  const { parseServerList } = await import("@/lib/federation/sync-accounts");
+  const { readLocalServerList } = await import("@/lib/federation/local-server-list");
   // null: this node's loginserver list could not be read (sent as
   // live_servers_known: false, so the receiver keeps what it had).
-  const liveRead: Record<string, unknown>[] | null = await new Promise((resolve) => {
-    const r = http.get(`${apiUrl}/v1/servers/list`, {
-      headers: { Authorization: `Bearer ${token}` },
-    }, (res) => {
-      let data = "";
-      res.on("data", (chunk: string) => data += chunk);
-      res.on("end", () => {
-        const list = parseServerList(res.statusCode, data);
-        if (list === null) { resolve(null); return; }
-        // Strip local_ip (private LAN) but keep remote_ip (public, needed for client server list)
-        resolve(dedupeLiveServers(list.map(({ local_ip, ...rest }) => rest)));
-      });
-    });
-    r.on("error", () => resolve(null));
-    r.setTimeout(5000, () => { r.destroy(); resolve(null); });
-  });
+  const localList = await readLocalServerList();
+  // Strip local_ip (private LAN) but keep remote_ip (public, needed for client server list)
+  const liveRead: Record<string, unknown>[] | null = localList === null
+    ? null
+    : dedupeLiveServers(localList.map(({ local_ip, ...rest }) => rest));
   const liveServers: Record<string, unknown>[] = liveRead ?? [];
   const liveKnown = liveRead !== null;
 

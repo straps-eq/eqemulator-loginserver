@@ -609,7 +609,9 @@ loginserver_grant_health() {
   n="$(db_query "SELECT COUNT(*) FROM schema_migrations WHERE filename='017_login_proof_and_upstream_switch.sql'" 2>/dev/null)" \
     || { HEALTH_ERR="cannot read schema_migrations for the loginserver grant check"; return 1; }
   [ "$n" = 0 ] && return 0
-  n="$(db_query "SELECT COUNT(*) FROM information_schema.TABLE_PRIVILEGES WHERE table_name='platform_config' AND grantee LIKE '%eqemu_ls%' AND privilege_type='SELECT'" 2>/dev/null)" \
+  # A table grant on platform_config or a grant on the whole database, for the
+  # loginserver's user (eqemu_ls, as in migration 017), in this database.
+  n="$(db_query "SELECT (SELECT COUNT(*) FROM information_schema.TABLE_PRIVILEGES WHERE table_schema=DATABASE() AND table_name='platform_config' AND grantee LIKE '''eqemu\_ls''@%' AND privilege_type='SELECT') + (SELECT COUNT(*) FROM information_schema.SCHEMA_PRIVILEGES WHERE table_schema=DATABASE() AND grantee LIKE '''eqemu\_ls''@%' AND privilege_type='SELECT')" 2>/dev/null)" \
     || { HEALTH_ERR="cannot read the loginserver's grants"; return 1; }
   [ "$n" != 0 ] || { HEALTH_ERR="eqemu_ls has no SELECT on platform_config (migration 017 grant missing)"; return 1; }
 }
@@ -659,6 +661,8 @@ run_gates() { # SOAK_SECONDS EXPECTED_SCHEMA -> 0 ok; HEALTH_ERR on failure
   log "gate: loginserver running, UDP ports $(configured_udp_ports)bound"
   local end=$((SECONDS + 60))
   until loginserver_health; do ((SECONDS < end)) || return 1; sleep 5; done
+  log "gate: loginserver database grant"
+  loginserver_grant_health || return 1
   log "gate: heartbeat log line"
   heartbeat_check || return 1
   # --test-rollback: fail here, after the new version is up, to exercise the
@@ -1189,12 +1193,12 @@ web_rollback_unsafe() { # -> 0 (and UNSAFE_WHY) when the old website must not be
 }
 
 # The new version stays: record it as running, do not retry it by timer, and
-# keep reporting needs_operator until a run sees the node healthy.
+# keep reporting needs_operator until an operator's run by hand finishes ok.
 record_refused_rollback() { # WHY
   [ -n "$RUN_TARGET" ] || return 0
   ST_VERSION="$RUN_TARGET"; ST_PENDING=""; ST_PREV_VERSION="$CUR_VERSION"
   echo "$RUN_TARGET" >"$BLOCKED_FILE" 2>/dev/null || true
-  printf '%s\n' "$RUN_TARGET: $1" >"$UNHEALTHY_FILE" 2>/dev/null || true
+  printf '%s\n' "$RUN_TARGET: $1 (some containers may still run the previous images)" >"$UNHEALTHY_FILE" 2>/dev/null || true
 }
 
 # Restore versions.env.previous (falling back to :previous tags for any digest
@@ -1313,17 +1317,16 @@ main() {
   [ -n "$CUR_VERSION" ] || finish needs_operator "$E_PREFLIGHT" "cannot determine the running version (no versions.env, no image label, no git tag)"
 
   # After an upgrade that failed its checks and was kept (no automatic
-  # rollback), the timer says so until the node is healthy again.
+  # rollback), the timer reports needs_operator and changes nothing until an
+  # operator runs deploy.sh by hand and that run finishes ok. A quick health
+  # check here is not enough to clear it: some containers may still run the
+  # old images, and only a full run re-checks images, nginx, the loginserver
+  # and the heartbeat.
   if [ "$MODE" = auto ] && [ -f "$UNHEALTHY_FILE" ] && [ "$DRY_RUN" = 0 ]; then
     local was
     was="$(head -c 500 "$UNHEALTHY_FILE" 2>/dev/null || true)"
-    if node_health ""; then
-      rm -f "$UNHEALTHY_FILE"
-      log "node is healthy again after: $was"
-    else
-      ST_VERSION="$CUR_VERSION"
-      finish needs_operator "$E_NEEDS_OPERATOR" "still not healthy after a kept upgrade ($was): $HEALTH_ERR"
-    fi
+    ST_VERSION="$CUR_VERSION"
+    finish needs_operator "$E_NEEDS_OPERATOR" "a kept upgrade needs an operator ($was); run deploy.sh ${CUR_VERSION} by hand, which re-installs it and clears this once it finishes ok"
   fi
 
   # ── 1a. Decide the target from signed manifests ──

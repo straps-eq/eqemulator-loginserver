@@ -23,11 +23,12 @@ import {
   acceptsGameLogins, accountApplyMode, accountKey, managedFlag, parseSyncedAccount,
   parseServerList, planAccountWrite, planLinkApply, readRev, removableLinks, type LocalLink,
 } from "./sync-accounts";
-import { noteHeldBack } from "./credential-order";
+import { heldBackMissing, noteHeldBack } from "./credential-order";
+import { readLocalServerList } from "./local-server-list";
 import { DISABLED_PASSWORD } from "@/lib/game-login";
 import { attachWaitingProfiles } from "@/lib/server-profile-store";
 import { mayBeChangedBy, recordMissingOrigins, recordWorldOrigin, worldsWithoutOrigin, REGISTERED_HERE } from "@/lib/world-origin";
-import { buildAdminIdMap, remapAdminId, pickServerWinners, isForeignOwner, planWsAdminLinks, type LocalWsLink, type WantedWsLink } from "./sync-remap";
+import { buildAdminIdMap, remapAdminId, pickServerWinners, sameAdminHash, serverNameKey, isForeignOwner, planWsAdminLinks, type LocalWsLink, type WantedWsLink } from "./sync-remap";
 import { verifyMessage } from "./crypto";
 import { cacheGet, cacheSet, cacheDel } from "@/lib/redis";
 import { randomBytes } from "crypto";
@@ -173,7 +174,45 @@ let liveHereKnown = false;
  */
 function cachePeerLive(sourceNodeId: number, accepted: Array<Record<string, unknown>>, known: boolean | undefined): void {
   if (known === false) return;
+  // An older peer sends [] also when it could not read its own list: an
+  // empty list from it is not taken as "nothing is up".
+  if (known === undefined && accepted.length === 0) return;
   federatedLiveCache.set(sourceNodeId, { data: accepted, expires: Date.now() + LIVE_CACHE_TTL_MS });
+}
+
+/**
+ * A peer that says its list is complete (live_servers_known: true) and no
+ * longer lists a world it reported before: that world is shown as down at
+ * once, for the loginserver as for the page, instead of after
+ * LIVE_STATUS_MAX_AGE_MINUTES. Rows and profiles stay.
+ */
+async function markUnlistedDown(
+  conn: Pick<PoolConnection, "execute">,
+  sourceNodeId: number,
+  acceptedIds: number[],
+  known: boolean | undefined
+): Promise<void> {
+  if (known !== true) return;
+  const keep = acceptedIds.length > 0 ? acceptedIds : [0];
+  let res: { affectedRows: number };
+  try {
+    [res] = await conn.execute(
+      `UPDATE federation_server_status fss
+         JOIN login_world_servers lws ON lws.id = fss.world_server_id
+          SET fss.server_status = -1, fss.players_online = 0, fss.zones_booted = 0, fss.updated_at = fss.updated_at
+        WHERE lws.federation_source_node_id = ?
+          AND fss.world_server_id NOT IN (${keep.map(() => "?").join(",")})
+          AND (fss.server_status <> -1 OR fss.players_online <> 0 OR fss.zones_booted <> 0)`,
+      [sourceNodeId, ...keep]
+    ) as unknown as [{ affectedRows: number }];
+  } catch (err) {
+    // Only a display of status: the 10-minute rule still applies.
+    console.error(`[sync_data] marking worlds node ${sourceNodeId} no longer reports as down failed:`, err);
+    return;
+  }
+  if (res.affectedRows > 0) {
+    console.log(`[sync_data] node ${sourceNodeId} no longer reports ${res.affectedRows} world(s) as live; they are shown as down`);
+  }
 }
 
 /** How long a world's status from another node counts without being repeated. */
@@ -375,24 +414,9 @@ async function runSyncCycleOnce(): Promise<SyncCycleResult> {
   liveHereNow.clear();
   liveHereKnown = false;
   try {
-    const http = await import("http");
-    const apiUrl = process.env.LOGINSERVER_API_URL || "http://loginserver:6000";
-    const token = process.env.LOGINSERVER_API_TOKEN || "";
     // null: the list could not be read, which is not the same as no worlds
     // (parseServerList knows the loginserver's empty-list answer).
-    const localLiveRead = await new Promise<Array<{ server_short_name: string }> | null>((resolve) => {
-      const r = http.get(`${apiUrl}/v1/servers/list`, {
-        headers: { Authorization: `Bearer ${token}` },
-      }, (res: any) => {
-        let d = "";
-        res.on("data", (c: string) => d += c);
-        res.on("end", () => {
-          resolve(parseServerList(res.statusCode, d) as Array<{ server_short_name: string }> | null);
-        });
-      });
-      r.on("error", () => resolve(null));
-      r.setTimeout(5000, () => { r.destroy(); resolve(null); });
-    });
+    const localLiveRead = (await readLocalServerList()) as Array<{ server_short_name: string }> | null;
     liveHereKnown = localLiveRead !== null;
     const localLive = localLiveRead || [];
 
@@ -664,6 +688,14 @@ async function runSyncCycleOnce(): Promise<SyncCycleResult> {
         // Ask for an "unchanged" answer when we hold this peer's last applied
         // hash. Anything other than a verified "unchanged" (old peer, rejected
         // query, bad signature) falls back to the plain full pull.
+        // Without a remembered held-back count (Redis lost it, or it was
+        // never written) the master's data is applied in full, which writes
+        // it again; an "unchanged" answer would leave the report incomplete.
+        try {
+          if (await heldBackMissing() && await takesGameLoginsFrom(peer.id)) await clearSyncDataHash(peer.id);
+        } catch (err) {
+          console.error(`[sync_data] checking the held-back count failed:`, err);
+        }
         const cond = await buildSyncCondition(peer.id);
         let syncData = await federationGet<SyncDataResponse>(
           peer.endpointUrl,
@@ -893,6 +925,7 @@ async function applyFullDataSync(data: SyncDataResponse, sourceNodeId: number): 
   // would be skipped the same way on every retry.
   let skipped = 0;
   let aiFloor = 0;
+  let heldBackToNote: number | null = null;
 
   try {
     await conn.beginTransaction();
@@ -1089,11 +1122,8 @@ async function applyFullDataSync(data: SyncDataResponse, sourceNodeId: number): 
       // Reported to the master with the next heartbeat: a standby that holds
       // newer passwords than the master is what a restore of the master's
       // database from a backup looks like (credential-order.ts).
-      try {
-        await noteHeldBack(heldBack + unnumberedRefused);
-      } catch (err) {
-        console.error("[sync_data] noting the logins that were kept back failed:", err);
-      }
+      // Written once the transaction has committed (below).
+      heldBackToNote = heldBack + unnumberedRefused;
     }
     if (conflicts.length > 0) {
       // Not an error that a retry would fix, so it does not hold the rest
@@ -1139,6 +1169,7 @@ async function applyFullDataSync(data: SyncDataResponse, sourceNodeId: number): 
     const adminsNotTaken: string[] = [];
     const ownAdminsKept: string[] = [];
     const adminsTwice: string[] = [];
+    const adminsNameClash: string[] = [];
     for (const adm of data.admins) {
       try {
         if (!adm.account_name || (adm.account_name as string).trim() === "") continue;
@@ -1168,26 +1199,39 @@ async function applyFullDataSync(data: SyncDataResponse, sourceNodeId: number): 
 
         // This node's own account under the same name (made here before world
         // server accounts were master-only; the master's copy of it is what
-        // arrives now). Names are unique across nodes: each site refuses a name
-        // it already holds, copies included. So it is the same account: it is
-        // used for the master's worlds and links, not copied a second time,
-        // and left exactly as it is.
+        // arrives now). It is taken as the same account only when the master's
+        // copy carries exactly the same password hash: a name alone does not
+        // prove that (two sites could each have let someone pick it while
+        // they were apart). Then it is used for the master's worlds and links,
+        // not copied a second time, and left exactly as it is. With a
+        // different hash nothing is linked or written, and it is reported.
         const [ownSameName] = await conn.execute(
-          `SELECT id FROM login_server_admins
+          `SELECT id, account_password FROM login_server_admins
             WHERE account_name = ? AND (federation_source_node_id IS NULL OR federation_source_node_id = 0)
             ORDER BY id LIMIT 1`,
           [adm.account_name] as string[]
-        ) as unknown as [Array<{ id: number }>];
+        ) as unknown as [Array<{ id: number; account_password: string | null }>];
         if (existingAdm.length === 0 && ownSameName.length > 0) {
+          if (!sameAdminHash(ownSameName[0].account_password, adm.account_password)) {
+            adminsNameClash.push(`${adm.account_name} (own id ${ownSameName[0].id})`);
+            syncedAdminNames.add(adm.account_name as string);
+            continue;
+          }
           adminPairs.push({ sourceId: adm.id, localId: ownSameName[0].id });
           syncedAdminNames.add(adm.account_name as string);
           ownAdminsKept.push(`${adm.account_name} (id ${ownSameName[0].id})`);
           continue;
         }
         if (existingAdm.length > 0 && ownSameName.length > 0) {
-          // Written by an older version. Both rows stay; which one a world
-          // signs in with is up to the loginserver, so it is reported.
+          // Written by an older version. Both rows stay exactly as they are,
+          // and neither is used for the master's worlds or links: the
+          // master's worlds owned by this name keep their owner here. Which
+          // row a world signs in with is up to the loginserver, so it is
+          // reported for the operator to sort out by hand.
           adminsTwice.push(`${adm.account_name} (own id ${ownSameName[0].id}, copy id ${existingAdm[0].id})`);
+          // Still listed by the master: the copy is not one to clean up below.
+          syncedAdminNames.add(adm.account_name as string);
+          continue;
         }
 
         let localAdminId: number;
@@ -1227,9 +1271,15 @@ async function applyFullDataSync(data: SyncDataResponse, sourceNodeId: number): 
       `[sync_data] ${items.length} world server account(s) the master sends are this node's own, made here before; they are used as they are and not copied again: `
       + `${items.slice(0, 20).join(", ")}`
     );
+    skipped += adminsTwice.length;
     reportOnChange(`admins-twice:${sourceNodeId}`, adminsTwice, (items) =>
       `[sync_data] ${items.length} world server account name(s) are here twice, as this node's own and as the master's copy: `
-      + `${items.slice(0, 20).join(", ")}. Both are kept; see "World server accounts on more than one node" in docs/game-logins.md.`
+      + `${items.slice(0, 20).join(", ")}. Both are kept as they are and neither is used for the master's worlds or links; see "World server accounts on more than one node" in docs/game-logins.md.`
+    );
+    skipped += adminsNameClash.length;
+    reportOnChange(`admins-name-clash:${sourceNodeId}`, adminsNameClash, (items) =>
+      `[sync_data] ${items.length} world server account name(s) the master sends are also this node's own account with a DIFFERENT password, so they may be two different people: `
+      + `${items.slice(0, 20).join(", ")}. Nothing is linked or changed for them, and the master's worlds owned by them keep their owner here as it is; see "World server accounts on more than one node" in docs/game-logins.md.`
     );
     skipped += adminsNotTaken.length;
     reportOnChange(`admins-not-taken:${sourceNodeId}`, adminsNotTaken, (items) =>
@@ -1296,20 +1346,33 @@ async function applyFullDataSync(data: SyncDataResponse, sourceNodeId: number): 
     }
     // The sender's world id -> the row written for it here this cycle, with
     // the short name it was written under. Profiles are applied through this.
+    // Two of the sender's ids that land on one row here (names the database
+    // takes as the same) leave that row's profile alone, and are reported.
     const acceptedWorlds = new Map<number, { localId: number; shortName: string }>();
+    const senderIdOfLocal = new Map<number, number>();
+    const ambiguousLocal = new Set<number>();
     const acceptWorld = (sourceId: unknown, localId: number, shortName: unknown) => {
       const n = Number(sourceId);
-      if (Number.isInteger(n) && n > 0) acceptedWorlds.set(n, { localId, shortName: String(shortName ?? "") });
+      if (!Number.isInteger(n) || n <= 0) return;
+      const prev = senderIdOfLocal.get(localId);
+      if (prev !== undefined && prev !== n) ambiguousLocal.add(localId);
+      senderIdOfLocal.set(localId, n);
+      acceptedWorlds.set(n, { localId, shortName: String(shortName ?? "") });
     };
     for (const srv of serverRows) {
       try {
+        // The sender's copy: the row routed to the sender, or, while the
+        // world is connected here (routing cleared), the row whose recorded
+        // origin is the sender.
         const [existingSrv] = await conn.execute(
           `SELECT lws.id, o.origin_node_id AS origin
              FROM login_world_servers lws
              LEFT JOIN world_server_origins o ON o.world_server_id = lws.id
-            WHERE lws.short_name = ? AND lws.federation_source_node_id = ?
-            ORDER BY lws.id LIMIT 1`,
-          [srv.short_name, sourceNodeId] as (string | number)[]
+            WHERE lws.short_name = ?
+              AND (lws.federation_source_node_id = ?
+                   OR (o.origin_node_id = ? AND (lws.federation_source_node_id IS NULL OR lws.federation_source_node_id = 0)))
+            ORDER BY (lws.federation_source_node_id = ?) DESC, lws.id LIMIT 1`,
+          [srv.short_name, sourceNodeId, sourceNodeId, sourceNodeId] as (string | number)[]
         ) as unknown as [Array<{ id: number; origin: number | null }>];
 
         if (existingSrv.length > 0) {
@@ -1404,7 +1467,8 @@ async function applyFullDataSync(data: SyncDataResponse, sourceNodeId: number): 
           WHERE lws.federation_source_node_id = ?`,
         [sourceNodeId, sourceNodeId]
       ) as unknown as [Array<{ id: number; short_name: string }>];
-      const unlisted = existingRows.filter((row) => !syncedShortNames.has(row.short_name) && !liveShortNames.has(row.short_name));
+      const listedKeys = new Set<string>(Array.from(syncedShortNames).concat(Array.from(liveShortNames)).map((n) => serverNameKey(String(n))));
+      const unlisted = existingRows.filter((row) => !listedKeys.has(serverNameKey(String(row.short_name))));
       for (const row of unlisted) {
         await conn.execute(`DELETE FROM federation_server_status WHERE world_server_id = ?`, [row.id]);
       }
@@ -1428,7 +1492,12 @@ async function applyFullDataSync(data: SyncDataResponse, sourceNodeId: number): 
           let target: { localId: number } | null = null;
           if (prof.world_id !== undefined && prof.world_id !== null) {
             const accepted = acceptedWorlds.get(Number(prof.world_id));
-            const sameName = (a: unknown) => String(a ?? "").trim().toLowerCase() === String(prof.short_name).trim().toLowerCase();
+            const sameName = (a: unknown) => serverNameKey(String(a ?? "")) === serverNameKey(String(prof.short_name));
+            if (accepted && ambiguousLocal.has(accepted.localId)) {
+              profilesOfOtherRows.push(`${prof.short_name} (world ${prof.world_id}, more than one of the sender's worlds is this row here)`);
+              skipped++;
+              continue;
+            }
             if (!accepted || !sameName(accepted.shortName)) {
               // A world this node does not follow from the sender (its own,
               // or a third node's) is skipped as before; a profile of another
@@ -1922,6 +1991,7 @@ async function applyFullDataSync(data: SyncDataResponse, sourceNodeId: number): 
     // Live data. The servers API cache is set after the commit from the
     // entries written here.
     const acceptedLive: Array<Record<string, unknown>> = [];
+    const acceptedLiveIds: number[] = [];
     if (data.live_servers && data.live_servers.length > 0) {
       // Write live data to federation_server_status for the loginserver binary.
       // Also adopt local servers that are live on a peer (LB routing case):
@@ -1973,14 +2043,24 @@ async function applyFullDataSync(data: SyncDataResponse, sourceNodeId: number): 
               (ls.zones_booted as number) || 0,
             ] as (string | number)[]
           );
-          acceptedLive.push(ls);
+          // The row it was written to here, so the page matches by id, not name.
+          acceptedLive.push({ ...ls, local_world_id: rows[0].id });
+          acceptedLiveIds.push(rows[0].id);
         } catch (err) {
           console.error(`[sync_data] federation_server_status upsert error:`, err);
         }
       }
     }
 
+    if (Array.isArray(data.live_servers)) await markUnlistedDown(conn, sourceNodeId, acceptedLiveIds, data.live_servers_known);
     await conn.commit();
+    if (heldBackToNote !== null) {
+      try {
+        await noteHeldBack(heldBackToNote);
+      } catch (err) {
+        console.error("[sync_data] noting the logins that were kept back failed:", err);
+      }
+    }
     if (Array.isArray(data.live_servers)) cachePeerLive(sourceNodeId, acceptedLive, data.live_servers_known);
 
     // ALTER TABLE commits implicitly, so it runs only once the transaction is
@@ -2164,9 +2244,10 @@ async function applyLiveServers(
   known?: boolean
 ): Promise<void> {
   const accepted: Array<Record<string, unknown>> = [];
-  if (liveServers && liveServers.length > 0) {
-    const conn = await pool.getConnection();
-    try {
+  const acceptedIds: number[] = [];
+  const conn = await pool.getConnection();
+  try {
+    if (liveServers && liveServers.length > 0) {
       for (const ls of liveServers) {
         const shortName = ls.server_short_name as string;
         if (!shortName) continue;
@@ -2207,10 +2288,12 @@ async function applyLiveServers(
             (ls.zones_booted as number) || 0,
           ] as (string | number)[]
         );
-        accepted.push(ls);
+        accepted.push({ ...ls, local_world_id: rows[0].id });
+        acceptedIds.push(rows[0].id);
       }
-    } finally { conn.release(); }
-  }
+    }
+    if (Array.isArray(liveServers)) await markUnlistedDown(conn, sourceNodeId, acceptedIds, known);
+  } finally { conn.release(); }
   if (Array.isArray(liveServers)) cachePeerLive(sourceNodeId, accepted, known);
 }
 

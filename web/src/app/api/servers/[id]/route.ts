@@ -41,7 +41,7 @@ export async function GET(
   // Live data from the loginserver, falling back to the federated cache
   let liveData: any = null;
   try {
-    liveData = await getLiveData(server.shortName, server.longName);
+    liveData = await getLiveData(server.shortName, server.longName, server.id);
   } catch {}
 
   return NextResponse.json({

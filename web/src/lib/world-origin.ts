@@ -73,3 +73,38 @@ export async function worldsWithoutOrigin(exec: Exec = pool): Promise<Array<{ id
   ) as unknown as [Array<{ id: number; short_name: string; node: number | null }>];
   return rows.map((r) => ({ id: Number(r.id), shortName: r.short_name, routedThrough: Number(r.node ?? 0) }));
 }
+
+/**
+ * A world of this world server account (owned by it, or the world its
+ * profile belongs to) whose origin is another node, with that node's address
+ * when known. Its profile and banner follow that node's copy, so an edit made
+ * here would be replaced by the next sync: such edits are made there.
+ */
+export async function profileKeptElsewhere(
+  adminId: number,
+  exec: Exec = pool
+): Promise<{ shortName: string; originNodeId: number; endpoint: string | null } | null> {
+  const [rows] = await exec.execute(
+    `SELECT lws.short_name, o.origin_node_id, fn.endpoint_url
+       FROM login_world_servers lws
+       JOIN world_server_origins o ON o.world_server_id = lws.id AND o.origin_node_id > 0
+       LEFT JOIN federation_nodes fn ON fn.id = o.origin_node_id
+      WHERE lws.login_server_admin_id = ?
+         OR lws.id IN (SELECT sp.world_server_id FROM server_profiles sp
+                        WHERE sp.login_server_admin_id = ? AND sp.world_server_id > 0)
+      ORDER BY lws.id LIMIT 1`,
+    [adminId, adminId]
+  ) as unknown as [Array<{ short_name: string; origin_node_id: number; endpoint_url: string | null }>];
+  if (rows.length === 0) return null;
+  return { shortName: rows[0].short_name, originNodeId: Number(rows[0].origin_node_id), endpoint: rows[0].endpoint_url || null };
+}
+
+/** The refusal shown when profileKeptElsewhere found a world. */
+export function profileKeptElsewhereMessage(w: { shortName: string; originNodeId: number; endpoint: string | null }): string {
+  let site = "";
+  if (w.endpoint) {
+    try { site = ` (${new URL(w.endpoint).host})`; } catch { site = ""; }
+  }
+  return `"${w.shortName}" was registered on another node${site}, and its profile is kept there. `
+    + `Make this change on that site; it is copied here from there.`;
+}

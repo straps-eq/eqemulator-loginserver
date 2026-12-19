@@ -25,7 +25,7 @@ export async function getServer(segment: string) {
 }
 
 /** Live row for a world from the loginserver, falling back to the federated cache. */
-export async function getLiveData(shortName: string, longName: string) {
+export async function getLiveData(shortName: string, longName: string, worldId?: number) {
   const http = require("http");
   const apiUrl = process.env.LOGINSERVER_API_URL || "http://loginserver:6000";
   const token = process.env.LOGINSERVER_API_TOKEN || "";
@@ -55,9 +55,13 @@ export async function getLiveData(shortName: string, longName: string) {
   try {
     const { getFederatedLiveServers } = require("@/lib/federation/sync");
     const federated = getFederatedLiveServers();
-    return federated.find(
-      (s: any) => s.server_short_name === shortName || s.server_long_name === longName
-    ) || null;
+    // By the row each entry was written to here; by name only for an entry
+    // cached without one.
+    const byName = (s: any) => s.server_short_name === shortName || s.server_long_name === longName;
+    if (worldId === undefined) return federated.find(byName) || null;
+    return federated.find((s: any) => Number(s.local_world_id) === worldId)
+      || federated.find((s: any) => s.local_world_id === undefined && byName(s))
+      || null;
   } catch {
     return null;
   }

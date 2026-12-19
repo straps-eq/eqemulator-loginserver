@@ -1,7 +1,7 @@
 // Peer-side id translation in applyFullDataSync. Run with `npm test`.
 import { test } from "node:test";
 import { strict as assert } from "node:assert";
-import { buildAdminIdMap, remapAdminId, pickServerWinners, isForeignOwner, planWsAdminLinks } from "../sync-remap";
+import { buildAdminIdMap, remapAdminId, pickServerWinners, serverNameKey, sameAdminHash, isForeignOwner, planWsAdminLinks } from "../sync-remap";
 import { computeStableCollectionHashes } from "../sync-hash";
 
 test("admin ids are translated through the rows applied in the same sync", () => {
@@ -143,4 +143,25 @@ test("a plan is the same whatever order the master's links arrive in", () => {
   // A rotation of three: all move, in any order.
   assert.deepEqual(ids(planWsAdminLinks(wanted, local)), { apply: [1, 2, 3], skipped: [] });
   assert.deepEqual(ids(planWsAdminLinks([...wanted].reverse(), local)), { apply: [1, 2, 3], skipped: [] });
+});
+
+test("short names the database takes as one name have one winner", () => {
+  assert.equal(serverNameKey("Ascendant "), serverNameKey("ascendant"));
+  assert.notEqual(serverNameKey(" ascendant"), serverNameKey("ascendant"));
+  const rows = [
+    { id: 9, short_name: "Ascendant" },
+    { id: 4, short_name: "ascendant " },
+    { id: 5, short_name: "Other" },
+  ];
+  const { winners, skipped } = pickServerWinners(rows);
+  assert.deepEqual(winners.map((r) => r.id), [4, 5]);
+  assert.deepEqual(skipped.map((r) => r.id), [9]);
+});
+
+test("a same-name world server account is the same account only with the same hash", () => {
+  assert.equal(sameAdminHash("$7$abc", "$7$abc"), true);
+  assert.equal(sameAdminHash("$7$abc", "$7$abd"), false);
+  assert.equal(sameAdminHash("", ""), false);
+  assert.equal(sameAdminHash(null, "$7$abc"), false);
+  assert.equal(sameAdminHash("$7$abc", undefined), false);
 });

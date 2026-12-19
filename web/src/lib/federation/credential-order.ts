@@ -20,6 +20,11 @@ export async function noteHeldBack(count: number): Promise<void> {
   await cacheSet(HELD_BACK_KEY, String(Math.max(0, Math.floor(count))), HELD_BACK_TTL_SECONDS);
 }
 
+/** True when no held-back count is remembered: the next sync from the master must apply in full. */
+export async function heldBackMissing(): Promise<boolean> {
+  return (await readHeldBack()) === null;
+}
+
 async function readHeldBack(): Promise<number | null> {
   const raw = await cacheGet(HELD_BACK_KEY);
   if (raw === null) return null;

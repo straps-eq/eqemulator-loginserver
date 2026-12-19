@@ -38,7 +38,7 @@ export async function GET(request: Request) {
       { table: "world_server_origins", column: "origin_node_id" },
       { table: "world_server_origins", column: "recorded_at" },
       // Migration 016: the columns the invite and access queries use
-      ...["code", "note", "max_uses", "used_count", "expires_at", "revoked_at", "created_by", "created_at"]
+      ...["id", "code", "note", "max_uses", "used_count", "expires_at", "revoked_at", "created_by", "created_at"]
         .map((column) => ({ table: "game_login_invites", column })),
       ...["platform_account_id", "invite_id", "granted_by", "granted_at"]
         .map((column) => ({ table: "game_login_access", column })),
@@ -107,14 +107,18 @@ export async function GET(request: Request) {
 
     // Write grants. Each statement changes no row.
     const grantChecks = [
-      ...["login_accounts", "login_world_servers", "login_server_admins"].map((t) => ({
+      // login_accounts: an admin deletes a game login; login_server_admins: an
+      // operator deletes a world server account, and the sync removes copies.
+      ...["login_accounts", "login_server_admins"].map((t) => ({
         what: `DELETE on ${t}`, query: `DELETE FROM \`${t}\` WHERE 1=0`,
       })),
       ...["world_server_origins", "game_login_invites", "game_login_access"].map((t) => ({
         what: `INSERT on ${t}`, query: `INSERT INTO \`${t}\` SELECT * FROM \`${t}\` WHERE 1=0`,
       })),
       // Redeeming an invite counts it, and an admin revokes one.
-      { what: "UPDATE on game_login_invites", query: "UPDATE `game_login_invites` SET used_count = used_count WHERE 1=0" },
+      { what: "UPDATE on game_login_invites", query: "UPDATE `game_login_invites` SET used_count = used_count, revoked_at = revoked_at, created_by = created_by WHERE 1=0" },
+      // Moving a website account off a master's id rewrites these (sync.ts, relocatePlatformAccount).
+      { what: "UPDATE on game_login_access", query: "UPDATE `game_login_access` SET platform_account_id = platform_account_id, granted_by = granted_by WHERE 1=0" },
     ];
     for (const { what, query } of grantChecks) {
       try {

@@ -218,7 +218,7 @@ export function nodesNotCovered<T extends { maxRev: number | null; heldBack: num
   peers: T[],
   maxAgeSeconds = 180,
   nowSeconds: number | null = null,
-  ownIdRange: { start: number; span: number } = { start: 100_000_000, span: 100_000_000 }
+  ownIdRange: { start: number; span: number } = { start: 100_000_000, span: 4_294_967_296 - 100_000_000 }
 ): T[] {
   return peers.filter((p) => {
     const age = p.reportedSecondsAgo;
@@ -443,7 +443,12 @@ export function parseServerList(statusCode: number | undefined, body: string): A
   let parsed: unknown;
   try { parsed = JSON.parse(body); } catch { return null; }
   if (Array.isArray(parsed)) {
-    return parsed.filter((r): r is Record<string, unknown> => typeof r === "object" && r !== null && !Array.isArray(r));
+    // Every entry must be a world with a short name; anything else means the
+    // answer is not understood, which is not the same as "no worlds".
+    const ok = parsed.every((r) => typeof r === "object" && r !== null && !Array.isArray(r)
+      && typeof (r as { server_short_name?: unknown }).server_short_name === "string"
+      && ((r as { server_short_name: string }).server_short_name).trim() !== "");
+    return ok ? (parsed as Array<Record<string, unknown>>) : null;
   }
   if (parsed === null) return [];
   if (typeof parsed === "object" && (parsed as { message?: unknown }).message === "There were no results found"

@@ -191,7 +191,7 @@ fi
   record_refused_rollback "health check failed (x)"
   eq "$ST_VERSION" 9.9.9 "kept upgrade recorded as running"
   eq "$(cat "$BLOCKED_FILE")" 9.9.9 "kept upgrade blocked for the timer"
-  case "$(cat "$UNHEALTHY_FILE")" in "9.9.9: health check failed (x)") ok ;; *) bad "unhealthy file: $(cat "$UNHEALTHY_FILE")" ;; esac
+  case "$(cat "$UNHEALTHY_FILE")" in "9.9.9: health check failed (x) (some containers may still run the previous images)") ok ;; *) bad "unhealthy file: $(cat "$UNHEALTHY_FILE")" ;; esac
   echo "PASS=$PASS FAIL=$FAIL" >"$T/sub.result"
 )
 # shellcheck disable=SC1091

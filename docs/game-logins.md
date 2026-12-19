@@ -250,10 +250,22 @@ upgrade.
 An older master also keeps its own housekeeping until it is upgraded. In
 1.7.19 that removes a world row routed through another node when a world of
 the same name is connected locally, or when that node stops listing it, and
-removes profiles whose world row is gone. That is what the master does today
-already. Upgrading the standby first adds nothing to it: a new standby
-exports the same world rows as an old one. Keep the time between the two
-upgrades short, and take a backup of the master's database first.
+removes profiles whose world row is gone. So pause the 1.7.19 master's sync
+for the time between the two upgrades. On the master, in `/opt/eqemu`:
+
+```bash
+cp .env ~/env-before-release
+sed -i 's/^FEDERATION_SYNC_SECRET=.*/FEDERATION_SYNC_SECRET=/' .env
+docker compose up -d web       # recreates the website only; logins go on
+```
+
+Without that value 1.7.19 runs no sync cycle (and so no housekeeping), and
+a peer's "please sync" call does nothing either. Do not press **Sync Now**
+on the master meanwhile. The master's loginserver keeps answering logins,
+and the standby keeps reading the master's data. The master's upgrade puts
+the value back: before it, copy the line back from `~/env-before-release`
+(the upgrade recreates the website, which then picks it up). Take a backup
+of the master's database first in any case.
 
 Do not roll the master's website back to 1.7.19 after this version ran
 there. 1.7.19's housekeeping removes every profile without a world row, and
@@ -384,6 +396,10 @@ Nothing removes a world server or a profile by itself:
   (`operator profile(s) left waiting`).
 - An operator cannot take over a profile that is kept under another world
   server account; the site says so and changes nothing.
+- The profile and banner of a world registered on another node follow that
+  node's copy, so they are edited on that node's site. This site refuses the
+  edit and names that site, instead of saving a change the next sync would
+  replace.
 
 An operator can still delete their own world server account on their account
 page. Apart from that, taking a world or a profile out for good is done by
@@ -480,7 +496,32 @@ SELECT id, federation_source_node_id FROM login_world_servers
  WHERE federation_source_node_id > 0 AND COALESCE(last_ip_address, '') = '';
 ```
 
-Run it only where every such row is known to be a copy. For a single world:
+Run it only where every such row is known to be a copy. Once a row is on
+record as the master's copy, the master's next full sync replaces its
+profile with the master's. So before running it, compare those worlds'
+profiles on both nodes (read only, on each node):
+
+```sql
+SELECT w.short_name, p.updated_at, LEFT(SHA2(CONCAT_WS('|', COALESCE(p.description, ''), COALESCE(p.website_url, ''),
+       COALESCE(p.discord_url, ''), COALESCE(p.banner_image_url, ''), COALESCE(p.expansion_era, ''),
+       COALESCE(p.custom_ruleset, ''), COALESCE(p.tags, '')), 256), 12) AS profile_fingerprint
+  FROM login_world_servers w JOIN server_profiles p ON p.world_server_id = w.id
+ ORDER BY w.short_name;
+```
+
+A world whose fingerprint differs between the two nodes has a profile that
+was changed on the standby. Copy what should stay to the master's site
+first, or leave that world out of the statement and record it alone.
+
+Migration 017 already gave origin 0 (registered here) to every world that
+connected to the standby at some time, which includes the master's worlds
+that failed over to it. `INSERT IGNORE` does not change a record that is
+there. Review those one by one in the list further down (`origin_node_id`
+0 and `routed_through` the master), and correct a world that is really the
+master's with the `UPDATE` shown there, after comparing its profile as
+above.
+
+For a single world:
 
 ```sql
 INSERT IGNORE INTO world_server_origins (world_server_id, origin_node_id)
@@ -515,36 +556,66 @@ origin_node_id = ... WHERE world_server_id = ...`), followed by Sync Now.
   that reason (`no longer lists ... They are kept`).
 - World server accounts are made, have their password reset and are
   deleted on the master only. On a standby the account page refuses those
-  three and points at the main site.
+  three for the master's accounts and points at the main site. The one
+  exception is below: a standby's own older account keeps its password
+  reset there.
 - An account a standby made itself before this version stays exactly as it
-  is, with its id, worlds, links and profiles. Nobody has to make it again.
+  is, with its id, worlds, links and profiles. Nobody has to make it again,
+  and its operator can still reset its password on that standby (the
+  master's sync never writes it). Deleting it is done by an admin by hand.
   Older versions copied it to the master, and the master now sends that copy
-  back. A name is held once across nodes (each site refuses a name it already
-  has, copies included), so the standby takes the master's copy as its own
-  account: it is used for the master's worlds and links and is not written a
-  second time (web log: `are this node's own, made here before`). Where an
+  back. The standby takes the master's copy as its own account only when
+  both carry exactly the same password hash: then it is used for the
+  master's worlds and links and is not written a second time (web log:
+  `are this node's own, made here before`). A name alone does not prove it
+  is the same account (two sites could each have let someone pick it while
+  they were apart). With a different hash nothing is linked or written, the
+  master's worlds owned by that name keep their owner on the standby as they
+  are, and the web log names it (`with a DIFFERENT password`). Where an
   older version already wrote the master's copy next to the standby's own
-  row, both rows stay and the web log names them (`are here twice`); which
-  one a world signs in with is up to the loginserver, so look at those by
-  hand. Neither row is changed or removed by the sync.
+  row, both rows stay exactly as they are, neither is used for the master's
+  worlds or links, and the web log names them (`are here twice`); which one
+  a world signs in with is up to the loginserver, so look at those by hand.
+  The sync never changes or removes either row.
 
-  Before the release, list on each standby the accounts it made itself, and
-  on the master the copies it holds of them (both read only):
+  From then on the standby's own row and the master's copy are two separate
+  passwords: a reset on the standby does not reach the master's copy, and a
+  reset of the copy on the master does not reach the standby's row. The
+  master has no link from a website account to its copy (older versions did
+  not bring those links up), so on the master the operator does not see it
+  on their account page. Worlds that sign in to the master with it use the
+  master's copy.
+
+  Before the release, list the world server accounts on both nodes and
+  compare them (all read only). The hash is shortened to a fingerprint so
+  the lists can be put side by side without copying passwords around:
 
   ```sql
-  -- on the standby
-  SELECT id, account_name, registration_date FROM login_server_admins
-   WHERE COALESCE(federation_source_node_id, 0) = 0 ORDER BY id;
+  -- on the standby: its own accounts
+  SELECT id, account_name, registration_date, LEFT(SHA2(account_password, 256), 12) AS fingerprint
+    FROM login_server_admins WHERE COALESCE(federation_source_node_id, 0) = 0 ORDER BY account_name;
   -- on the standby: names held twice
   SELECT account_name, GROUP_CONCAT(id ORDER BY id) AS ids, GROUP_CONCAT(COALESCE(federation_source_node_id, 0) ORDER BY id) AS sources
     FROM login_server_admins GROUP BY account_name HAVING COUNT(*) > 1;
-  -- on the master: its copies of the standby's accounts
-  SELECT id, account_name, registration_date FROM login_server_admins
-   WHERE federation_source_node_id = <the standby's node id> ORDER BY id;
+  -- on the master: every account, with where it came from
+  SELECT id, account_name, COALESCE(federation_source_node_id, 0) AS source, registration_date,
+         LEFT(SHA2(account_password, 256), 12) AS fingerprint
+    FROM login_server_admins ORDER BY account_name;
+  -- on each node: which worlds and website accounts hang on each account
+  SELECT a.account_name, a.id, GROUP_CONCAT(DISTINCT w.short_name) AS worlds,
+         GROUP_CONCAT(DISTINCT l.platform_account_id) AS website_accounts
+    FROM login_server_admins a
+    LEFT JOIN login_world_servers w ON w.login_server_admin_id = a.id
+    LEFT JOIN world_server_admin_links l ON l.login_server_admin_id = a.id
+   GROUP BY a.id ORDER BY a.account_name;
   ```
 
-  Keep the lists with the release notes. A name in the second list is the
-  one to look at.
+  Keep the lists with the release notes. Look at: a name in the "held
+  twice" list; a name that is the standby's own and is on the master with a
+  different fingerprint (two different accounts, or a password changed on
+  one side); and a name on the master with source 0 that is also the
+  standby's own (made on both sides). The sync leaves all of those as they
+  are; what to do with them is decided by hand.
 - World server accounts are made on the master, and a node writes only the
   master's. From any other node the copies already held are used to match
   the owners of that node's worlds, and nothing is added, changed or removed;

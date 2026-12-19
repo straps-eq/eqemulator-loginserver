@@ -305,10 +305,14 @@ jobs:
           body: |
             ## Upgrade an existing node
 
+            Install a release with its own `deploy.sh` (a node coming from 1.7.19 or older must do it this way; set `auto=false` in `updater.conf` first):
+
             ```bash
             cd /opt/eqemu
-            scripts/deploy.sh ${{ env.VERSION }} --dry-run   # checks only
-            scripts/deploy.sh ${{ env.VERSION }}
+            scripts/deploy.sh ${{ env.VERSION }} --dry-run   # checks the signed release.json and fetches the signed tag
+            git show ${{ env.TAG }}:scripts/deploy.sh > ~/deploy-${{ env.VERSION }}.sh
+            EQEMU_DIR=/opt/eqemu bash ~/deploy-${{ env.VERSION }}.sh ${{ env.VERSION }} --dry-run
+            EQEMU_DIR=/opt/eqemu bash ~/deploy-${{ env.VERSION }}.sh ${{ env.VERSION }}
             ```
 
             See [UPGRADING.md](https://github.com/straps-eq/eqemulator-loginserver/blob/${{ env.TAG }}/UPGRADING.md). `release.json` (signed: `release.json.bundle`) pins the images below by digest.

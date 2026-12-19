@@ -119,9 +119,12 @@ What it does, in order (stops at the first problem):
    previous website image does not have it. The older website's housekeeping
    would delete rows the new one keeps (profiles without a world id, copies
    of worlds a peer dropped). The new version stays running and the result is
-   `needs_operator` with the failed check: fix it in place. Until a later run
-   finds the node healthy, the timer keeps reporting `needs_operator` instead
-   of "up to date". These rules are in the new `deploy.sh`; the run that
+   `needs_operator` with the failed check: fix it in place. Some containers
+   may still run the previous images. The timer then reports `needs_operator`
+   and changes nothing, however healthy the node looks, until you run
+   `deploy.sh <that version>` by hand (it re-installs the same version and
+   re-checks images, nginx, the loginserver and the heartbeat) and that run
+   finishes `ok`. These rules are in the new `deploy.sh`; the run that
    installs a release is done by the `deploy.sh` already on the node, so the
    first upgrade to a release with such a migration is run with that
    release's own `deploy.sh` (see "Releasing" in the pull request that adds
@@ -144,17 +147,25 @@ re-checks config, migrations and images and changes nothing if all match.
   will not retry it; a newer release or a manual run clears that.
 - **Run a release with its own `deploy.sh`:** the timer runs the copy on the
   node, which is replaced only during the upgrade. To have a new release's
-  rules (for example its rollback guard) apply to its own installation, turn
-  the timer off (`auto=false` in `updater.conf`), then:
+  rules (for example its rollback guard) apply to its own installation, first
+  set `auto=false` in `updater.conf` so that the timer cannot install it with
+  the old copy. The timer keeps running and only checks; it takes the same
+  lock as a run by hand, so the two never overlap. Then:
 
   ```bash
-  curl -fsSL https://raw.githubusercontent.com/straps-eq/eqemulator-loginserver/vX.Y.Z/scripts/deploy.sh -o ~/deploy-X.Y.Z.sh
+  cd /opt/eqemu
+  scripts/deploy.sh X.Y.Z --dry-run      # the node's copy checks the signed release.json and fetches tag vX.Y.Z,
+                                         # refusing it unless it is the commit the signature names
+  git rev-parse vX.Y.Z                   # must start with the "commit ..." printed in "release.json verified"
+  git show vX.Y.Z:scripts/deploy.sh > ~/deploy-X.Y.Z.sh
   EQEMU_DIR=/opt/eqemu bash ~/deploy-X.Y.Z.sh X.Y.Z --dry-run
   EQEMU_DIR=/opt/eqemu bash ~/deploy-X.Y.Z.sh X.Y.Z
   ```
 
-  It still checks the release's signature and digests itself. Afterwards the
-  node's own `scripts/deploy.sh` is the new one.
+  The script comes from the tag the signature was checked against, not from
+  a download, and it checks the release's signature and digests again itself.
+  Afterwards the node's own `scripts/deploy.sh` is the new one; set `auto`
+  back if you want it.
 - **Undo the last upgrade:** `scripts/deploy.sh --rollback` (add `--dry-run`
   to see what it would restore). Works for the first managed upgrade too,
   using the `:previous` images. After a release with

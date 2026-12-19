@@ -38,17 +38,36 @@ export function pickServerWinners<T extends Record<string, unknown>>(servers: T[
   for (const s of servers) {
     const name = s.short_name;
     if (typeof name !== "string" || name === "") continue;
-    const cur = best.get(name);
-    if (!cur || idOf(s) < idOf(cur)) best.set(name, s);
+    const key = serverNameKey(name);
+    const cur = best.get(key);
+    if (!cur || idOf(s) < idOf(cur)) best.set(key, s);
   }
   const winners: T[] = [];
   const skipped: T[] = [];
   for (const s of servers) {
     const name = s.short_name;
-    if (typeof name !== "string" || name === "" || best.get(name) === s) winners.push(s);
+    if (typeof name !== "string" || name === "" || best.get(serverNameKey(name)) === s) winners.push(s);
     else skipped.push(s);
   }
   return { winners, skipped };
+}
+
+/**
+ * The key two short names share when the database takes them as the same
+ * name: its comparison ignores case and trailing spaces ("Ascendant" and
+ * "ascendant " find the same row).
+ */
+export function serverNameKey(name: string): string {
+  return name.replace(/ +$/, "").toLowerCase();
+}
+
+/**
+ * True when a master's copy of a world server account carries exactly the
+ * hash of this node's own account with the same name. An empty hash on
+ * either side proves nothing.
+ */
+export function sameAdminHash(own: unknown, master: unknown): boolean {
+  return typeof own === "string" && typeof master === "string" && own !== "" && own === master;
 }
 
 function idOf(row: Record<string, unknown>): number {

@@ -25,7 +25,7 @@ export default async function ServerOpenGraphImage({ params }: { params: Promise
     if (server) {
       name = server.longName;
       tagline = server.tagDescription || "";
-      const live = await getLiveData(server.shortName, server.longName);
+      const live = await getLiveData(server.shortName, server.longName, server.id);
       if (live) {
         online = (live.server_status ?? -1) >= 0;
         if (online) band = ACTIVITY_LABELS[activityFor(live.players_online, await getActivityThresholds())];

@@ -176,6 +176,11 @@ test("the loginserver's empty server list is no worlds, not unknown", () => {
   assert.equal(parseServerList(200, "not json"), null);
   assert.equal(parseServerList(401, '{"message":"There were no results found"}'), null);
   assert.equal(parseServerList(undefined, "[]"), null);
+  assert.deepEqual(parseServerList(200, "[]"), []);
+  // An entry that is not a world with a short name: not understood.
+  assert.equal(parseServerList(200, '[{"server_short_name":"a"},{"x":1}]'), null);
+  assert.equal(parseServerList(200, '[{"server_short_name":""}]'), null);
+  assert.equal(parseServerList(200, '[1]'), null);
 });
 
 test("a standby takes the master's copy, with the flag when it sends one", () => {
