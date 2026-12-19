@@ -507,11 +507,12 @@ was restored from a backup** there. It
   reported, and
 - writes `game_login_password_order_recovered` to the audit log.
 
-It is refused while an official node has not sent a complete report in the
-last few minutes (its highest number, how many it kept back and its highest
-site-made login id, all three): that node's newest passwords and login ids
-are not known, so the button could not put them behind the master. The tab
-then names the node. A report with a number more than a year ahead of the
+It is refused while an official node has not reported, in the last few
+minutes, its highest number and its highest site-made login id: that node's
+newest passwords and login ids are not known, so the button could not put
+them behind the master. The refusal names the node. The count kept back is
+not needed for the button (a standby whose sync is paused for a restore
+cannot have one); the tab needs it before it says a node is in step. A report with a number more than a year ahead of the
 clock, or a site-made id outside the range the site gives out, does not count.
 The reports are read inside the same database transaction that gives out the
 numbers. If the master's database lacks the report columns (migration 018 not
@@ -1057,7 +1058,14 @@ UPDATE server_profiles SET login_server_admin_id = <B> WHERE world_server_id = <
 COMMIT;
 ```
 
-Then A can be deleted on the account page.
+Before that transaction, check that the operator can still edit every
+profile afterwards: the account page edits one profile per world server
+account. Run the query of check 5 in "Worlds without an origin" for B as it
+will be after the move (B's profiles plus the moved one); if the moved
+profile or B's own would no longer be the first row, do not combine the
+accounts, and keep A. After the next sync, open the account page as the
+operator on both sites and check each affected profile can be edited. Only
+then delete A on the account page.
 
 To move a link to an operator's other website account, do it on every node
 that has the link, with that node's own ids: the sync keeps a link whose
@@ -1066,8 +1074,10 @@ it does not carry such a change over by itself.
 
 1. Pause the sync on both nodes ("While nodes are on different versions").
 2. On each node, find the world server account by `account_name` and both
-   website accounts by `username` and email fingerprint (list 4 shows
-   them), and check they are the same people on both nodes.
+   website accounts by `username` and email fingerprint, and check they are
+   the same people on both nodes. List 4 shows the old one; for the new one
+   (which may hold no link yet):
+   `SELECT id, username, email_verified, LEFT(SHA2(LOWER(email), 256), 12) AS email_fingerprint FROM platform_accounts WHERE id IN (<old id>, <new id>);`
 3. On each node, with its ids:
 
    ```sql

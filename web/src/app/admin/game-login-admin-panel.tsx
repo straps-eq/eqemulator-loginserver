@@ -93,8 +93,11 @@ export function GameLoginAdminPanel() {
   }, [load]);
 
   // While a standby has not reported a restore's number yet, look again
-  // every 20 seconds so the page shows when it does.
-  const waitingOnRestore = !!data?.passwordOrder?.nodes.some((n) => n.order === "recovery_pending");
+  // every 20 seconds so the page shows when it does. After a restore that
+  // includes a node shown as unknown (its sync was paused).
+  const waitingOnRestore = !!data?.passwordOrder?.nodes.some(
+    (n) => n.order === "recovery_pending" || (!!data?.passwordOrder?.recoveryRev && n.order === "unknown")
+  );
   useEffect(() => {
     if (!waitingOnRestore) return;
     const t = setInterval(() => { load(true); }, 20_000);

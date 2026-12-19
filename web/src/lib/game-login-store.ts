@@ -687,9 +687,10 @@ export async function getPasswordOrder(): Promise<PasswordOrderView> {
   return {
     ownMaxRev: own.maxRev,
     recoveryRev,
-    // The page and the button use the same test of a complete report: a node
-    // the button would not count shows as not reported (or as ahead, which is
-    // worth seeing even then).
+    // A node shows as in step only with a complete report, the count kept
+    // back included (or as ahead, which is worth seeing even then). The
+    // button asks less (recoverPasswordOrder): a standby paused for a
+    // restore has no count yet, and still counts there.
     nodes: peers.map((p) => {
       const order = passwordOrderOf(own.maxRev, p, 180, recoveryRev);
       const complete = nodesNotCovered([p], 180, own.now, { start: OWN_ID_START, span: OWN_ID_PLAUSIBLE_SPAN }).length === 0;
