@@ -239,3 +239,43 @@ export function profileWaitsForOwner(opts: {
   if (opts.mappedOwner !== null && opts.mappedOwner > 0) return false;
   return opts.ownerHere > 0 || (opts.profileOwnerHere ?? 0) > 0;
 }
+
+/**
+ * A profile's tags as they are stored (JSON text), from what a sender sent.
+ * Senders read the column as text, so it usually arrives as JSON text
+ * already: that is kept as it is, not encoded a second time. A value that
+ * an earlier version did encode twice (JSON text of JSON text) is unwrapped
+ * once. An array or object is encoded. Anything else is dropped (null).
+ */
+export function normalizeProfileTags(value: unknown): string | null {
+  if (value === null || value === undefined || value === "") return null;
+  if (typeof value === "string") {
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(value);
+    } catch {
+      return null;
+    }
+    if (typeof parsed === "string") {
+      try {
+        const inner = JSON.parse(parsed);
+        return inner !== null && typeof inner === "object" ? JSON.stringify(inner) : null;
+      } catch {
+        return null;
+      }
+    }
+    return parsed !== null && typeof parsed === "object" ? value : null;
+  }
+  return typeof value === "object" ? JSON.stringify(value) : null;
+}
+
+/** A remembered set of names (JSON array text); empty when missing or unreadable. */
+export function readNameSet(raw: string | null): Set<string> {
+  if (!raw) return new Set();
+  try {
+    const v = JSON.parse(raw);
+    return new Set(Array.isArray(v) ? v.filter((x): x is string => typeof x === "string") : []);
+  } catch {
+    return new Set();
+  }
+}

@@ -5,7 +5,7 @@ import { worldServerAdminLinks, serverProfiles, loginWorldServers } from "@/db/s
 import { eq, and } from "drizzle-orm";
 import sharp from "sharp";
 import { appendChangelog } from "@/lib/federation/changelog";
-import { PROFILE_CHANGED_MESSAGE, ProfileHeldByOther, profileNotAsShown, profileRowForAdmin, readExpectedProfileId, rowNotAsShown } from "@/lib/server-profile-store";
+import { PROFILE_CHANGED_MESSAGE, ProfileHeldByOther, ProfileNotAsShown, profileRowForAdmin, readExpectedProfileId } from "@/lib/server-profile-store";
 import { profileKeptElsewhere, profileKeptElsewhereMessage } from "@/lib/world-origin";
 import { writeFile, mkdir, readdir, unlink } from "fs/promises";
 import { rateLimit } from "@/lib/rate-limit";
@@ -105,6 +105,11 @@ export async function POST(
     const file = formData.get("banner") as File | null;
     const expectedField = formData.get("expectedProfileId");
     const expected = readExpectedProfileId(expectedField === null ? undefined : String(expectedField));
+    // A page that does not say which profile it showed (an older page left
+    // open through an upgrade) is asked to reload.
+    if (expected === undefined) {
+      return NextResponse.json({ error: PROFILE_CHANGED_MESSAGE, code: "profile_changed" }, { status: 409 });
+    }
     if (!file) {
       return NextResponse.json({ error: "No file provided" }, { status: 400 });
     }
@@ -139,22 +144,19 @@ export async function POST(
     // (server-profile-store.ts). It used to be given the account's id as its
     // world when the world had not connected yet, which is another world's id.
     // The banner goes to the profile the page showed, or nowhere.
-    if (await profileNotAsShown(adminId, expected)) {
-      return NextResponse.json({ error: PROFILE_CHANGED_MESSAGE, code: "profile_changed" }, { status: 409 });
-    }
     let row;
     try {
-      row = await profileRowForAdmin(adminId);
+      row = await profileRowForAdmin(adminId, expected);
     } catch (err) {
+      if (err instanceof ProfileNotAsShown) {
+        return NextResponse.json({ error: PROFILE_CHANGED_MESSAGE, code: "profile_changed" }, { status: 409 });
+      }
       if (!(err instanceof ProfileHeldByOther)) throw err;
       console.warn(`[banner] world server account ${adminId}: ${err.message}`);
       return NextResponse.json(
         { error: "This world's profile is kept under a different world server account, so it was not changed. Ask an admin to look at it." },
         { status: 409 }
       );
-    }
-    if (rowNotAsShown(row, expected)) {
-      return NextResponse.json({ error: PROFILE_CHANGED_MESSAGE, code: "profile_changed" }, { status: 409 });
     }
     // The world of exactly this profile row: one registered on another node
     // keeps its banner there (the next sync would replace one uploaded here).

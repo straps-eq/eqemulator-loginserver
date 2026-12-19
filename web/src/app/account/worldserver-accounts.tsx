@@ -161,7 +161,10 @@ function AccountCard({
         const data = await res.json();
         setBannerUrl(`${data.bannerUrl}?t=${Date.now()}`);
         setBannerMsg("Banner uploaded.");
-        setTimeout(() => { setBannerMsg(""); onRefresh(); }, 3000);
+        // At once: the upload may have made the profile, and a save must
+        // name it.
+        onRefresh();
+        setTimeout(() => setBannerMsg(""), 3000);
       } else {
         let errorMsg = `Upload failed (${res.status})`;
         try {
@@ -510,7 +513,10 @@ export function WorldServerAccounts() {
 
       {/* Existing accounts */}
       {accounts.map((acct) => (
-        <AccountCard key={acct.id} acct={acct} onRefresh={fetchAccounts} />
+        // Keyed by the profile too: when the profile a save goes to changes,
+        // the card starts again from that profile instead of keeping the
+        // text of the one it showed before.
+        <AccountCard key={`${acct.id}:${acct.profileId ?? "none"}`} acct={acct} onRefresh={fetchAccounts} />
       ))}
 
       {/* No accounts message */}

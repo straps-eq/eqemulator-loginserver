@@ -52,6 +52,13 @@ export interface ProfileRow {
   created: boolean;
 }
 
+/** The profile a save would go to is not the one the page showed; nothing was changed. */
+export class ProfileNotAsShown extends Error {
+  constructor() {
+    super("the profile a save would go to is not the one the page showed");
+  }
+}
+
 /** A world's profile is held by another world server account; nothing was changed. */
 export class ProfileHeldByOther extends Error {
   constructor(public worldServerId: number, public heldByAdminId: number) {
@@ -68,7 +75,7 @@ export class ProfileHeldByOther extends Error {
  * A profile that names a different world server account is never taken
  * over: that throws ProfileHeldByOther and the caller says so.
  */
-export async function profileRowForAdmin(adminId: number): Promise<ProfileRow> {
+export async function profileRowForAdmin(adminId: number, expected?: number | null): Promise<ProfileRow> {
   const conn = await pool.getConnection();
   try {
     await conn.beginTransaction();
@@ -76,7 +83,13 @@ export async function profileRowForAdmin(adminId: number): Promise<ProfileRow> {
     // would each find no profile and each make one, and an account with two
     // waiting profiles is one the sync can no longer attach by itself.
     await conn.execute(`SELECT id FROM login_server_admins WHERE id = ? FOR UPDATE`, [adminId]);
+    // The page's profile is checked under the lock, before anything is made,
+    // adopted or attached; a mismatch changes nothing.
+    if (expected !== undefined && (await profileTargetForAdmin(adminId, conn)).profileId !== expected) {
+      throw new ProfileNotAsShown();
+    }
     const row = await profileRowLocked(conn, adminId);
+    if (expected !== undefined && rowNotAsShown(row, expected)) throw new ProfileNotAsShown();
     await conn.commit();
     return row;
   } catch (err) {
@@ -295,20 +308,15 @@ export const PROFILE_CHANGED_MESSAGE = "The profile this page shows is no longer
 
 /**
  * The profile id the account page showed, sent back with a save: null when
- * the page showed none, undefined when the page did not say (an older page).
+ * the page showed none. Undefined when it is missing or not an id, which a
+ * save refuses (an older page that sends none is asked to reload).
  */
 export function readExpectedProfileId(value: unknown): number | null | undefined {
-  if (value === undefined) return undefined;
-  if (value === null || value === "" || value === "null") return null;
+  if (value === null || value === "null") return null;
+  if (typeof value !== "number" && typeof value !== "string") return undefined;
+  if (typeof value === "string" && !/^[1-9][0-9]{0,9}$/.test(value)) return undefined;
   const n = Number(value);
   return Number.isInteger(n) && n > 0 ? n : undefined;
-}
-
-/** Whether a save would go to a different profile than the page showed. */
-export async function profileNotAsShown(adminId: number, expected: number | null | undefined): Promise<boolean> {
-  if (expected === undefined) return false;
-  const target = await profileTargetForAdmin(adminId);
-  return target.profileId !== expected;
 }
 
 /** After the row was found or made: the same check, for a change in between. */

@@ -28,7 +28,7 @@ import { readLocalServerList } from "./local-server-list";
 import { DISABLED_PASSWORD } from "@/lib/game-login";
 import { attachWaitingProfiles } from "@/lib/server-profile-store";
 import { mayBeChangedBy, recordMissingOrigins, recordWorldOrigin, worldsWithoutOrigin, REGISTERED_HERE } from "@/lib/world-origin";
-import { buildAdminIdMap, remapAdminId, pickServerWinners, pickAdminPrimaries, profileWaitsForOwner, sameAdminHash, serverNameKey, isForeignOwner, planWsAdminLinks, type LocalWsLink, type WantedWsLink } from "./sync-remap";
+import { buildAdminIdMap, remapAdminId, pickServerWinners, pickAdminPrimaries, profileWaitsForOwner, normalizeProfileTags, readNameSet, sameAdminHash, serverNameKey, isForeignOwner, planWsAdminLinks, type LocalWsLink, type WantedWsLink } from "./sync-remap";
 import { verifyMessage } from "./crypto";
 import { cacheGet, cacheSet, cacheDel } from "@/lib/redis";
 import { randomBytes } from "crypto";
@@ -232,6 +232,9 @@ function reportUnlistedWorlds(sourceNodeId: number, shortNames: string[]): void 
     + `${shortNames.slice(0, 20).join(", ")}. The rows and their profiles are kept; they are no longer offered as up.`
   );
 }
+
+/** How long the names a peer listed are remembered (re-written every full apply). */
+const SEEN_ADMIN_NAMES_TTL_SECONDS = 400 * 24 * 3600;
 
 /** Said when the list changes, not every minute. */
 const lastReports = new Map<string, string>();
@@ -1214,6 +1217,9 @@ async function applyFullDataSync(data: SyncDataResponse, sourceNodeId: number): 
     // World server accounts here that a name could not be settled to: links
     // here that point at them are left exactly as they are (planWsAdminLinks).
     const keepAdminIds = new Set<number>();
+    // Set when an account could not be looked at: which accounts must be
+    // kept is then not known for certain, and no link is written this cycle.
+    let adminsIncomplete = false;
     // A name the sender holds more than once (its own account and a copy of
     // another node's, or two copies): one row stands for the account, rows
     // with the same hash map to the same row here, and a name that cannot be
@@ -1228,6 +1234,7 @@ async function applyFullDataSync(data: SyncDataResponse, sourceNodeId: number): 
         for (const r of rows) keepAdminIds.add(Number(r.id));
       } catch (err) {
         rowErrors++;
+        adminsIncomplete = true;
         console.error(`[sync_data] reading world server account ${a.account_name} failed:`, err);
       }
     }
@@ -1361,6 +1368,7 @@ async function applyFullDataSync(data: SyncDataResponse, sourceNodeId: number): 
         if (admResult[0].c > 0) applied++;
       } catch (err) {
         rowErrors++;
+        adminsIncomplete = true;
         console.error(`[sync_data] admin upsert error for ${adm.account_name}:`, err);
       }
     }
@@ -1403,14 +1411,28 @@ async function applyFullDataSync(data: SyncDataResponse, sourceNodeId: number): 
     // Only the master's list is followed this way: the copies held of any
     // other node's accounts were never written by this version, and are left
     // as they are.
+    //
+    // And only a copy this node has seen the master list since this version
+    // started syncing (remembered in seenAdminNames): a copy from before,
+    // which the master no longer lists, is kept and reported, so the first
+    // sync after an upgrade removes nothing that was never reviewed.
     if (takesLogins && syncedAdminNames.size > 0) {
+      const seenKey = `fed:admins-listed:${sourceNodeId}`;
+      const seenBefore = readNameSet(await cacheGet(seenKey));
       const [existingAdmins] = await conn.execute(
         `SELECT id, account_name FROM login_server_admins WHERE federation_source_node_id = ?`,
         [sourceNodeId]
       ) as unknown as [Array<{ id: number; account_name: string }>];
       const keptInUse: string[] = [];
+      const keptNeverListed: string[] = [];
+      const removedNames = new Set<string>();
       for (const row of existingAdmins) {
-        if (syncedAdminNames.has(serverNameKey(String(row.account_name)))) continue;
+        const key = serverNameKey(String(row.account_name));
+        if (syncedAdminNames.has(key)) continue;
+        if (!seenBefore.has(key)) {
+          keptNeverListed.push(`${row.account_name} (id ${row.id})`);
+          continue;
+        }
         const [gone] = await conn.execute(
           `DELETE a FROM login_server_admins a
             WHERE a.id = ? AND a.federation_source_node_id = ?
@@ -1420,7 +1442,15 @@ async function applyFullDataSync(data: SyncDataResponse, sourceNodeId: number): 
           [row.id, sourceNodeId]
         ) as unknown as [{ affectedRows: number }];
         if (gone.affectedRows === 0) keptInUse.push(`${row.account_name} (id ${row.id})`);
+        else removedNames.add(key);
       }
+      const seenNow = new Set<string>(Array.from(seenBefore).concat(Array.from(syncedAdminNames)));
+      removedNames.forEach((k) => seenNow.delete(k));
+      await cacheSet(seenKey, JSON.stringify(Array.from(seenNow)), SEEN_ADMIN_NAMES_TTL_SECONDS);
+      reportOnChange(`admins-never-listed:${sourceNodeId}`, keptNeverListed, (items) =>
+        `[sync_data] ${items.length} copy(ies) of node ${sourceNodeId}'s world server accounts are here but not on its list, and this node has not seen that node list them since this version started: `
+        + `${items.slice(0, 20).join(", ")}. They are kept; remove one by hand once it is certain it is not needed.`
+      );
       reportOnChange(`admins-kept:${sourceNodeId}`, keptInUse, (items) =>
         `[sync_data] node ${sourceNodeId} no longer lists ${items.length} world server account(s) that a world, a link or a profile here still points at: `
         + `${items.slice(0, 20).join(", ")}. They are kept.`
@@ -1472,6 +1502,10 @@ async function applyFullDataSync(data: SyncDataResponse, sourceNodeId: number): 
     };
     const worldsAmbiguous: string[] = [];
     const ownerUncertain = new Set<number>();
+    // Worlds whose owner was set from an account matched this cycle: only
+    // their profile's operator follows the world's owner. Others keep the
+    // operator their profile has.
+    const ownerResolved = new Set<number>();
     // Whether the sender sent its world server accounts at all. A newer
     // sender says so; for an older one, an empty list is taken to mean this
     // node is not given them (a sender with owned worlds has accounts).
@@ -1523,6 +1557,7 @@ async function applyFullDataSync(data: SyncDataResponse, sourceNodeId: number): 
           const ownerHere = Number(existingSrv[0].owner || 0);
           const profileOwnerHere = Number(existingSrv[0].profile_owner || 0);
           if (profileWaitsForOwner({ adminsSent, mappedOwner: srvAdminId, ownerHere, profileOwnerHere })) ownerUncertain.add(existingSrv[0].id);
+          if (srvAdminId !== null) ownerResolved.add(existingSrv[0].id);
           await conn.execute(
             `UPDATE login_world_servers SET long_name = ?, tag_description = ?, login_server_list_type_id = ?, last_login_date = ?,${srvAdminId === null ? "" : " login_server_admin_id = ?,"} is_server_trusted = ?, note = ? WHERE id = ?`,
             [
@@ -1572,6 +1607,7 @@ async function applyFullDataSync(data: SyncDataResponse, sourceNodeId: number): 
           ) as unknown as [{ insertId: number; affectedRows: number }];
           // It is this node's copy of the sender's world, for good.
           await recordWorldOrigin(conn, Number(ins.insertId), sourceNodeId);
+          if (srvAdminId !== null && srvAdminId > 0) ownerResolved.add(Number(ins.insertId));
           // A new copy has no operator here yet: its public profile is taken
           // even when the owner cannot be matched (it stays 0 until it can).
           acceptWorld(srv.id, Number(ins.insertId), srv.short_name);
@@ -1707,7 +1743,11 @@ async function applyFullDataSync(data: SyncDataResponse, sourceNodeId: number): 
             const localServerId = rows[0].id;
             // The account panel finds profiles by admin id: use the server's
             // (already translated) admin. NULL keeps the current value.
-            const profAdminId = rows[0].login_server_admin_id > 0 ? rows[0].login_server_admin_id : null;
+            // Only when that owner was matched this cycle: otherwise (a mesh
+            // node, an owner not matched) the profile keeps its operator.
+            const profAdminId = ownerResolved.has(localServerId) && rows[0].login_server_admin_id > 0
+              ? rows[0].login_server_admin_id
+              : null;
             await conn.execute(
               `INSERT INTO server_profiles (world_server_id, login_server_admin_id, description, website_url, discord_url, banner_image_url, expansion_era, custom_ruleset, tags, display_tier, show_player_count, created_at, updated_at)
                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NOW(), NOW())
@@ -1732,7 +1772,7 @@ async function applyFullDataSync(data: SyncDataResponse, sourceNodeId: number): 
                 prof.banner_image_url ?? null,
                 prof.expansion_era ?? null,
                 prof.custom_ruleset ?? null,
-                prof.tags ? JSON.stringify(prof.tags) : null,
+                normalizeProfileTags(prof.tags),
                 prof.display_tier ?? null,
                 prof.show_player_count ?? 1,
               ] as (string | number | null)[]
@@ -2052,7 +2092,11 @@ async function applyFullDataSync(data: SyncDataResponse, sourceNodeId: number): 
     // anything is touched. What remains is applied inside a savepoint and
     // undone as a whole if any step fails, so a row is never left pointing
     // at no account.
-    if (takesLogins && data.ws_admin_links && data.ws_admin_links.length > 0) {
+    if (takesLogins && adminsIncomplete && data.ws_admin_links && data.ws_admin_links.length > 0) {
+      skipped += data.ws_admin_links.length;
+      console.warn(`[sync_data] world server account links from node ${sourceNodeId} were not brought over this cycle: an account could not be looked at, so which links must stay is not known for certain`);
+    }
+    if (takesLogins && !adminsIncomplete && data.ws_admin_links && data.ws_admin_links.length > 0) {
       const wanted: Array<WantedWsLink & { sourceAdminId: number; linkedAt: unknown }> = [];
       for (const wl of data.ws_admin_links) {
         if (!wl.id || blocked(wl.platform_account_id)) continue;

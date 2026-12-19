@@ -11,7 +11,7 @@ import { createScryptHash } from "@/lib/scrypt-verify";
 import { appendChangelog } from "@/lib/federation/changelog";
 import { encryptString } from "@/lib/federation/crypto";
 import { isPrimaryNode, WORLD_ACCOUNTS_ON_MASTER } from "@/lib/game-login-store";
-import { PROFILE_CHANGED_MESSAGE, ProfileHeldByOther, profileNotAsShown, profileRowForAdmin, readExpectedProfileId, rowNotAsShown } from "@/lib/server-profile-store";
+import { PROFILE_CHANGED_MESSAGE, ProfileHeldByOther, ProfileNotAsShown, profileRowForAdmin, readExpectedProfileId } from "@/lib/server-profile-store";
 import { profileKeptElsewhere, profileKeptElsewhereMessage } from "@/lib/world-origin";
 
 // Verify the caller owns this admin account
@@ -111,22 +111,22 @@ export async function PUT(
       // now go to another row is refused, so one profile's fields are never
       // written into another.
       const expected = readExpectedProfileId(body.expectedProfileId);
-      if (await profileNotAsShown(adminId, expected)) {
+      if (expected === undefined) {
         return NextResponse.json({ error: PROFILE_CHANGED_MESSAGE, code: "profile_changed" }, { status: 409 });
       }
       let row;
       try {
-        row = await profileRowForAdmin(adminId);
+        row = await profileRowForAdmin(adminId, expected);
       } catch (err) {
+        if (err instanceof ProfileNotAsShown) {
+          return NextResponse.json({ error: PROFILE_CHANGED_MESSAGE, code: "profile_changed" }, { status: 409 });
+        }
         if (!(err instanceof ProfileHeldByOther)) throw err;
         console.warn(`[profile] world server account ${adminId}: ${err.message}`);
         return NextResponse.json(
           { error: "This world's profile is kept under a different world server account, so it was not changed. Ask an admin to look at it." },
           { status: 409 }
         );
-      }
-      if (rowNotAsShown(row, expected)) {
-        return NextResponse.json({ error: PROFILE_CHANGED_MESSAGE, code: "profile_changed" }, { status: 409 });
       }
       // The world of exactly this profile row: when it was registered on
       // another node, its profile follows that node's copy, and a change

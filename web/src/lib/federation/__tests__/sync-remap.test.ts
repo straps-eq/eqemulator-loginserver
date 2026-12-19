@@ -1,7 +1,7 @@
 // Peer-side id translation in applyFullDataSync. Run with `npm test`.
 import { test } from "node:test";
 import { strict as assert } from "node:assert";
-import { buildAdminIdMap, remapAdminId, pickServerWinners, serverNameKey, sameAdminHash, pickAdminPrimaries, isForeignOwner, planWsAdminLinks, profileWaitsForOwner } from "../sync-remap";
+import { buildAdminIdMap, remapAdminId, pickServerWinners, serverNameKey, sameAdminHash, pickAdminPrimaries, isForeignOwner, planWsAdminLinks, profileWaitsForOwner, normalizeProfileTags, readNameSet } from "../sync-remap";
 import { computeStableCollectionHashes } from "../sync-hash";
 
 test("admin ids are translated through the rows applied in the same sync", () => {
@@ -228,4 +228,22 @@ test("a link here to an account that could not be matched stays, and so does wha
     new Set([201])
   );
   assert.deepEqual(ids(moved), { apply: [], skipped: [1] });
+});
+
+test("normalizeProfileTags stores JSON text once", () => {
+  assert.equal(normalizeProfileTags('["pvp","classic"]'), '["pvp","classic"]');
+  assert.equal(normalizeProfileTags(["pvp"]), '["pvp"]');
+  // Written twice by an earlier version: unwrapped once.
+  assert.equal(normalizeProfileTags(JSON.stringify('["pvp"]')), '["pvp"]');
+  assert.equal(normalizeProfileTags(null), null);
+  assert.equal(normalizeProfileTags(""), null);
+  assert.equal(normalizeProfileTags("not json"), null);
+  assert.equal(normalizeProfileTags("7"), null);
+});
+
+test("readNameSet reads a remembered list and nothing else", () => {
+  assert.deepEqual(Array.from(readNameSet('["a","b"]')), ["a", "b"]);
+  assert.equal(readNameSet(null).size, 0);
+  assert.equal(readNameSet("{").size, 0);
+  assert.equal(readNameSet('{"a":1}').size, 0);
 });

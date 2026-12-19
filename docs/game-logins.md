@@ -267,7 +267,8 @@ with the copies. On each node, in `/opt/eqemu` (add
 that runs that file):
 
 ```bash
-cp -p .env ~/env-before-release      # keeps .env's owner and mode (600)
+cp -p .env ~/env-before-release      # keeps .env's owner and mode
+ls -l ~/env-before-release           # must show -rw------- (600)
 sed -i 's/^FEDERATION_SYNC_SECRET=.*/FEDERATION_SYNC_SECRET=/' .env
 docker compose up -d --no-deps web    # recreates the website only; logins go on
 docker compose exec -T web sh -c 'test -z "$FEDERATION_SYNC_SECRET" && echo "sync paused" || echo "STILL SET"'
@@ -300,7 +301,19 @@ After both upgrades, and after the lists taken then have been compared with
 the ones from before, the value goes back: copy the line from
 `~/env-before-release` into `.env` on the master first, then on the
 standby, and recreate the website on each with `docker compose up -d
---no-deps web`. Then `rm -f ~/env-before-release` on both: it holds every
+--no-deps web` (with `-f docker-compose.release.yml` where used, the same
+file as when it was paused). Check that the value reached the container,
+without printing it:
+
+```bash
+docker compose exec -T web sh -c 'test -n "$FEDERATION_SYNC_SECRET" && echo "sync on" || echo "STILL BLANK"'
+```
+
+It must print `sync on`. Then wait two minutes, without pressing Sync Now,
+and check that **Admin**, **Federation** shows the other node's last sync
+time moving: that is the scheduled sync running, which Sync Now does not
+prove. Do the same check again after the websites are recreated for the
+sign-in keys. Then `rm -f ~/env-before-release` on both: it holds every
 secret in `.env`. Take a backup of both databases before the window in any
 case.
 
@@ -316,8 +329,9 @@ Taken on both nodes, read only: once before the window as a first look, and
 again inside the window with the sync paused, which are the lists
 everything afterwards is compared with. The queries run on 1.7.3, 1.7.19
 and this version alike. Ids differ between nodes, so compare by world name,
-account name and fingerprint. Hashes are shortened to fingerprints so the
-lists can be put side by side without copying passwords or email addresses
+account name and fingerprint. A fingerprint is taken over the fields as a
+JSON array, so an empty field and a missing one count as different. Hashes
+are shortened to fingerprints so the lists can be put side by side without copying passwords or email addresses
 around.
 
 ```sql
@@ -326,17 +340,15 @@ around.
 --    "LEFT JOIN world_server_origins o ON o.world_server_id = w.id".
 SELECT w.id, w.short_name, w.long_name, w.federation_source_node_id AS routed_through, NULL AS origin_node_id,
        w.is_server_trusted AS trusted, w.login_server_list_type_id AS list_type,
-       LEFT(SHA2(CONCAT_WS('|', COALESCE(w.long_name, ''), COALESCE(w.tag_description, ''),
-            COALESCE(w.login_server_list_type_id, ''), COALESCE(w.is_server_trusted, ''), COALESCE(w.note, '')), 256), 12)
-         AS world_fingerprint,
+       LEFT(SHA2(JSON_ARRAY(w.long_name, w.tag_description, w.login_server_list_type_id,
+            w.is_server_trusted, w.note), 256), 12) AS world_fingerprint,
        w.login_server_admin_id AS owner_id, a.account_name AS owner,
        LEFT(SHA2(a.account_password, 256), 12) AS owner_fingerprint,
        p.id AS profile_id, p.login_server_admin_id AS profile_owner_id, pa.account_name AS profile_owner,
        (p.id IS NOT NULL AND COALESCE(p.login_server_admin_id, 0) <> COALESCE(w.login_server_admin_id, 0)) AS profile_owner_differs,
-       LEFT(SHA2(CONCAT_WS('|', COALESCE(p.description, ''), COALESCE(p.website_url, ''), COALESCE(p.discord_url, ''),
-       COALESCE(SUBSTRING_INDEX(p.banner_image_url, '/', -1), ''), COALESCE(p.expansion_era, ''),
-       COALESCE(p.custom_ruleset, ''), COALESCE(p.tags, ''), COALESCE(p.display_tier, ''),
-       COALESCE(p.show_player_count, '')), 256), 12) AS profile_fingerprint
+       IF(p.id IS NULL, NULL, LEFT(SHA2(JSON_ARRAY(p.description, p.website_url, p.discord_url,
+       SUBSTRING_INDEX(p.banner_image_url, '/', -1), p.expansion_era, p.custom_ruleset, p.tags,
+       p.display_tier, p.show_player_count), 256), 12)) AS profile_fingerprint
   FROM login_world_servers w
   LEFT JOIN login_server_admins a ON a.id = w.login_server_admin_id
   LEFT JOIN server_profiles p ON p.world_server_id = w.id
@@ -345,10 +357,9 @@ SELECT w.id, w.short_name, w.long_name, w.federation_source_node_id AS routed_th
 
 -- 2. Profiles with no world row (still waiting, or their row is gone).
 SELECT p.id, p.world_server_id, p.login_server_admin_id, a.account_name, p.updated_at,
-       LEFT(SHA2(CONCAT_WS('|', COALESCE(p.description, ''), COALESCE(p.website_url, ''), COALESCE(p.discord_url, ''),
-       COALESCE(SUBSTRING_INDEX(p.banner_image_url, '/', -1), ''), COALESCE(p.expansion_era, ''),
-       COALESCE(p.custom_ruleset, ''), COALESCE(p.tags, ''), COALESCE(p.display_tier, ''),
-       COALESCE(p.show_player_count, '')), 256), 12) AS profile_fingerprint
+       IF(p.id IS NULL, NULL, LEFT(SHA2(JSON_ARRAY(p.description, p.website_url, p.discord_url,
+       SUBSTRING_INDEX(p.banner_image_url, '/', -1), p.expansion_era, p.custom_ruleset, p.tags,
+       p.display_tier, p.show_player_count), 256), 12)) AS profile_fingerprint
   FROM server_profiles p
   LEFT JOIN login_world_servers w ON w.id = p.world_server_id
   LEFT JOIN login_server_admins a ON a.id = p.login_server_admin_id
@@ -357,8 +368,7 @@ SELECT p.id, p.world_server_id, p.login_server_admin_id, a.account_name, p.updat
 -- 3. Every world server account, own and copied, with where it came from.
 SELECT id, account_name, COALESCE(federation_source_node_id, 0) AS source, registration_date,
        LEFT(SHA2(account_password, 256), 12) AS fingerprint,
-       LEFT(SHA2(CONCAT_WS('|', COALESCE(first_name, ''), COALESCE(last_name, ''), COALESCE(email, ''),
-            COALESCE(registration_date, '')), 256), 12) AS details_fingerprint
+       LEFT(SHA2(JSON_ARRAY(first_name, last_name, email, registration_date), 256), 12) AS details_fingerprint
   FROM login_server_admins ORDER BY account_name, id;
 
 -- 4. Every link between a website account and a world server account, with
@@ -380,6 +390,13 @@ SELECT l.id AS link_id, l.login_server_admin_id AS admin_id, a.account_name,
 SELECT id, world_server_id, login_account_id, verification_method, verified, created_at
   FROM server_claims ORDER BY id;
 ```
+
+On the standby, also note the copies of the master's world server accounts
+(list 3, `source` = the master's node id there) whose name is not in the
+master's list 3. The sync keeps such a copy and reports it (`has not seen
+that node list them since this version started`); one is removed only after
+the master has listed it at least once since the upgrade and then stopped.
+Decide by hand whether each is still needed.
 
 Also keep `sha256sum uploads/banners/*` from each node. A node that runs
 `docker-compose.release.yml` copies its banners out of the web container
@@ -497,6 +514,17 @@ This is about the website's sync. The loginserver itself still updates a
 world's last connection time and address when the world connects, and the
 owner in the one case described under "Who owns a world".
 
+On the account page an operator edits one profile per world server
+account: the profile of a world registered on this node first, then a
+profile waiting for its world, then one of another node's world (whose edit
+is refused with where to make it). An account with exactly one world here
+and no profile for it gets one with the first save. Among several profiles
+of one kind the lowest id is the one edited; there is no picker for an
+account that runs several worlds here. The page sends the id of the profile
+it shows, and a save (text or banner) that would go to another profile is
+refused with "Reload the page". A page opened before this version sends no
+id, so its first save after the upgrade asks for a reload too.
+
 Nothing removes a world server or a profile by itself:
 
 - A copy another node no longer lists stays, as an offline world.
@@ -610,8 +638,8 @@ list changes (`have no origin on record`).
 A standby's copies of the master's worlds are recorded as the master's one
 by one, from a reviewed list, and only once both nodes run this version.
 Once a row is on record as the master's copy, the master's next full sync
-replaces its profile with the master's, so each world on the list has to
-pass three checks first.
+replaces its details and its profile with the master's, so each world on
+the list has to pass four checks first.
 
 1. **Its profile is the same on both nodes**, or what should stay has been
    copied to the master's site: the same `profile_fingerprint` in list 1 of
@@ -631,12 +659,23 @@ pass three checks first.
    world's profile there; one whose linked accounts differ may be two
    different people. Leave such a world out of the list: its record on the
    standby stays as it is, and its operator goes on managing it there.
+4. **Its world details are the same on both nodes, and it is one world on
+   each.** The same `world_fingerprint` in list 1 (long name, tag, list
+   type, trust, note): once its origin is recorded the master's details are
+   written over the standby's. And its short name is on exactly one row on
+   each node (the database compares names without case and trailing
+   spaces): a name held by two rows on either side is left out until it is
+   sorted out by hand. Write the pair down in the review list, the master's
+   world id next to the standby's.
+
+Repeat the four checks after any owner is put right, and again after the
+master's first sync once the sync is back on.
 
 Look at every world in list 1 whose origin is 0 or empty although
 it is the master's: a master's world that once failed over to the standby
 got origin 0 from migration 017, including one that is connected to the
 standby right now (`routed_through` empty). Then, on the standby, with the
-ids that passed all three checks and the master's node id (the `id` of the
+ids that passed all four checks and the master's node id (the `id` of the
 master in `federation_nodes` on the standby):
 
 ```sql
