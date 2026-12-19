@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import { getSession } from "@/lib/session";
-import { db } from "@/lib/db";
+import { db, pool } from "@/lib/db";
 import {
   loginServerAdmins,
   worldServerAdminLinks,
@@ -11,8 +11,8 @@ import { createScryptHash } from "@/lib/scrypt-verify";
 import { appendChangelog } from "@/lib/federation/changelog";
 import { encryptString } from "@/lib/federation/crypto";
 import { isPrimaryNode, WORLD_ACCOUNTS_ON_MASTER } from "@/lib/game-login-store";
-import { PROFILE_CHANGED_MESSAGE, ProfileHeldByOther, ProfileNotAsShown, profileRowForAdmin, readExpectedProfileId } from "@/lib/server-profile-store";
-import { profileKeptElsewhere, profileKeptElsewhereMessage } from "@/lib/world-origin";
+import { PROFILE_CHANGED_MESSAGE, ProfileHeldByOther, ProfileKeptElsewhere, ProfileNotAsShown, ownWorldIdsForAdmin, readExpectedProfileId, writeProfileForAdmin } from "@/lib/server-profile-store";
+import { profileKeptElsewhereMessage } from "@/lib/world-origin";
 
 // Verify the caller owns this admin account
 async function verifyOwnership(adminId: number, platformAccountId: number) {
@@ -114,12 +114,26 @@ export async function PUT(
       if (expected === undefined) {
         return NextResponse.json({ error: PROFILE_CHANGED_MESSAGE, code: "profile_changed" }, { status: 409 });
       }
+      // Found, checked and written in one transaction
+      // (writeProfileForAdmin): a sync that moves the row in between, to
+      // another world or another account, makes the save a 409 and writes
+      // nothing.
       let row;
       try {
-        row = await profileRowForAdmin(adminId, expected);
+        row = await writeProfileForAdmin(adminId, expected, {
+          description: description || null,
+          website_url: websiteUrl || null,
+          discord_url: discordUrl || null,
+          expansion_era: expansionEra || null,
+        });
       } catch (err) {
         if (err instanceof ProfileNotAsShown) {
           return NextResponse.json({ error: PROFILE_CHANGED_MESSAGE, code: "profile_changed" }, { status: 409 });
+        }
+        // The world was registered on another node: its profile follows
+        // that node's copy, and a change saved here would be replaced.
+        if (err instanceof ProfileKeptElsewhere) {
+          return NextResponse.json({ error: profileKeptElsewhereMessage(err.world), code: "profile_elsewhere" }, { status: 409 });
         }
         if (!(err instanceof ProfileHeldByOther)) throw err;
         console.warn(`[profile] world server account ${adminId}: ${err.message}`);
@@ -128,23 +142,6 @@ export async function PUT(
           { status: 409 }
         );
       }
-      // The world of exactly this profile row: when it was registered on
-      // another node, its profile follows that node's copy, and a change
-      // saved here would be replaced by the next sync.
-      const elsewhere = await profileKeptElsewhere(row.worldServerId);
-      if (elsewhere) {
-        return NextResponse.json({ error: profileKeptElsewhereMessage(elsewhere), code: "profile_elsewhere" }, { status: 409 });
-      }
-      await db
-        .update(serverProfiles)
-        .set({
-          description: description || null,
-          websiteUrl: websiteUrl || null,
-          discordUrl: discordUrl || null,
-          expansionEra: expansionEra || null,
-          updatedAt: new Date(),
-        })
-        .where(eq(serverProfiles.id, row.id));
 
       await appendChangelog("server_profiles", row.id, row.created ? "insert" : "update", {
         id: row.id,
@@ -155,7 +152,7 @@ export async function PUT(
         expansion_era: expansionEra || null,
       });
 
-      return NextResponse.json({ success: true });
+      return NextResponse.json({ success: true, profileId: row.id });
     }
 
     return NextResponse.json({ error: "Invalid action" }, { status: 400 });
@@ -193,6 +190,29 @@ export async function DELETE(
     // Deleted here, the account would come back with the master's next sync.
     if (!(await isPrimaryNode())) {
       return NextResponse.json({ error: WORLD_ACCOUNTS_ON_MASTER, code: "not_primary" }, { status: 409 });
+    }
+
+    // A world keeps its owner when it reconnects (loginserver patch
+    // world_owner.py), and a world with an owner is refused to any other
+    // world server account. Deleting the account a world belongs to would
+    // leave that world refused to every account, so an account that still
+    // owns a world registered here is kept; an admin moves the world first.
+    const owned = await ownWorldIdsForAdmin(adminId);
+    if (owned.length > 0) {
+      const [names] = await pool.execute(
+        `SELECT short_name FROM login_world_servers WHERE id IN (${owned.map(() => "?").join(",")}) ORDER BY short_name LIMIT 5`,
+        owned
+      ) as unknown as [Array<{ short_name: string }>];
+      const list = names.map((n) => `"${n.short_name}"`).join(", ");
+      return NextResponse.json(
+        {
+          error: `This account still owns ${owned.length === 1 ? "a world" : `${owned.length} worlds`} (${list}${owned.length > names.length ? ", ..." : ""}), `
+            + `so it was not deleted. A world keeps the account it was registered with. You can reset this account's password instead, `
+            + `or ask an admin to move the world to another account first.`,
+          code: "owns_worlds",
+        },
+        { status: 409 }
+      );
     }
 
     // Delete profile, link, then admin account

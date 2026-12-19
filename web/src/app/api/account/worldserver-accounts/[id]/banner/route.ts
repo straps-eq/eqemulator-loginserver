@@ -1,12 +1,12 @@
 import { NextRequest, NextResponse } from "next/server";
 import { getSession } from "@/lib/session";
 import { db } from "@/lib/db";
-import { worldServerAdminLinks, serverProfiles, loginWorldServers } from "@/db/schema";
+import { worldServerAdminLinks } from "@/db/schema";
 import { eq, and } from "drizzle-orm";
 import sharp from "sharp";
 import { appendChangelog } from "@/lib/federation/changelog";
-import { PROFILE_CHANGED_MESSAGE, ProfileHeldByOther, ProfileNotAsShown, profileRowForAdmin, readExpectedProfileId } from "@/lib/server-profile-store";
-import { profileKeptElsewhere, profileKeptElsewhereMessage } from "@/lib/world-origin";
+import { PROFILE_CHANGED_MESSAGE, ProfileHeldByOther, ProfileKeptElsewhere, ProfileNotAsShown, readExpectedProfileId, writeProfileForAdmin } from "@/lib/server-profile-store";
+import { profileKeptElsewhereMessage } from "@/lib/world-origin";
 import { writeFile, mkdir, readdir, unlink } from "fs/promises";
 import { rateLimit } from "@/lib/rate-limit";
 import path from "path";
@@ -18,12 +18,14 @@ const UPLOAD_DIR = path.join(process.cwd(), "public", "uploads", "banners");
 /** Uploads per world server account, and per website account, in UPLOAD_WINDOW_MS. */
 const UPLOADS_PER_WINDOW = 10;
 const UPLOAD_WINDOW_MS = 60 * 60 * 1000;
+/** A banner file younger than this is never removed as unused. */
+const RECENT_UPLOAD_MS = 10 * 60 * 1000;
 /** Largest decoded image sharp is asked to read (pixels). */
 const MAX_INPUT_PIXELS = 40_000_000;
 
 /**
  * Remove this account's earlier banner files that no profile names any more,
- * keeping `keep`. Only files named banner-<adminId>-<number>.webp are
+ * keeping `keep` and any file written in the last RECENT_UPLOAD_MS. Only files named banner-<adminId>-<number>.webp are
  * touched. A file that cannot be removed is left and logged; the upload
  * itself has already succeeded.
  */
@@ -42,9 +44,15 @@ async function removeOldBanners(adminId: number, keep: string): Promise<void> {
     console.warn(`[banner] old banners of world server account ${adminId} not checked:`, err);
     return;
   }
-  const mine = new RegExp(`^banner-${adminId}-\\d+\\.webp$`);
+  const mine = new RegExp(`^banner-${adminId}-(\\d+)\\.webp$`);
+  const settled = Date.now() - RECENT_UPLOAD_MS;
   for (const name of names) {
-    if (name === keep || inUse.has(name) || !mine.test(name)) continue;
+    const m = mine.exec(name);
+    if (name === keep || inUse.has(name) || !m) continue;
+    // A file written in the last few minutes may belong to an upload that
+    // has not saved its row yet (two uploads at once); the next upload
+    // after that removes it.
+    if (Number(m[1]) > settled) continue;
     try {
       await unlink(path.join(UPLOAD_DIR, name));
     } catch (err) {
@@ -140,31 +148,9 @@ export async function POST(
       return NextResponse.json({ error: "Failed to process image — file may be corrupted or unsupported" }, { status: 400 });
     }
 
-    // The profile row of this world server account, made when there is none
-    // (server-profile-store.ts). It used to be given the account's id as its
-    // world when the world had not connected yet, which is another world's id.
-    // The banner goes to the profile the page showed, or nowhere.
-    let row;
-    try {
-      row = await profileRowForAdmin(adminId, expected);
-    } catch (err) {
-      if (err instanceof ProfileNotAsShown) {
-        return NextResponse.json({ error: PROFILE_CHANGED_MESSAGE, code: "profile_changed" }, { status: 409 });
-      }
-      if (!(err instanceof ProfileHeldByOther)) throw err;
-      console.warn(`[banner] world server account ${adminId}: ${err.message}`);
-      return NextResponse.json(
-        { error: "This world's profile is kept under a different world server account, so it was not changed. Ask an admin to look at it." },
-        { status: 409 }
-      );
-    }
-    // The world of exactly this profile row: one registered on another node
-    // keeps its banner there (the next sync would replace one uploaded here).
-    const elsewhere = await profileKeptElsewhere(row.worldServerId);
-    if (elsewhere) {
-      return NextResponse.json({ error: profileKeptElsewhereMessage(elsewhere), code: "profile_elsewhere" }, { status: 409 });
-    }
-    // Save to disk
+    // Save to disk first, under a new name; the profile names it only once
+    // the row has been found, checked and written in one transaction
+    // (writeProfileForAdmin). A refused or failed write removes the file.
     try {
       await mkdir(UPLOAD_DIR, { recursive: true });
     } catch (err) {
@@ -182,10 +168,28 @@ export async function POST(
 
     const bannerUrl = `/uploads/banners/${filename}`;
 
-    await db
-      .update(serverProfiles)
-      .set({ bannerImageUrl: bannerUrl, updatedAt: new Date() })
-      .where(eq(serverProfiles.id, row.id));
+    // The profile row of this world server account, made when there is none
+    // (server-profile-store.ts). The banner goes to the profile the page
+    // showed, or nowhere: a sync that moved the row to another world or
+    // account in between, or a world registered on another node, is a 409.
+    let row;
+    try {
+      row = await writeProfileForAdmin(adminId, expected, { banner_image_url: bannerUrl });
+    } catch (err) {
+      await unlink(filepath).catch(() => {});
+      if (err instanceof ProfileNotAsShown) {
+        return NextResponse.json({ error: PROFILE_CHANGED_MESSAGE, code: "profile_changed" }, { status: 409 });
+      }
+      if (err instanceof ProfileKeptElsewhere) {
+        return NextResponse.json({ error: profileKeptElsewhereMessage(err.world), code: "profile_elsewhere" }, { status: 409 });
+      }
+      if (!(err instanceof ProfileHeldByOther)) throw err;
+      console.warn(`[banner] world server account ${adminId}: ${err.message}`);
+      return NextResponse.json(
+        { error: "This world's profile is kept under a different world server account, so it was not changed. Ask an admin to look at it." },
+        { status: 409 }
+      );
+    }
 
     await appendChangelog("server_profiles", row.id, row.created ? "insert" : "update", {
       id: row.id,
@@ -196,7 +200,8 @@ export async function POST(
     // Only the banner the profile now names is kept.
     await removeOldBanners(adminId, filename);
 
-    return NextResponse.json({ bannerUrl });
+    // The page keeps its draft when this upload made the profile it shows.
+    return NextResponse.json({ bannerUrl, profileId: row.id });
   } catch (error) {
     const msg = error instanceof Error ? error.message : String(error);
     console.error(`[banner] Unexpected error:`, error);

@@ -26,9 +26,9 @@ import {
 import { forgetHeldBack, heldBackMissing, noteHeldBack, noteHeldBackUnresolved } from "./credential-order";
 import { readLocalServerList } from "./local-server-list";
 import { DISABLED_PASSWORD } from "@/lib/game-login";
-import { attachWaitingProfiles } from "@/lib/server-profile-store";
+import { attachWaitingProfiles, parkOrphanedProfiles } from "@/lib/server-profile-store";
 import { mayBeChangedBy, recordMissingOrigins, recordWorldOrigin, worldsWithoutOrigin, REGISTERED_HERE } from "@/lib/world-origin";
-import { buildAdminIdMap, remapAdminId, pickServerWinners, pickAdminPrimaries, profileWaitsForOwner, normalizeProfileTags, readNameSet, sameAdminHash, serverNameKey, isForeignOwner, planWsAdminLinks, type LocalWsLink, type WantedWsLink } from "./sync-remap";
+import { buildAdminIdMap, remapAdminId, pickServerWinners, pickAdminPrimaries, profileWaitsForOwner, normalizeProfileTags, readIdSet, sameAdminHash, serverNameKey, isForeignOwner, planWsAdminLinks, type LocalWsLink, type WantedWsLink } from "./sync-remap";
 import { verifyMessage } from "./crypto";
 import { cacheGet, cacheSet, cacheDel } from "@/lib/redis";
 import { randomBytes } from "crypto";
@@ -233,7 +233,7 @@ function reportUnlistedWorlds(sourceNodeId: number, shortNames: string[]): void 
   );
 }
 
-/** How long the names a peer listed are remembered (re-written every full apply). */
+/** How long the master's account copies matched here are remembered (re-written every full apply). */
 const SEEN_ADMIN_NAMES_TTL_SECONDS = 400 * 24 * 3600;
 
 /** Said when the list changes, not every minute. */
@@ -728,9 +728,12 @@ async function runSyncCycleOnce(): Promise<SyncCycleResult> {
           changesApplied += applied;
         } else {
           errors.push(`${peer.name}: sync_data failed — ${syncData.error}`);
+          await forgetHeldBackAfterFailure(peer.id);
         }
       } catch (err) {
         errors.push(`${peer.name}: sync_data error — ${err instanceof Error ? err.message : String(err)}`);
+        // A failed apply was rolled back: whatever it found is not on record.
+        await forgetHeldBackAfterFailure(peer.id);
       }
 
       // Update last sync timestamp
@@ -840,8 +843,11 @@ async function runSyncCycleOnce(): Promise<SyncCycleResult> {
       console.log(`[housekeeping] ${noStatus.affectedRows} world(s) routed through another node had no status yet and are shown as down until reported`);
     }
 
-    // Profiles written before their world connected are attached when the
-    // match is certain. Nothing is deleted (server-profile-store.ts).
+    // A profile naming a world row that is gone is parked before anything
+    // else, so a new world can never take over its number; then profiles
+    // written before their world connected are attached when the match is
+    // certain. Nothing is deleted (server-profile-store.ts).
+    await parkOrphanedProfiles();
     const tidied = await attachWaitingProfiles();
     if (tidied.attached > 0) {
       console.log(`[housekeeping] server profiles: ${tidied.attached} attached to their world`);
@@ -945,6 +951,9 @@ async function applyFullDataSync(data: SyncDataResponse, sourceNodeId: number): 
   let skipped = 0;
   let aiFloor = 0;
   let heldBackToNote: number | null = null;
+  // The master's account copies matched this cycle, written down once the
+  // transaction has committed (see the clean-up of copies below).
+  let copiesToRemember: { key: string; ids: Set<number> } | null = null;
 
   try {
     await conn.beginTransaction();
@@ -1220,6 +1229,9 @@ async function applyFullDataSync(data: SyncDataResponse, sourceNodeId: number): 
     // Set when an account could not be looked at: which accounts must be
     // kept is then not known for certain, and no link is written this cycle.
     let adminsIncomplete = false;
+    // Copies of the master's accounts matched to one of its accounts for
+    // certain this cycle (one copy, not a name settled some other way).
+    const resolvedCopyIds = new Set<number>();
     // A name the sender holds more than once (its own account and a copy of
     // another node's, or two copies): one row stands for the account, rows
     // with the same hash map to the same row here, and a name that cannot be
@@ -1351,6 +1363,7 @@ async function applyFullDataSync(data: SyncDataResponse, sourceNodeId: number): 
             ] as (string | number)[]
           );
           localAdminId = existingAdm[0].id;
+          resolvedCopyIds.add(localAdminId);
         } else {
           const [ins] = await conn.execute(
             `INSERT INTO login_server_admins (account_name, account_password, first_name, last_name, email, registration_date, registration_ip_address, federation_source_node_id)
@@ -1362,6 +1375,7 @@ async function applyFullDataSync(data: SyncDataResponse, sourceNodeId: number): 
             ] as (string | number)[]
           ) as unknown as [{ insertId: number }];
           localAdminId = Number(ins.insertId);
+          resolvedCopyIds.add(localAdminId);
         }
         adminPairs.push({ sourceId: adm.id, localId: localAdminId });
         const [admResult] = await conn.execute(`SELECT ROW_COUNT() as c`) as unknown as [Array<{ c: number }>];
@@ -1412,25 +1426,29 @@ async function applyFullDataSync(data: SyncDataResponse, sourceNodeId: number): 
     // other node's accounts were never written by this version, and are left
     // as they are.
     //
-    // And only a copy this node has seen the master list since this version
-    // started syncing (remembered in seenAdminNames): a copy from before,
-    // which the master no longer lists, is kept and reported, so the first
-    // sync after an upgrade removes nothing that was never reviewed.
-    if (takesLogins && syncedAdminNames.size > 0) {
-      const seenKey = `fed:admins-listed:${sourceNodeId}`;
-      const seenBefore = readNameSet(await cacheGet(seenKey));
+    // And only a copy this node matched for certain to one of the master's
+    // accounts at an earlier sync since this version started (its row id is
+    // remembered): a copy from before, or one whose name could not be
+    // settled, which the master does not list, is kept and reported. So the
+    // first sync after an upgrade removes nothing that was never matched.
+    // A newer master says whether it sent its accounts at all
+    // (admins_sent), so an empty list from it is a real empty list.
+    const adminListComplete = syncedAdminNames.size > 0 || data.admins_sent === true;
+    if (takesLogins && adminListComplete) {
+      const seenKey = `fed:admin-copies-matched:${sourceNodeId}`;
+      const matchedBefore = readIdSet(await cacheGet(seenKey));
       const [existingAdmins] = await conn.execute(
         `SELECT id, account_name FROM login_server_admins WHERE federation_source_node_id = ?`,
         [sourceNodeId]
       ) as unknown as [Array<{ id: number; account_name: string }>];
       const keptInUse: string[] = [];
-      const keptNeverListed: string[] = [];
-      const removedNames = new Set<string>();
+      const keptNeverMatched: string[] = [];
+      const removedIds = new Set<number>();
       for (const row of existingAdmins) {
         const key = serverNameKey(String(row.account_name));
         if (syncedAdminNames.has(key)) continue;
-        if (!seenBefore.has(key)) {
-          keptNeverListed.push(`${row.account_name} (id ${row.id})`);
+        if (!matchedBefore.has(Number(row.id))) {
+          keptNeverMatched.push(`${row.account_name} (id ${row.id})`);
           continue;
         }
         const [gone] = await conn.execute(
@@ -1442,13 +1460,17 @@ async function applyFullDataSync(data: SyncDataResponse, sourceNodeId: number): 
           [row.id, sourceNodeId]
         ) as unknown as [{ affectedRows: number }];
         if (gone.affectedRows === 0) keptInUse.push(`${row.account_name} (id ${row.id})`);
-        else removedNames.add(key);
+        else removedIds.add(Number(row.id));
       }
-      const seenNow = new Set<string>(Array.from(seenBefore).concat(Array.from(syncedAdminNames)));
-      removedNames.forEach((k) => seenNow.delete(k));
-      await cacheSet(seenKey, JSON.stringify(Array.from(seenNow)), SEEN_ADMIN_NAMES_TTL_SECONDS);
-      reportOnChange(`admins-never-listed:${sourceNodeId}`, keptNeverListed, (items) =>
-        `[sync_data] ${items.length} copy(ies) of node ${sourceNodeId}'s world server accounts are here but not on its list, and this node has not seen that node list them since this version started: `
+      // Remembered: what was matched before and is still here, and what was
+      // matched now. Written after the commit.
+      const stillHere = new Set(existingAdmins.map((r) => Number(r.id)));
+      const remember = new Set<number>();
+      matchedBefore.forEach((id) => { if (stillHere.has(id) && !removedIds.has(id)) remember.add(id); });
+      resolvedCopyIds.forEach((id) => remember.add(id));
+      copiesToRemember = { key: seenKey, ids: remember };
+      reportOnChange(`admins-never-matched:${sourceNodeId}`, keptNeverMatched, (items) =>
+        `[sync_data] ${items.length} copy(ies) of node ${sourceNodeId}'s world server accounts are here but not on its list, and were not matched to one of its accounts since this version started: `
         + `${items.slice(0, 20).join(", ")}. They are kept; remove one by hand once it is certain it is not needed.`
       );
       reportOnChange(`admins-kept:${sourceNodeId}`, keptInUse, (items) =>
@@ -1506,6 +1528,12 @@ async function applyFullDataSync(data: SyncDataResponse, sourceNodeId: number): 
     // their profile's operator follows the world's owner. Others keep the
     // operator their profile has.
     const ownerResolved = new Set<number>();
+    // New world rows that found an old profile on their number: the sender's
+    // profile is not applied over it.
+    const newWorldOldProfile = new Set<number>();
+    // A profile naming a world row that is gone is parked first, so a world
+    // inserted below cannot take over its number.
+    await parkOrphanedProfiles(conn);
     // Whether the sender sent its world server accounts at all. A newer
     // sender says so; for an older one, an empty list is taken to mean this
     // node is not given them (a sender with owned worlds has accounts).
@@ -1561,10 +1589,12 @@ async function applyFullDataSync(data: SyncDataResponse, sourceNodeId: number): 
           await conn.execute(
             `UPDATE login_world_servers SET long_name = ?, tag_description = ?, login_server_list_type_id = ?, last_login_date = ?,${srvAdminId === null ? "" : " login_server_admin_id = ?,"} is_server_trusted = ?, note = ? WHERE id = ?`,
             [
-              srv.long_name, srv.tag_description || "",
-              srv.login_server_list_type_id || 1, toMySQLDatetime(srv.last_login_date),
-              ...(srvAdminId === null ? [] : [srvAdminId]), srv.is_server_trusted || 0,
-              srv.note || null, existingSrv[0].id,
+              // As the sender has them: an empty note stays empty and a list
+              // type of 0 stays 0 (the release lists compare them exactly).
+              srv.long_name, srv.tag_description ?? "",
+              srv.login_server_list_type_id ?? 1, toMySQLDatetime(srv.last_login_date),
+              ...(srvAdminId === null ? [] : [srvAdminId]), srv.is_server_trusted ?? 0,
+              srv.note ?? null, existingSrv[0].id,
             ] as (string | number | null)[]
           );
           acceptWorld(srv.id, existingSrv[0].id, srv.short_name);
@@ -1599,15 +1629,26 @@ async function applyFullDataSync(data: SyncDataResponse, sourceNodeId: number): 
             `INSERT INTO login_world_servers (long_name, short_name, tag_description, login_server_list_type_id, last_login_date, login_server_admin_id, is_server_trusted, note, federation_source_node_id)
              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
             [
-              srv.long_name, srv.short_name, srv.tag_description || "",
-              srv.login_server_list_type_id || 1, toMySQLDatetime(srv.last_login_date),
-              srvAdminId ?? 0, srv.is_server_trusted || 0,
-              srv.note || null, sourceNodeId,
+              srv.long_name, srv.short_name, srv.tag_description ?? "",
+              srv.login_server_list_type_id ?? 1, toMySQLDatetime(srv.last_login_date),
+              srvAdminId ?? 0, srv.is_server_trusted ?? 0,
+              srv.note ?? null, sourceNodeId,
             ] as (string | number | null)[]
           ) as unknown as [{ insertId: number; affectedRows: number }];
           // It is this node's copy of the sender's world, for good.
           await recordWorldOrigin(conn, Number(ins.insertId), sourceNodeId);
           if (srvAdminId !== null && srvAdminId > 0) ownerResolved.add(Number(ins.insertId));
+          // Profiles naming a world that is gone were parked before this
+          // loop, so a new row has none. If one is there all the same, it is
+          // not this world's: it stays as it is and the sender's is not
+          // applied over it.
+          const [already] = await conn.execute(
+            `SELECT id FROM server_profiles WHERE world_server_id = ? LIMIT 1`, [Number(ins.insertId)]
+          ) as unknown as [Array<{ id: number }>];
+          if (already.length > 0) {
+            newWorldOldProfile.add(Number(ins.insertId));
+            console.warn(`[sync_data] new world row ${ins.insertId} (${srv.short_name}) already has profile ${already[0].id}, left as it is; park it by hand (docs/game-logins.md)`);
+          }
           // A new copy has no operator here yet: its public profile is taken
           // even when the owner cannot be matched (it stays 0 until it can).
           acceptWorld(srv.id, Number(ins.insertId), srv.short_name);
@@ -1713,6 +1754,10 @@ async function applyFullDataSync(data: SyncDataResponse, sourceNodeId: number): 
             target = { localId: localIds[0] };
           }
 
+          if (newWorldOldProfile.has(target.localId)) {
+            skipped++;
+            continue;
+          }
           // A world whose owner could not be matched here this cycle keeps
           // its profile until it can.
           if (ownerUncertain.has(target.localId)) {
@@ -2276,6 +2321,9 @@ async function applyFullDataSync(data: SyncDataResponse, sourceNodeId: number): 
 
     if (Array.isArray(data.live_servers)) await markUnlistedDown(conn, sourceNodeId, acceptedLiveIds, data.live_servers_known);
     await conn.commit();
+    if (copiesToRemember) {
+      await cacheSet(copiesToRemember.key, JSON.stringify(Array.from(copiesToRemember.ids)), SEEN_ADMIN_NAMES_TTL_SECONDS);
+    }
     if (heldBackToNote !== null) {
       try {
         if (heldBackToNote === -2) await noteHeldBackUnresolved();
@@ -2525,6 +2573,20 @@ async function applyLiveServers(
  * Whether this node takes game logins from that peer. The same decision the
  * full apply makes, for the paths that run without it.
  */
+/**
+ * The held-back count describes the last comparison with the master's game
+ * logins. When a pull from the master fails, or its apply is rolled back,
+ * that comparison may no longer hold, so the count is reported as unknown
+ * until a full apply succeeds again (credential-order.ts).
+ */
+async function forgetHeldBackAfterFailure(peerId: number): Promise<void> {
+  try {
+    if (await takesGameLoginsFrom(peerId)) await forgetHeldBack();
+  } catch (err) {
+    console.error(`[sync_data] forgetting the held-back count failed:`, err);
+  }
+}
+
 async function takesGameLoginsFrom(sourceNodeId: number): Promise<boolean> {
   const selfNode = await getSelfNode();
   const [senderRows] = await pool.execute(

@@ -243,38 +243,40 @@ export function profileWaitsForOwner(opts: {
 /**
  * A profile's tags as they are stored (JSON text), from what a sender sent.
  * Senders read the column as text, so it usually arrives as JSON text
- * already: that is kept as it is, not encoded a second time. A value that
- * an earlier version did encode twice (JSON text of JSON text) is unwrapped
- * once. An array or object is encoded. Anything else is dropped (null).
+ * already: that is kept exactly as it is, not encoded a second time. The one
+ * change: JSON text holding JSON text of an array or object (encoded twice
+ * by an earlier version) is unwrapped once. Any other JSON value is kept as
+ * it is, and text that is not JSON is stored as a JSON string, so nothing a
+ * sender had is dropped. An array or object value is encoded.
  */
 export function normalizeProfileTags(value: unknown): string | null {
-  if (value === null || value === undefined || value === "") return null;
+  if (value === null || value === undefined) return null;
   if (typeof value === "string") {
     let parsed: unknown;
     try {
       parsed = JSON.parse(value);
     } catch {
-      return null;
+      return JSON.stringify(value);
     }
     if (typeof parsed === "string") {
       try {
         const inner = JSON.parse(parsed);
-        return inner !== null && typeof inner === "object" ? JSON.stringify(inner) : null;
+        if (inner !== null && typeof inner === "object") return JSON.stringify(inner);
       } catch {
-        return null;
+        // Not encoded twice: kept as it is.
       }
     }
-    return parsed !== null && typeof parsed === "object" ? value : null;
+    return value;
   }
-  return typeof value === "object" ? JSON.stringify(value) : null;
+  return JSON.stringify(value);
 }
 
-/** A remembered set of names (JSON array text); empty when missing or unreadable. */
-export function readNameSet(raw: string | null): Set<string> {
+/** A remembered set of row ids (JSON array text); empty when missing or unreadable. */
+export function readIdSet(raw: string | null): Set<number> {
   if (!raw) return new Set();
   try {
     const v = JSON.parse(raw);
-    return new Set(Array.isArray(v) ? v.filter((x): x is string => typeof x === "string") : []);
+    return new Set(Array.isArray(v) ? v.filter((x): x is number => Number.isInteger(x) && x > 0) : []);
   } catch {
     return new Set();
   }

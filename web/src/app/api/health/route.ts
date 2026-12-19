@@ -37,6 +37,8 @@ export async function GET(request: Request) {
       { table: "world_server_origins", column: "world_server_id" },
       { table: "world_server_origins", column: "origin_node_id" },
       { table: "world_server_origins", column: "recorded_at" },
+      // Migration 019
+      { table: "server_profiles", column: "orphaned_world_server_id" },
       // Migration 016: the columns the invite and access queries use
       ...["id", "code", "note", "max_uses", "used_count", "expires_at", "revoked_at", "created_by", "created_at"]
         .map((column) => ({ table: "game_login_invites", column })),

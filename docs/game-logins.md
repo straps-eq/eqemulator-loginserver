@@ -312,7 +312,15 @@ docker compose exec -T web sh -c 'test -n "$FEDERATION_SYNC_SECRET" && echo "syn
 It must print `sync on`. Then wait two minutes, without pressing Sync Now,
 and check that **Admin**, **Federation** shows the other node's last sync
 time moving: that is the scheduled sync running, which Sync Now does not
-prove. Do the same check again after the websites are recreated for the
+prove. The time moves after a failed pull too, so also check that those
+cycles went through:
+
+```bash
+docker compose logs --since 3m web | grep -E "sync_data failed|sync_data error|row error|auto-sync: .*\\[" || echo "no sync errors"
+```
+
+It must print `no sync errors`. A line it prints is looked at, and the
+check repeated after the next cycle, before the next step. Do the same check again after the websites are recreated for the
 sign-in keys. Then `rm -f ~/env-before-release` on both: it holds every
 secret in `.env`. Take a backup of both databases before the window in any
 case.
@@ -356,6 +364,8 @@ SELECT w.id, w.short_name, w.long_name, w.federation_source_node_id AS routed_th
  ORDER BY w.short_name, w.id;
 
 -- 2. Profiles with no world row (still waiting, or their row is gone).
+--    On this version, after the upgrade, add "p.orphaned_world_server_id,"
+--    after "p.world_server_id,".
 SELECT p.id, p.world_server_id, p.login_server_admin_id, a.account_name, p.updated_at,
        IF(p.id IS NULL, NULL, LEFT(SHA2(JSON_ARRAY(p.description, p.website_url, p.discord_url,
        SUBSTRING_INDEX(p.banner_image_url, '/', -1), p.expansion_era, p.custom_ruleset, p.tags,
@@ -391,12 +401,30 @@ SELECT id, world_server_id, login_account_id, verification_method, verified, cre
   FROM server_claims ORDER BY id;
 ```
 
+List 2 is normally empty on 1.7.3 and 1.7.19: their housekeeping deletes
+every profile without a world row each minute, so a row there was written
+after the sync was paused. A row with a positive `world_server_id` names a
+world number that has no world: on this version migration 019 moves that
+number to `orphaned_world_server_id` and leaves the profile waiting (text,
+banner and operator unchanged), so a world that is given that number later
+does not show it as its own. After the upgrade, each such row must show in
+list 2 with `world_server_id` empty, the old number in
+`orphaned_world_server_id` and the same fingerprint. It is attached to its
+operator's world when that operator has exactly one world here without a
+profile; otherwise it waits and is decided by hand.
+
 On the standby, also note the copies of the master's world server accounts
 (list 3, `source` = the master's node id there) whose name is not in the
 master's list 3. The sync keeps such a copy and reports it (`has not seen
 that node list them since this version started`); one is removed only after
-the master has listed it at least once since the upgrade and then stopped.
-Decide by hand whether each is still needed.
+the master has listed it at least once since the upgrade, the sync matched
+it to that account (exactly one copy under the name, nothing ambiguous),
+and the master then stopped listing it. Copies under a name held by two or
+more rows are never matched and never removed (`could not be matched to one account for certain`). Decide by hand
+whether each is still needed. After the upgrade, sort the copies in three
+groups: matched to one of the master's accounts, under an unclear name, and
+never seen in the master's list; only the first can ever be removed by the
+sync.
 
 Also keep `sha256sum uploads/banners/*` from each node. A node that runs
 `docker-compose.release.yml` copies its banners out of the web container
@@ -418,7 +446,11 @@ later one under a higher number. A standby keeps what it holds and says so
 in its log (`kept as they are: this node already holds a newer password`).
 It also reports it: with its status, every node sends the highest number it
 holds, how many of the master's logins it kept back at its last sync, and
-the highest id it holds of a login made on the site.
+the highest id it holds of a login made on the site. The count kept back is
+the one its website process found at its last full sync from the master; it
+is sent as unknown after the website restarts, after a pull from the master
+fails or its apply is rolled back, and while some logins could not be
+compared, until a full sync goes through again.
 
 The **Loginserver** tab on the master shows the result under "Game passwords
 on the standby nodes": each official node is in step, holds newer passwords,
@@ -523,7 +555,13 @@ of one kind the lowest id is the one edited; there is no picker for an
 account that runs several worlds here. The page sends the id of the profile
 it shows, and a save (text or banner) that would go to another profile is
 refused with "Reload the page". A page opened before this version sends no
-id, so its first save after the upgrade asks for a reload too.
+id, so its first save after the upgrade asks for a reload too. The save finds,
+checks and writes the profile in one database transaction, and writes only
+while the row still belongs to that account and that world, so a sync that
+moves the row at the same moment makes the save ask for a reload instead of
+writing into another world's profile. A banner uploaded before the first
+save makes the profile; the text typed so far stays on the page and the
+next save goes to that profile.
 
 Nothing removes a world server or a profile by itself:
 
@@ -601,6 +639,27 @@ A world without an owner and without a profile is still claimed by the first
 world server account that connects under its name, as it is today. That is
 how an operator attaches a world they set up before making an account.
 
+Because a world keeps its owner, the world server account it belongs to
+cannot be deleted on the account page while it owns a world registered on
+this node (the page says which, and offers a password reset instead).
+Deleted, it would leave the world refused to every other account. Earlier
+versions allowed it, so before the release list the worlds whose owner names
+no account at all:
+
+```sql
+SELECT w.id, w.short_name, w.login_server_admin_id AS missing_account
+  FROM login_world_servers w
+  LEFT JOIN login_server_admins a ON a.id = w.login_server_admin_id
+ WHERE w.login_server_admin_id > 0 AND a.id IS NULL
+   AND (w.federation_source_node_id IS NULL OR w.federation_source_node_id = 0);
+```
+
+Each of them would be refused to every world server account that connects
+under its name. Give it to the operator's current account with the
+`UPDATE` above (with `login_server_admin_id = <missing_account>` in place of
+`= 0`), or set it to 0 so the operator's next connection with a valid
+account claims it.
+
 ### A second connection under a connected world's name
 
 While a world is connected, a new connection under the same name replaces it
@@ -639,7 +698,7 @@ A standby's copies of the master's worlds are recorded as the master's one
 by one, from a reviewed list, and only once both nodes run this version.
 Once a row is on record as the master's copy, the master's next full sync
 replaces its details and its profile with the master's, so each world on
-the list has to pass four checks first.
+the list has to pass five checks first.
 
 1. **Its profile is the same on both nodes**, or what should stay has been
    copied to the master's site: the same `profile_fingerprint` in list 1 of
@@ -668,14 +727,46 @@ the list has to pass four checks first.
    sorted out by hand. Write the pair down in the review list, the master's
    world id next to the standby's.
 
-Repeat the four checks after any owner is put right, and again after the
-master's first sync once the sync is back on.
+5. **Its operator can still edit it on the master.** The account page edits
+   one profile per world server account (see "World servers and their
+   profiles on more than one node"). Once the world is the master's, its
+   operator edits it on the master only, so on the master, for the world's
+   owner:
+
+   ```sql
+   SELECT sp.id AS profile_id, lws.short_name,
+          CASE
+            WHEN sp.world_server_id IS NULL OR sp.world_server_id = 0 OR lws.id IS NULL THEN 1
+            WHEN o.origin_node_id = 0 THEN 0
+            WHEN o.world_server_id IS NULL
+                 AND (lws.federation_source_node_id IS NULL OR lws.federation_source_node_id = 0) THEN 0
+            ELSE 2
+          END AS rnk
+     FROM server_profiles sp
+     JOIN login_server_admins a ON a.id = sp.login_server_admin_id
+     LEFT JOIN login_world_servers lws ON lws.id = sp.world_server_id
+     LEFT JOIN world_server_origins o ON o.world_server_id = lws.id
+    WHERE a.account_name = '<owner>'
+    ORDER BY rnk, sp.id;
+   ```
+
+   The first row is the profile the account page edits. The world passes
+   only if that first row is its profile. An owner with two or more worlds
+   whose world is not on the first row would lose the only page where they
+   edit it: leave it out, and its record on the standby stays as it is.
+
+Repeat the five checks after any owner is put right, and again after the
+master's first sync once its sync is back on, before the standby's sync is
+turned back on: the master's first sync can attach a waiting profile or
+change a world, and the standby's first sync, about 15 seconds after it
+starts with the secret back, already applies the master's data to every
+world on record as the master's.
 
 Look at every world in list 1 whose origin is 0 or empty although
 it is the master's: a master's world that once failed over to the standby
 got origin 0 from migration 017, including one that is connected to the
 standby right now (`routed_through` empty). Then, on the standby, with the
-ids that passed all four checks and the master's node id (the `id` of the
+ids that passed all five checks and the master's node id (the `id` of the
 master in `federation_nodes` on the standby):
 
 ```sql

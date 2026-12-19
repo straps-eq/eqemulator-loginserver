@@ -1,7 +1,7 @@
 // Peer-side id translation in applyFullDataSync. Run with `npm test`.
 import { test } from "node:test";
 import { strict as assert } from "node:assert";
-import { buildAdminIdMap, remapAdminId, pickServerWinners, serverNameKey, sameAdminHash, pickAdminPrimaries, isForeignOwner, planWsAdminLinks, profileWaitsForOwner, normalizeProfileTags, readNameSet } from "../sync-remap";
+import { buildAdminIdMap, remapAdminId, pickServerWinners, serverNameKey, sameAdminHash, pickAdminPrimaries, isForeignOwner, planWsAdminLinks, profileWaitsForOwner, normalizeProfileTags, readIdSet } from "../sync-remap";
 import { computeStableCollectionHashes } from "../sync-hash";
 
 test("admin ids are translated through the rows applied in the same sync", () => {
@@ -236,14 +236,17 @@ test("normalizeProfileTags stores JSON text once", () => {
   // Written twice by an earlier version: unwrapped once.
   assert.equal(normalizeProfileTags(JSON.stringify('["pvp"]')), '["pvp"]');
   assert.equal(normalizeProfileTags(null), null);
-  assert.equal(normalizeProfileTags(""), null);
-  assert.equal(normalizeProfileTags("not json"), null);
-  assert.equal(normalizeProfileTags("7"), null);
+  // Nothing a sender had is dropped: other JSON values stay as they are,
+  // and text that is not JSON becomes a JSON string.
+  assert.equal(normalizeProfileTags("7"), "7");
+  assert.equal(normalizeProfileTags('"pvp"'), '"pvp"');
+  assert.equal(normalizeProfileTags("not json"), '"not json"');
+  assert.equal(normalizeProfileTags(""), '""');
 });
 
-test("readNameSet reads a remembered list and nothing else", () => {
-  assert.deepEqual(Array.from(readNameSet('["a","b"]')), ["a", "b"]);
-  assert.equal(readNameSet(null).size, 0);
-  assert.equal(readNameSet("{").size, 0);
-  assert.equal(readNameSet('{"a":1}').size, 0);
+test("readIdSet reads a remembered list of row ids and nothing else", () => {
+  assert.deepEqual(Array.from(readIdSet("[3,7]")), [3, 7]);
+  assert.deepEqual(Array.from(readIdSet('[3,"7",0,-1,2.5]')), [3]);
+  assert.equal(readIdSet(null).size, 0);
+  assert.equal(readIdSet("{").size, 0);
 });

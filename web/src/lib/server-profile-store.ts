@@ -14,6 +14,7 @@
  */
 import type { PoolConnection } from "mysql2/promise";
 import { pool } from "@/lib/db";
+import { profileKeptElsewhere } from "@/lib/world-origin";
 
 type Exec = Pick<PoolConnection, "execute">;
 
@@ -75,7 +76,70 @@ export class ProfileHeldByOther extends Error {
  * A profile that names a different world server account is never taken
  * over: that throws ProfileHeldByOther and the caller says so.
  */
-export async function profileRowForAdmin(adminId: number, expected?: number | null): Promise<ProfileRow> {
+/** The profile's world was registered on another node; its profile is edited there. Nothing was changed. */
+export class ProfileKeptElsewhere extends Error {
+  constructor(public world: { shortName: string; originNodeId: number; endpoint: string | null }) {
+    super(`profile of "${world.shortName}" is kept on node ${world.originNodeId}`);
+  }
+}
+
+/** Columns an operator's own edit may set on their profile row. */
+export type OperatorProfileFields = Partial<{
+  description: string | null;
+  website_url: string | null;
+  discord_url: string | null;
+  expansion_era: string | null;
+  banner_image_url: string | null;
+}>;
+const OPERATOR_PROFILE_COLUMNS = ["description", "website_url", "discord_url", "expansion_era", "banner_image_url"] as const;
+
+/**
+ * An operator's edit of their profile, in one transaction: the row is found
+ * (or made) as profileRowForAdmin does, then locked and read again, and
+ * written only while it still belongs to this world server account and
+ * this world, and that world's profile is kept on this node. A sync that
+ * moved the row in between makes this throw ProfileNotAsShown, and nothing
+ * is written; a sync that comes after waits for the lock.
+ */
+export async function writeProfileForAdmin(
+  adminId: number,
+  expected: number | null,
+  fields: OperatorProfileFields
+): Promise<ProfileRow> {
+  return profileRowForAdmin(adminId, expected, async (conn, row) => {
+    const [locked] = await conn.execute(
+      `SELECT login_server_admin_id, world_server_id FROM server_profiles WHERE id = ? FOR UPDATE`,
+      [row.id]
+    ) as unknown as [Array<{ login_server_admin_id: number | null; world_server_id: number | null }>];
+    if (locked.length === 0) throw new ProfileNotAsShown();
+    const holder = Number(locked[0].login_server_admin_id || 0);
+    const world = Number(locked[0].world_server_id || 0) || null;
+    // A row an admin made for the operator's one world has no operator on
+    // it yet; profileRowLocked has just written this account onto it.
+    if (holder !== adminId || world !== row.worldServerId) throw new ProfileNotAsShown();
+    const elsewhere = await profileKeptElsewhere(world, conn);
+    if (elsewhere) throw new ProfileKeptElsewhere(elsewhere);
+    const sets: string[] = [];
+    const values: Array<string | null> = [];
+    for (const col of OPERATOR_PROFILE_COLUMNS) {
+      if (!(col in fields)) continue;
+      sets.push(`${col} = ?`);
+      values.push(fields[col] ?? null);
+    }
+    sets.push("updated_at = NOW()");
+    await conn.execute(
+      `UPDATE server_profiles SET ${sets.join(", ")} WHERE id = ?`,
+      [...values, row.id]
+    );
+  });
+}
+
+export async function profileRowForAdmin(
+  adminId: number,
+  expected?: number | null,
+  /** Run on the same transaction, before it is committed; a throw undoes everything. */
+  write?: (conn: PoolConnection, row: ProfileRow) => Promise<void>
+): Promise<ProfileRow> {
   const conn = await pool.getConnection();
   try {
     await conn.beginTransaction();
@@ -90,6 +154,7 @@ export async function profileRowForAdmin(adminId: number, expected?: number | nu
     }
     const row = await profileRowLocked(conn, adminId);
     if (expected !== undefined && rowNotAsShown(row, expected)) throw new ProfileNotAsShown();
+    if (write) await write(conn, row);
     await conn.commit();
     return row;
   } catch (err) {
@@ -225,6 +290,38 @@ async function profileRowLocked(conn: PoolConnection, adminId: number): Promise<
     if (row) return row;
     throw err;
   }
+}
+
+/**
+ * Parks every profile whose world number names no world row (migration
+ * 019): the number moves to orphaned_world_server_id and the profile waits
+ * for its world. Without this, the next world row that gets that number
+ * would show the profile as its own. Nothing is deleted and no text
+ * changes. Returns the profile ids parked, with their old numbers.
+ */
+export async function parkOrphanedProfiles(exec: Exec = pool): Promise<Array<{ id: number; worldServerId: number }>> {
+  const [rows] = await exec.execute(
+    `SELECT sp.id, sp.world_server_id
+       FROM server_profiles sp
+       LEFT JOIN login_world_servers w ON w.id = sp.world_server_id
+      WHERE sp.world_server_id > 0 AND w.id IS NULL`
+  ) as unknown as [Array<{ id: number; world_server_id: number }>];
+  const parked: Array<{ id: number; worldServerId: number }> = [];
+  for (const r of rows) {
+    const [res] = await exec.execute(
+      `UPDATE server_profiles sp
+         LEFT JOIN login_world_servers w ON w.id = sp.world_server_id
+          SET sp.orphaned_world_server_id = sp.world_server_id, sp.world_server_id = NULL
+        WHERE sp.id = ? AND sp.world_server_id = ? AND w.id IS NULL`,
+      [r.id, r.world_server_id]
+    ) as unknown as [{ affectedRows: number }];
+    if (res.affectedRows > 0) parked.push({ id: Number(r.id), worldServerId: Number(r.world_server_id) });
+  }
+  if (parked.length > 0) {
+    console.warn(`[profiles] ${parked.length} profile(s) named a world that is not here and now wait for their world (old number kept in orphaned_world_server_id): `
+      + parked.slice(0, 20).map((p) => `profile ${p.id} (world ${p.worldServerId})`).join(", "));
+  }
+  return parked;
 }
 
 export interface AttachResult {
