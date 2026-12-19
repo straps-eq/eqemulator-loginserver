@@ -15,6 +15,8 @@ import { pool } from "@/lib/db";
 import { APP_VERSION, normalizeVersion } from "@/lib/version";
 import { reportedProtocol } from "@/lib/managed-passwords";
 import { getSelfNode, getConfigValue, setConfig, auditLog } from "./node";
+import { localCredentialReport } from "./credential-order";
+import { parseCredentialReport } from "./sync-accounts";
 
 export const UPDATER_STATUS_PATH =
   process.env.UPDATER_STATUS_PATH || "/host-state/updater-status.json";
@@ -41,6 +43,8 @@ export interface NodeStatusReport {
   software_version: string;
   federation_protocol: number;
   updater_status: UpdaterStatus | null;
+  /** What this node holds in the way of game login passwords (credential-order.ts). */
+  credentials?: { max_rev: number; held_back: number | null; own_id_max: number } | null;
 }
 
 function str(v: unknown, max = 64): string | null {
@@ -96,12 +100,18 @@ export async function readUpdaterStatus(): Promise<UpdaterStatus | null> {
   }
 }
 
-/** The status block this node sends in its heartbeat. */
-export async function buildLocalStatus(): Promise<NodeStatusReport> {
+/**
+ * The status block this node sends in its heartbeat. `fresh` asks this
+ * node's loginserver now instead of using the answer of the last half
+ * minute: the answer to another node's heartbeat is given that way, because
+ * that node may be about to set a password on the strength of it.
+ */
+export async function buildLocalStatus(options: { fresh?: boolean } = {}): Promise<NodeStatusReport> {
   return {
     software_version: APP_VERSION,
-    federation_protocol: await reportedProtocol(),
+    federation_protocol: await reportedProtocol(options.fresh === true),
     updater_status: await readUpdaterStatus(),
+    credentials: await localCredentialReport(),
   };
 }
 
@@ -136,12 +146,28 @@ function warnMissingColumns() {
  */
 export async function storeNodeStatus(
   nodeId: number,
-  report: { software_version?: unknown; federation_protocol?: unknown; updater_status?: unknown }
+  report: { software_version?: unknown; federation_protocol?: unknown; updater_status?: unknown; credentials?: unknown }
 ): Promise<void> {
   const version = normalizeVersion(str(report.software_version));
   const protoNum = Number(report.federation_protocol);
   const protocol = Number.isInteger(protoNum) && protoNum > 0 && protoNum < 1000 ? protoNum : null;
   const updater = sanitizeUpdaterStatus(report.updater_status);
+
+  // What the node says about its game login passwords, in a statement of its
+  // own: a database without these columns (migration 017 not applied yet)
+  // must not stop the rest of the report from being stored. A node that
+  // sends none (an older version) has its last numbers cleared.
+  const credentials = parseCredentialReport(report.credentials);
+  try {
+    await pool.execute(
+      `UPDATE federation_nodes
+          SET credential_max_rev = ?, credentials_held_back = ?, own_login_id_max = ?
+        WHERE id = ?`,
+      [credentials?.maxRev ?? null, credentials?.heldBack ?? null, credentials?.ownIdMax ?? null, nodeId]
+    );
+  } catch (err) {
+    if (!isUnknownColumn(err)) throw err;
+  }
 
   if (!statusColumnsMissing()) {
     try {

@@ -17,11 +17,8 @@
  */
 import type { PoolConnection } from "mysql2/promise";
 import { pool } from "@/lib/db";
+import { isDuplicateEntry } from "@/lib/db-errors";
 
-function isDuplicate(err: unknown): boolean {
-  const e = err as { code?: string; cause?: { code?: string } } | null;
-  return e?.code === "ER_DUP_ENTRY" || e?.cause?.code === "ER_DUP_ENTRY";
-}
 
 /** Runs `work` in a transaction holding the lock on the account's row. Null when there is no such account. */
 async function withAccountLocked<T>(accountId: number, work: (conn: PoolConnection) => Promise<T>): Promise<T | null> {
@@ -77,7 +74,7 @@ export async function attachProviderIdentity(input: {
     return result ?? "no_account";
   } catch (err) {
     // The identity was connected by another request a moment ago.
-    if (isDuplicate(err)) return "linked_elsewhere";
+    if (isDuplicateEntry(err)) return "linked_elsewhere";
     throw err;
   }
 }
@@ -97,4 +94,33 @@ export async function detachProvider(accountId: number, provider: string): Promi
     return "removed";
   });
   return result ?? "no_account";
+}
+
+export type AdminRemoveResult =
+  | { result: "removed"; provider: string; identitiesLeft: number }
+  | { result: "not_linked" | "no_account" };
+
+/**
+ * An admin takes one identity off an account, from Admin > Accounts.
+ *
+ * It waits for the same lock as the player's own connect and disconnect, so
+ * it cannot fall between a player's "another provider stays" check and the
+ * removal that follows it. The player's rule itself does not bind an admin:
+ * cutting off an identity that should never have been on the account is
+ * what this is for, and that may be the only one. The answer says how many
+ * identities the account has left, so the admin sees it when that is none.
+ */
+export async function removeIdentityAsAdmin(accountId: number, linkId: number): Promise<AdminRemoveResult> {
+  const result = await withAccountLocked<AdminRemoveResult>(accountId, async (conn) => {
+    const [rows] = await conn.execute(
+      `SELECT id, provider FROM platform_oauth_links WHERE platform_account_id = ?`, [accountId]
+    ) as unknown as [Array<{ id: number; provider: string }>];
+    const target = rows.find((r) => Number(r.id) === linkId);
+    if (!target) return { result: "not_linked" };
+    await conn.execute(
+      `DELETE FROM platform_oauth_links WHERE id = ? AND platform_account_id = ?`, [linkId, accountId]
+    );
+    return { result: "removed", provider: target.provider, identitiesLeft: rows.length - 1 };
+  });
+  return result ?? { result: "no_account" };
 }

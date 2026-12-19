@@ -90,8 +90,16 @@ async function handleHeartbeat(req: NextRequest) {
       latest_seq: latestSeq,
       latest_config_version: maxConfigVersion,
       software_version: APP_VERSION,
-      federation_protocol: (await status.buildLocalStatus()).federation_protocol,
-      updater_status: await status.readUpdaterStatus(),
+      // Asked of this node's loginserver for this answer: the node that
+      // sent the heartbeat may be about to set a password on it.
+      ...(await (async () => {
+        const local = await status.buildLocalStatus({ fresh: true });
+        return {
+          federation_protocol: local.federation_protocol,
+          updater_status: local.updater_status,
+          credentials: local.credentials ?? null,
+        };
+      })()),
       ...desired,
       timestamp: Date.now(),
       active_peers: peerList,
@@ -313,11 +321,16 @@ async function handlePasswordSync(req: NextRequest) {
 
   const { pool } = await import("@/lib/db");
   const { auditLog } = await import("@/lib/federation/node");
-  const { parsePasswordUpdate } = await import("@/lib/federation/sync-accounts");
+  const { acceptsGameLogins, parsePasswordUpdate } = await import("@/lib/federation/sync-accounts");
   const { DISABLED_PASSWORD } = await import("@/lib/game-login");
-  // Passwords have one owner, the master (lib/federation/sync-accounts.ts):
-  // only it sends them, and it takes them from no one.
-  const senderIsMaster = auth.node.isMaster === 1 && !self.isMaster;
+  // Passwords have one owner, the master: only it sends them, and it takes
+  // them from no one. The same question every sync path asks
+  // (acceptsGameLogins in lib/federation/sync-accounts.ts).
+  const senderIsMaster = acceptsGameLogins({
+    selfIsMaster: self.isMaster,
+    senderIsMaster: auth.node.isMaster === 1,
+    senderTier: auth.node.nodeTier,
+  });
   let applied = 0;
   let rejectedInvalid = 0;
   let rejectedWeak = 0;
@@ -344,8 +357,11 @@ async function handlePasswordSync(req: NextRequest) {
     // push that was on its way when it was disabled must not bring it back.
     // And the push has to be newer than what this node holds: the master
     // numbers its password changes (credential_rev), so one that arrives
-    // after a later one changes nothing. A master too old to number them
-    // sends none and is taken as before.
+    // after a later one changes nothing. A push with no number comes from a
+    // master too old to count. It is taken only for a login held here
+    // without a number and not set on the website, the only kind such a
+    // master knows; it can never replace a numbered password
+    // (revAllows in lib/federation/sync-accounts.ts is this rule).
     let affected = 0;
     if (senderIsMaster) {
       const [res] = await pool.execute(
@@ -353,11 +369,12 @@ async function handlePasswordSync(req: NextRequest) {
             SET account_password = ?, password_managed = IF(? = 1, 1, password_managed),
                 credential_rev = COALESCE(?, credential_rev)
           WHERE id = ? AND account_name = ? AND source_loginserver = ? AND account_password <> ?
-            AND (? IS NULL OR credential_rev < ?)`,
+            AND ((? IS NOT NULL AND credential_rev < ?)
+              OR (? IS NULL AND credential_rev = 0 AND password_managed = 0))`,
         [
           update.passwordHash, update.managed ? 1 : 0, update.rev,
           update.rowId, update.accountName, update.source, DISABLED_PASSWORD,
-          update.rev, update.rev,
+          update.rev, update.rev, update.rev,
         ]
       ) as unknown as [{ affectedRows: number }];
       affected = res.affectedRows;
@@ -567,12 +584,33 @@ async function handleSyncData(req: NextRequest) {
   // servers, profiles and live status (see lib/federation/sync-export.ts).
   // Hashes are computed over what this node is actually sent.
   const { computeStableHash, computeVolatileHash } = await import("@/lib/federation/sync-hash");
-  const { collectionsForTier, mayReceiveFullSync } = await import("@/lib/federation/sync-export");
+  // Game logins (rows, password hashes and their links) go out from the
+  // master only, and only to an official node that has reported, in the last
+  // few minutes, a version that keeps the rules they come with. An older
+  // node would update them by id alone, and an older master would take them
+  // from a standby by its old rules (mayReceiveGameLogins in sync-export.ts).
+  const { collectionsForTier, mayReceiveGameLogins } = await import("@/lib/federation/sync-export");
+  let givesGameLogins = false;
+  try {
+    const { pool } = await import("@/lib/db");
+    const [capRows] = await pool.execute(
+      `SELECT federation_protocol, TIMESTAMPDIFF(SECOND, last_status_at, NOW()) AS age FROM federation_nodes WHERE id = ? LIMIT 1`,
+      [auth.node.id]
+    ) as unknown as [Array<{ federation_protocol: number | null; age: number | null }>];
+    givesGameLogins = capRows.length > 0 && mayReceiveGameLogins(self.isMaster, {
+      nodeTier: auth.node.nodeTier,
+      federationProtocol: capRows[0].federation_protocol === null ? null : Number(capRows[0].federation_protocol),
+      reportedSecondsAgo: capRows[0].age === null ? null : Number(capRows[0].age),
+    });
+  } catch (err) {
+    // The status columns cannot be read: nothing is known about the node, so it gets no game logins.
+    console.error(`[sync_data] reading what ${auth.node.name} last reported failed, no game logins sent:`, err);
+  }
   const collections = collectionsForTier(auth.node.nodeTier, {
     accounts, servers, admins, profiles,
     platform_accounts: platAccounts, oauth_links: oauthLinks, login_links: loginLinks,
     ws_admin_links: wsAdminLinks, platform_admins: platAdmins,
-  } as Record<string, Array<Record<string, unknown>>>);
+  } as Record<string, Array<Record<string, unknown>>>, givesGameLogins);
   const stableHash = computeStableHash(collections);
   const volatileHash = computeVolatileHash(collections);
   const hourBucket = Math.floor(Date.now() / 3_600_000);
@@ -618,7 +656,8 @@ async function handleSyncData(req: NextRequest) {
     // The collections that are this node's whole list, not a part of it. A
     // standby removes a link the master no longer has only when the master
     // says so here; an empty or missing list alone never removes anything.
-    complete: mayReceiveFullSync(auth.node.nodeTier) ? ["login_links"] : [],
+    // Said only when the links were really sent.
+    complete: givesGameLogins ? ["login_links"] : [],
     live_servers: liveServers,
     timestamp: Date.now(),
   });

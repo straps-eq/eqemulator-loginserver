@@ -326,7 +326,7 @@ docker compose build loginserver
 The Dockerfile:
 1. Clones `straps-eq/EQEmu` branch `federation-tob` at the commit pinned by `EQEMU_REF`
 2. Applies the `login_world_servers_repository.h` patch (adds `federation_source_node_id` column)
-3. Patches `world_server.cpp` to persist `login_server_admin_id` on world server registration
+3. Patches `world_server.cpp` to store `login_server_admin_id` when a world server registers for the first time. A world that connects again keeps its owner (`loginserver/patches/world_owner.py`, and "Who owns a world" in [docs/game-logins.md](docs/game-logins.md))
 4. Builds only the loginserver binary (`-DEQEMU_BUILD_LOGIN=ON`)
 5. Produces a minimal runtime image with the binary and opcode config files
 
@@ -354,4 +354,4 @@ All changes are in the `loginserver/` directory:
 | File | Patch |
 |------|-------|
 | `login_world_servers_repository.h` | Adds `federation_source_node_id` column to the ORM |
-| `world_server.cpp` | Persists `login_server_admin_id` from world server registration packet |
+| `world_server.cpp` | Stores `login_server_admin_id` from the registration packet of a new world. A reconnect updates the last connection time and address only; an owner on record is never cleared or replaced (`world_owner.py`) |

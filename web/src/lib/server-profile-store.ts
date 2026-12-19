@@ -30,7 +30,8 @@ export async function ownWorldIdsForAdmin(adminId: number, exec: Exec = pool): P
   const [rows] = await exec.execute(
     // A row that is connected here (or nowhere) and has no origin on record
     // yet was registered here a moment ago: the sync records it within a
-    // minute, and a copy always has its origin written before it turns local.
+    // minute. A row routed through another node with no origin on record is
+    // nobody's as far as this goes (world-origin.ts).
     `SELECT lws.id
        FROM login_world_servers lws
        LEFT JOIN world_server_origins o ON o.world_server_id = lws.id
@@ -68,9 +69,31 @@ export class ProfileHeldByOther extends Error {
  * over: that throws ProfileHeldByOther and the caller says so.
  */
 export async function profileRowForAdmin(adminId: number): Promise<ProfileRow> {
+  const conn = await pool.getConnection();
+  try {
+    await conn.beginTransaction();
+    // One at a time per world server account. Two saves arriving together
+    // would each find no profile and each make one, and an account with two
+    // waiting profiles is one the sync can no longer attach by itself.
+    await conn.execute(`SELECT id FROM login_server_admins WHERE id = ? FOR UPDATE`, [adminId]);
+    const row = await profileRowLocked(conn, adminId);
+    await conn.commit();
+    return row;
+  } catch (err) {
+    try {
+      await conn.rollback();
+    } catch {}
+    throw err;
+  } finally {
+    conn.release();
+  }
+}
+
+/** The work of profileRowForAdmin, on the connection that holds the account's lock. */
+async function profileRowLocked(conn: PoolConnection, adminId: number): Promise<ProfileRow> {
   const find = async (): Promise<ProfileRow | null> => {
     // The attached row first: a second row left waiting must not catch the edits.
-    const [rows] = await pool.execute(
+    const [rows] = await conn.execute(
       `SELECT id, world_server_id FROM server_profiles
         WHERE login_server_admin_id = ?
         ORDER BY (world_server_id IS NULL OR world_server_id = 0), id
@@ -86,16 +109,16 @@ export async function profileRowForAdmin(adminId: number): Promise<ProfileRow> {
     if (own.worldServerId !== null) return own;
     // Their profile is still waiting. If their world has connected since,
     // and it is certain which one it is for, it is attached now.
-    const { attached } = await attachWaitingProfiles(pool, adminId);
+    const { attached } = await attachWaitingProfiles(conn, adminId);
     return attached > 0 ? (await find()) ?? own : own;
   }
 
   // One world of their own, and only one: with two there is no telling which
   // of them the profile is for.
-  const worlds = await ownWorldIdsForAdmin(adminId);
+  const worlds = await ownWorldIdsForAdmin(adminId, conn);
   const worldServerId = worlds.length === 1 ? worlds[0] : null;
   if (worldServerId !== null) {
-    const [existing] = await pool.execute(
+    const [existing] = await conn.execute(
       `SELECT id, login_server_admin_id FROM server_profiles WHERE world_server_id = ? LIMIT 1`,
       [worldServerId]
     ) as unknown as [Array<{ id: number; login_server_admin_id: number | null }>];
@@ -104,7 +127,7 @@ export async function profileRowForAdmin(adminId: number): Promise<ProfileRow> {
       if (holder > 0 && holder !== adminId) throw new ProfileHeldByOther(worldServerId, holder);
       // Nobody is named on it. The statement repeats that, so a profile that
       // got an operator a moment ago is not taken from them.
-      await pool.execute(
+      await conn.execute(
         `UPDATE server_profiles SET login_server_admin_id = ?, updated_at = NOW()
           WHERE id = ? AND world_server_id = ? AND (login_server_admin_id IS NULL OR login_server_admin_id = 0)`,
         [adminId, existing[0].id, worldServerId]
@@ -116,7 +139,7 @@ export async function profileRowForAdmin(adminId: number): Promise<ProfileRow> {
   }
 
   try {
-    const [res] = await pool.execute(
+    const [res] = await conn.execute(
       `INSERT INTO server_profiles (world_server_id, login_server_admin_id, created_at, updated_at) VALUES (?, ?, NOW(), NOW())`,
       [worldServerId, adminId]
     ) as unknown as [{ insertId: number }];

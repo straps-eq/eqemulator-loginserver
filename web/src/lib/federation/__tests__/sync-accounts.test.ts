@@ -6,13 +6,19 @@ import {
   accountApplyMode,
   accountKey,
   managedFlag,
+  MAX_REV,
   normalizeSource,
+  parseCredentialReport,
   parsePasswordUpdate,
   parseRev,
   parseSyncedAccount,
+  passwordOrderOf,
   planAccountWrite,
   planLinkApply,
+  readRev,
+  recoveryFloor,
   removableLinkIds,
+  removableLinks,
   revAllows,
 } from "../sync-accounts";
 
@@ -39,19 +45,95 @@ test("a password's number is a whole number from 0 up, or not there", () => {
   }
 });
 
+const held = (rev: number, managed = false, disabled = false) => ({ rev, managed, disabled });
+
 test("an older password never replaces a newer one", () => {
   // The master's full copy: taken unless this node already holds a newer one.
-  assert.equal(revAllows("sync", 5, 4), true);
-  assert.equal(revAllows("sync", 5, 5), true);
-  assert.equal(revAllows("sync", 4, 5), false);
+  assert.equal(revAllows("sync", 5, held(4)), true);
+  assert.equal(revAllows("sync", 5, held(5)), true);
+  assert.equal(revAllows("sync", 4, held(5)), false);
+  // The master's copy also says a login is switched on again.
+  assert.equal(revAllows("sync", 6, held(5, true, true)), true);
   // A push: only when it is newer, so the same push twice changes nothing
   // and two pushes in the wrong order end on the later one.
-  assert.equal(revAllows("push", 6, 5), true);
-  assert.equal(revAllows("push", 5, 5), false);
-  assert.equal(revAllows("push", 4, 5), false);
-  // A master too old to number its changes is taken as before.
-  assert.equal(revAllows("sync", null, 9), true);
-  assert.equal(revAllows("push", null, 9), true);
+  assert.equal(revAllows("push", 6, held(5)), true);
+  assert.equal(revAllows("push", 5, held(5)), false);
+  assert.equal(revAllows("push", 4, held(5)), false);
+  // A push never lands on a login that is switched off.
+  assert.equal(revAllows("push", 9, held(5, false, true)), false);
+});
+
+test("a password with no number is taken only for a login that has none either", () => {
+  for (const kind of ["sync", "push"] as const) {
+    // What a master too old to count knows about: never numbered, not set on
+    // the website, switched on.
+    assert.equal(revAllows(kind, null, held(0)), true);
+    // A numbered password is never replaced by one without a number.
+    assert.equal(revAllows(kind, null, held(1)), false);
+    assert.equal(revAllows(kind, null, held(9)), false);
+    // Nor one set on the website, nor a login that is switched off.
+    assert.equal(revAllows(kind, null, held(0, true)), false);
+    assert.equal(revAllows(kind, null, held(0, false, true)), false);
+    assert.equal(revAllows(kind, null, held(0, true, true)), false);
+  }
+});
+
+test("a number that is there but unusable is not the same as no number", () => {
+  assert.deepEqual(readRev(undefined), { state: "absent" });
+  assert.deepEqual(readRev(null), { state: "absent" });
+  assert.deepEqual(readRev(0), { state: "numbered", rev: 0 });
+  assert.deepEqual(readRev(12), { state: "numbered", rev: 12 });
+  assert.deepEqual(readRev(MAX_REV), { state: "numbered", rev: MAX_REV });
+  for (const bad of [-1, 1.5, NaN, MAX_REV + 1, "7", "", [7], {}, true, false]) {
+    assert.deepEqual(readRev(bad), { state: "invalid" }, `value ${JSON.stringify(bad)}`);
+  }
+});
+
+test("a node's report on its passwords is read strictly", () => {
+  assert.deepEqual(parseCredentialReport({ max_rev: 7, held_back: 0, own_id_max: 100000004 }), { maxRev: 7, heldBack: 0, ownIdMax: 100000004 });
+  // The count of logins kept back and the id mark may be missing.
+  assert.deepEqual(parseCredentialReport({ max_rev: 0 }), { maxRev: 0, heldBack: null, ownIdMax: null });
+  assert.deepEqual(parseCredentialReport({ max_rev: 3, held_back: -1, own_id_max: "9" }), { maxRev: 3, heldBack: null, ownIdMax: null });
+  for (const bad of [null, undefined, 7, "x", [], {}, { max_rev: "7" }, { max_rev: -1 }, { max_rev: 1.5 }, { max_rev: MAX_REV + 1 }]) {
+    assert.equal(parseCredentialReport(bad), null);
+  }
+});
+
+test("after a restore the master's new number is above every number a node holds", () => {
+  const now = 1_800_000_000;
+  // Nobody ahead: the time decides, and it is above the master's own counter.
+  assert.deepEqual(recoveryFloor({ ownMaxRev: 41, nowSeconds: now, peers: [{ name: "node2", maxRev: 57 }] }), { floor: now, ignored: [] });
+  // A standby that is ahead of the clock (it was put in front before).
+  assert.deepEqual(
+    recoveryFloor({ ownMaxRev: 41, nowSeconds: now, peers: [{ name: "node2", maxRev: now + 500 }, { name: "node3", maxRev: 3 }] }),
+    { floor: now + 501, ignored: [] }
+  );
+  // The master's own counter is ahead of the clock.
+  assert.deepEqual(recoveryFloor({ ownMaxRev: now + 9, nowSeconds: now, peers: [] }), { floor: now + 10, ignored: [] });
+  // A node that never reported takes no part.
+  assert.deepEqual(recoveryFloor({ ownMaxRev: 1, nowSeconds: now, peers: [{ name: "quiet", maxRev: null }] }), { floor: now, ignored: [] });
+  // A report that cannot be real does not use the numbers up, and is named.
+  assert.deepEqual(
+    recoveryFloor({ ownMaxRev: 1, nowSeconds: now, peers: [{ name: "odd", maxRev: MAX_REV }, { name: "node2", maxRev: now + 2 }] }),
+    { floor: now + 3, ignored: ["odd"] }
+  );
+  assert.deepEqual(recoveryFloor({ ownMaxRev: 1, nowSeconds: now, peers: [{ name: "odd", maxRev: -4 }] }), { floor: now, ignored: ["odd"] });
+});
+
+test("a standby is in step, ahead, or not known", () => {
+  const fresh = { reportedSecondsAgo: 20 };
+  assert.equal(passwordOrderOf(50, { maxRev: 50, heldBack: 0, ...fresh }), "in_step");
+  assert.equal(passwordOrderOf(50, { maxRev: 12, heldBack: null, ...fresh }), "in_step");
+  // It kept logins back at its last sync, or holds a number the master never gave out.
+  assert.equal(passwordOrderOf(50, { maxRev: 50, heldBack: 3, ...fresh }), "ahead");
+  assert.equal(passwordOrderOf(50, { maxRev: 51, heldBack: 0, ...fresh }), "ahead");
+  // No report, or an old one, says nothing.
+  assert.equal(passwordOrderOf(50, { maxRev: null, heldBack: null, ...fresh }), "unknown");
+  assert.equal(passwordOrderOf(50, { maxRev: 50, heldBack: 0, reportedSecondsAgo: null }), "unknown");
+  assert.equal(passwordOrderOf(50, { maxRev: 50, heldBack: 0, reportedSecondsAgo: 181 }), "unknown");
+  assert.equal(passwordOrderOf(50, { maxRev: 50, heldBack: 0, reportedSecondsAgo: 180 }), "in_step");
+  assert.equal(passwordOrderOf(50, { maxRev: 50, heldBack: 0, reportedSecondsAgo: -300 }), "unknown");
+  assert.equal(passwordOrderOf(50, { maxRev: 99, heldBack: 5, reportedSecondsAgo: 600 }), "unknown");
 });
 
 test("a standby takes the master's copy, with the flag when it sends one", () => {
@@ -247,6 +329,31 @@ test("links the master no longer has are removed only from the ones it sent, wit
   // An empty list from the master is refused once it would remove more than that.
   assert.equal(removableLinkIds([], many).refused, true);
   assert.deepEqual(removableLinkIds([], [1, 2, 3]), { ids: [1, 2, 3], refused: false });
+});
+
+test("a link the master replaced stays until the master's new link is stored here", () => {
+  const received = [
+    { id: 1, loginAccountId: 501 },
+    { id: 2, loginAccountId: 502 },
+    { id: 7, loginAccountId: 503 },
+  ];
+  // The master replaced link 7 by link 90 for login 503, and 90 could not be
+  // written in this pass: 7 stays.
+  assert.deepEqual(removableLinks([1, 2, 90], received, new Set([503])), { ids: [], waiting: 1, refused: false });
+  // Once 90 is stored, nothing is waiting and 7 goes.
+  assert.deepEqual(removableLinks([1, 2, 90], received, new Set()), { ids: [7], waiting: 0, refused: false });
+  // A login that waits does not protect another login's link.
+  assert.deepEqual(removableLinks([1, 90], received, new Set([503])), { ids: [2], waiting: 1, refused: false });
+  // A link that is still on the master's list is never a candidate, waiting or not.
+  assert.deepEqual(removableLinks([1, 2, 7], received, new Set([501, 503])), { ids: [], waiting: 0, refused: false });
+  // The limit counts what would really go.
+  const many = Array.from({ length: 40 }, (_, k) => ({ id: k + 1, loginAccountId: 1000 + k }));
+  assert.equal(removableLinks([], many, new Set()).refused, true);
+  const waitingFor = new Set(many.slice(0, 20).map((r) => r.loginAccountId));
+  const part = removableLinks([], many, waitingFor);
+  assert.equal(part.ids.length, 20);
+  assert.equal(part.waiting, 20);
+  assert.equal(part.refused, false);
 });
 
 test("a password update is taken only in its exact shape", () => {

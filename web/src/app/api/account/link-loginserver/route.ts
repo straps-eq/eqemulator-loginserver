@@ -9,6 +9,7 @@ import { validateCredentials, validateExternalCredentials } from "@/lib/loginser
 import { rateLimit } from "@/lib/rate-limit";
 import { DISABLED_PASSWORD, UPSTREAM_SOURCE, mayAskUpstream } from "@/lib/game-login";
 import { isPrimaryNode, linkProvenLogin } from "@/lib/game-login-store";
+import { isDuplicateEntry } from "@/lib/db-errors";
 
 /**
  * Links a game login the player already uses to their website account. The
@@ -131,8 +132,7 @@ export async function POST(request: NextRequest) {
             });
             matched = { id: upstreamId, accountName: username, sourceLoginserver: UPSTREAM_SOURCE, accountPassword: hash };
           } catch (insertErr: unknown) {
-            const msg = insertErr instanceof Error ? insertErr.message : "";
-            if (!msg.includes("Duplicate")) throw insertErr;
+            if (!isDuplicateEntry(insertErr)) throw insertErr;
             // The row appeared while this request was under way (the login
             // server or the sync saved it), or the id is held by a different
             // login. The first is safe to try again, when the row is read

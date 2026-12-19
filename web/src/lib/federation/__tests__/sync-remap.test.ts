@@ -1,7 +1,7 @@
 // Peer-side id translation in applyFullDataSync. Run with `npm test`.
 import { test } from "node:test";
 import { strict as assert } from "node:assert";
-import { buildAdminIdMap, remapAdminId, pickServerWinners, isForeignOwner } from "../sync-remap";
+import { buildAdminIdMap, remapAdminId, pickServerWinners, isForeignOwner, planWsAdminLinks } from "../sync-remap";
 import { computeStableCollectionHashes } from "../sync-hash";
 
 test("admin ids are translated through the rows applied in the same sync", () => {
@@ -54,4 +54,93 @@ test("per-collection hashes point at the collection that changed", () => {
   const b = computeStableCollectionHashes({ servers: [{ id: 2, short_name: "x" }], accounts: [{ id: 1, last_login_date: "b" }] });
   const changed = Object.keys(a).filter((k) => a[k] !== b[k]);
   assert.deepEqual(changed, ["servers"]);
+});
+
+// World server account links: decided as a whole before anything is written.
+const ids = (plan: ReturnType<typeof planWsAdminLinks>) => ({
+  apply: plan.apply.map((a) => a.id).sort((x, y) => x - y),
+  skipped: plan.skipped.map((s) => s.id).sort((x, y) => x - y),
+});
+
+test("links this node does not have yet, or already has, are simply applied", () => {
+  const plan = planWsAdminLinks(
+    [{ id: 1, owner: 10, adminId: 100 }, { id: 2, owner: 11, adminId: 101 }],
+    [{ id: 1, owner: 10, adminId: 100 }]
+  );
+  assert.deepEqual(ids(plan), { apply: [1, 2], skipped: [] });
+  assert.deepEqual(plan.apply.find((a) => a.id === 1), { id: 1, owner: 10, adminId: 100, currentAdminId: 100, displaces: false });
+  assert.deepEqual(plan.apply.find((a) => a.id === 2), { id: 2, owner: 11, adminId: 101, currentAdminId: null, displaces: false });
+});
+
+test("two links that swap their accounts are applied together", () => {
+  const plan = planWsAdminLinks(
+    [{ id: 1, owner: 10, adminId: 101 }, { id: 2, owner: 11, adminId: 100 }],
+    [{ id: 1, owner: 10, adminId: 100 }, { id: 2, owner: 11, adminId: 101 }]
+  );
+  assert.deepEqual(ids(plan), { apply: [1, 2], skipped: [] });
+  assert.deepEqual(plan.apply.map((a) => a.currentAdminId), [100, 101]);
+});
+
+test("a link is left out when its account is held by a row that stays", () => {
+  // Row 7 is this node's own and the master knows nothing of it.
+  const plan = planWsAdminLinks(
+    [{ id: 1, owner: 10, adminId: 100 }, { id: 2, owner: 11, adminId: 101 }],
+    [{ id: 7, owner: 55, adminId: 100 }]
+  );
+  assert.deepEqual(ids(plan), { apply: [2], skipped: [1] });
+  assert.match(plan.skipped[0].reason, /world server account 100 is linked here by row 7 \(website account 55\)/);
+});
+
+test("leaving one link out leaves out the links that needed it to move", () => {
+  // The master moved 1 to account 101 and 2 to account 102, but 102 is held
+  // by a local row that stays. So 2 cannot move, so 101 is not free, so 1
+  // cannot move either: nothing is applied and nothing is left half way.
+  const plan = planWsAdminLinks(
+    [{ id: 1, owner: 10, adminId: 101 }, { id: 2, owner: 11, adminId: 102 }],
+    [{ id: 1, owner: 10, adminId: 100 }, { id: 2, owner: 11, adminId: 101 }, { id: 9, owner: 77, adminId: 102 }]
+  );
+  assert.deepEqual(ids(plan), { apply: [], skipped: [1, 2] });
+});
+
+test("a row that only gets a new id keeps its account", () => {
+  // Local row 1 belongs to another website account than the master's link 1:
+  // it moves to a new id and keeps account 100, so the master's link 2,
+  // which wants 100, is left out. Link 1 itself is written over the freed id.
+  const plan = planWsAdminLinks(
+    [{ id: 1, owner: 10, adminId: 105 }, { id: 2, owner: 11, adminId: 100 }],
+    [{ id: 1, owner: 99, adminId: 100, displaced: true }]
+  );
+  assert.deepEqual(ids(plan), { apply: [1], skipped: [2] });
+  assert.deepEqual(plan.apply[0], { id: 1, owner: 10, adminId: 105, currentAdminId: null, displaces: true });
+});
+
+test("a displaced row that holds the very account its id is wanted for blocks that link", () => {
+  const plan = planWsAdminLinks(
+    [{ id: 1, owner: 10, adminId: 100 }],
+    [{ id: 1, owner: 99, adminId: 100, displaced: true }]
+  );
+  assert.deepEqual(ids(plan), { apply: [], skipped: [1] });
+});
+
+test("the master's list is taken once per link and once per account", () => {
+  const plan = planWsAdminLinks(
+    [
+      { id: 1, owner: 10, adminId: 100 },
+      { id: 1, owner: 10, adminId: 300 }, // the same link twice: the first stands
+      { id: 2, owner: 11, adminId: 100 }, // a second link to the same account
+      { id: 0, owner: 12, adminId: 102 }, // not a row id
+      { id: 4, owner: 13, adminId: NaN },
+    ],
+    []
+  );
+  assert.deepEqual(ids(plan), { apply: [1], skipped: [2] });
+  assert.equal(plan.apply[0].adminId, 100);
+});
+
+test("a plan is the same whatever order the master's links arrive in", () => {
+  const wanted = [{ id: 1, owner: 10, adminId: 101 }, { id: 2, owner: 11, adminId: 102 }, { id: 3, owner: 12, adminId: 100 }];
+  const local = [{ id: 1, owner: 10, adminId: 100 }, { id: 2, owner: 11, adminId: 101 }, { id: 3, owner: 12, adminId: 102 }];
+  // A rotation of three: all move, in any order.
+  assert.deepEqual(ids(planWsAdminLinks(wanted, local)), { apply: [1, 2, 3], skipped: [] });
+  assert.deepEqual(ids(planWsAdminLinks([...wanted].reverse(), local)), { apply: [1, 2, 3], skipped: [] });
 });

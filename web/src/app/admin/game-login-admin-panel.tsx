@@ -25,6 +25,10 @@ interface PanelData {
   settings: Settings;
   upstreamLogin: "on" | "off";
   sitePasswords?: { ready: boolean; waitingOn: string[]; notHeardFrom?: string[] };
+  passwordOrder?: {
+    ownMaxRev: number;
+    nodes: Array<{ name: string; order: "in_step" | "ahead" | "unknown"; heldBack: number | null }>;
+  };
   isPrimaryNode: boolean;
   maxLimit: number;
   accountsWithAccess: number;
@@ -60,6 +64,7 @@ export function GameLoginAdminPanel() {
   const [maxUses, setMaxUses] = useState("1");
   const [expiresInDays, setExpiresInDays] = useState("30");
   const [confirmUpstream, setConfirmUpstream] = useState(false);
+  const [confirmRecover, setConfirmRecover] = useState(false);
 
   const load = useCallback(async () => {
     try {
@@ -270,6 +275,72 @@ export function GameLoginAdminPanel() {
           Takes effect within 15 seconds, with no restart. Standby nodes follow the main node within a minute.
         </p>
       </div>
+
+      {/* Passwords on the standby nodes */}
+      {data.isPrimaryNode && data.passwordOrder && data.passwordOrder.nodes.length > 0 && (
+        <div className="border-t border-frost-400/8 pt-5 space-y-3">
+          <h3 className="font-display text-xs font-semibold uppercase tracking-wider text-parchment-200">
+            Game passwords on the standby nodes
+          </h3>
+          <ul className="text-sm text-parchment-300 space-y-1">
+            {data.passwordOrder.nodes.map((n) => (
+              <li key={n.name}>
+                {n.name}:{" "}
+                {n.order === "in_step" && <span className="text-emerald-400">in step with this node</span>}
+                {n.order === "ahead" && (
+                  <span className="text-amber-300">
+                    holds newer passwords than this node
+                    {n.heldBack ? ` (${n.heldBack} kept back at its last sync)` : ""}
+                  </span>
+                )}
+                {n.order === "unknown" && <span>no report in the last few minutes</span>}
+              </li>
+            ))}
+          </ul>
+          {data.passwordOrder.nodes.some((n) => n.order === "ahead") && (
+            <p className="text-sm text-amber-300" role="status">
+              A standby is never ahead of this node unless this node&apos;s database was restored from a backup.
+              Until that is put right here, the standby keeps its newer passwords and does not take this node&apos;s.
+            </p>
+          )}
+          <p className="text-xs text-parchment-400">
+            Only after restoring this node&apos;s database from a backup: this makes the game logins and passwords
+            of this node the current ones on every node. A password set after the backup was taken is gone; that
+            player sets a new one on their account page. Nothing is deleted on any node.
+          </p>
+          {!confirmRecover && (
+            <button type="button" disabled={busy} onClick={() => setConfirmRecover(true)} className={buttonClass}>
+              This node was restored from a backup
+            </button>
+          )}
+          {confirmRecover && (
+            <div className="flex flex-wrap items-center gap-3">
+              <span className="text-sm text-parchment-200">
+                Make this node&apos;s game passwords the current ones on every node?
+              </span>
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => {
+                  setConfirmRecover(false);
+                  act({ action: "recover_passwords", confirm: true });
+                }}
+                className={buttonClass}
+              >
+                Yes, do it
+              </button>
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => setConfirmRecover(false)}
+                className="text-xs text-parchment-300 hover:text-parchment-200 transition-colors"
+              >
+                Cancel
+              </button>
+            </div>
+          )}
+        </div>
+      )}
 
       {/* New invite */}
       <form

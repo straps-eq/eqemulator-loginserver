@@ -1,5 +1,5 @@
--- Additions on top of 016: three nullable or defaulted columns, one new
--- table, one grant, and one column that may now be empty. No value in any
+-- Additions on top of 016: six nullable or defaulted columns, one new
+-- table, two grants, and one column that may now be empty. No value in any
 -- existing row is changed and nothing is deleted.
 -- verify: SELECT COUNT(*)=1 FROM information_schema.COLUMNS WHERE table_schema=DATABASE() AND table_name='account_login_links' AND column_name='proven_at'
 -- verify: SELECT COUNT(*)>0 FROM information_schema.TABLE_PRIVILEGES WHERE table_schema=DATABASE() AND table_name='platform_config' AND grantee LIKE '%eqemu_ls%' AND privilege_type='SELECT'
@@ -8,6 +8,7 @@
 -- verify: SELECT COUNT(*)=1 FROM information_schema.COLUMNS WHERE table_schema=DATABASE() AND table_name='account_login_links' AND column_name='received_from_node_id'
 -- verify: SELECT COUNT(*)=1 FROM information_schema.TABLES WHERE table_schema=DATABASE() AND table_name='world_server_origins'
 -- verify: SELECT COUNT(*)>0 FROM information_schema.TABLE_PRIVILEGES WHERE table_schema=DATABASE() AND table_name='world_server_origins' AND grantee LIKE '%eqemu_web%' AND privilege_type='INSERT'
+-- verify: SELECT COUNT(*)=3 FROM information_schema.COLUMNS WHERE table_schema=DATABASE() AND table_name='federation_nodes' AND column_name IN ('credential_max_rev','credentials_held_back','own_login_id_max')
 --   account_login_links.proven_at  when the owner of the website account last
 --     proved the game login's password on this site, or made the login here.
 --     NULL for every link made before this column existed: those were made
@@ -18,10 +19,17 @@
 --     this node and for every link from before this column. A standby removes
 --     a link only when it carries the master's id here and the master's
 --     complete list no longer has it.
---   login_accounts.credential_rev  goes up each time the site sets or
---     switches off this login's password (the last number plus one, or the
---     time in seconds when that is higher). It travels with the password, so
---     a node can tell an older password from a newer one however they arrive.
+--   login_accounts.credential_rev  goes up by one each time the site sets
+--     or switches off this login's password. It travels with the password,
+--     so a node can tell an older password from a newer one however they
+--     arrive. 0 for every login until then.
+--   federation_nodes.credential_max_rev, credentials_held_back,
+--     own_login_id_max  what a node last reported about the game logins it
+--     holds: its highest credential_rev, how many of the master's logins it
+--     kept back at its last sync because it holds a newer password, and the
+--     highest id it holds of a login made on the website. The master shows
+--     a standby that is ahead of it (the master's database restored from a
+--     backup) and uses the numbers when an admin puts that right.
 --   platform_config  the loginserver reads upstream_login from it (on | off:
 --     may it ask login.eqemulator.net). It never writes there.
 --   server_profiles.world_server_id  may be NULL. An operator can write their
@@ -40,8 +48,12 @@
 --     looked like that node's world and could be changed or removed on its
 --     word. Filled here for the rows that are certain: every world that is
 --     local now, and every world that has connected to this node's own
---     loginserver at some time (only that writes last_ip_address). The sync
---     records the rest as it meets them.
+--     loginserver at some time (only that writes last_ip_address). A row
+--     that is routed through another node and has never connected here is
+--     left without an origin. Nothing says whose it was, so nothing is
+--     assumed: it is protected like a world registered here until an admin
+--     says where it came from (docs/game-logins.md). A copy the sync inserts
+--     from now on gets its origin in the same statement.
 ALTER TABLE `account_login_links`
   ADD COLUMN IF NOT EXISTS `proven_at` DATETIME NULL DEFAULT NULL;
 
@@ -71,3 +83,8 @@ INSERT IGNORE INTO `world_server_origins` (`world_server_id`, `origin_node_id`)
 
 GRANT SELECT, INSERT ON `eqemu_login`.`world_server_origins` TO 'eqemu_web'@'%';
 FLUSH PRIVILEGES;
+
+ALTER TABLE `federation_nodes`
+  ADD COLUMN IF NOT EXISTS `credential_max_rev` INT UNSIGNED NULL DEFAULT NULL,
+  ADD COLUMN IF NOT EXISTS `credentials_held_back` INT UNSIGNED NULL DEFAULT NULL,
+  ADD COLUMN IF NOT EXISTS `own_login_id_max` INT UNSIGNED NULL DEFAULT NULL;

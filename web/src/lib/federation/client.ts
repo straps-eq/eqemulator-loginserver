@@ -275,21 +275,51 @@ export async function broadcastPasswordChange(
    * out of order cannot put an older password back.
    */
   rev: number | null = null
-): Promise<{ sent: number; errors: string[]; notApplied: string[] }> {
+): Promise<{ sent: number; errors: string[]; notApplied: string[]; notSent: string[] }> {
   const self = await getSelfNode();
-  if (!self) return { sent: 0, errors: ["Not initialized"], notApplied: [] };
+  if (!self) return { sent: 0, errors: ["Not initialized"], notApplied: [], notSent: [] };
   const table = "login_accounts";
   const rowId = login.id;
 
   // Refuse to broadcast weak hashes
   if (!STRONG_HASH_PREFIXES.some((p) => passwordHash.startsWith(p))) {
     await auditLog(self.id, "password_sync_blocked_weak_hash", { table, rowId });
-    return { sent: 0, errors: ["Hash algorithm too weak for federation sync (need scrypt or argon2)"], notApplied: [] };
+    return { sent: 0, errors: ["Hash algorithm too weak for federation sync (need scrypt or argon2)"], notApplied: [], notSent: [] };
   }
   // Passwords are set on the master only; no other node pushes them.
-  if (!self.isMaster) return { sent: 0, errors: [], notApplied: [] };
+  if (!self.isMaster) return { sent: 0, errors: [], notApplied: [], notSent: [] };
 
-  const peers = passwordSyncRecipients(await getActivePeers());
+  // The push goes to the nodes that also get game logins in sync_data:
+  // official, and on a version that has reported in the last few minutes
+  // that it keeps the rules a password comes with. A node on an older
+  // version changes a password by id alone and knows nothing of
+  // credential_rev, so it is sent none (sync-export.ts).
+  const allPeers = await getActivePeers();
+  const reported = new Map<number, { protocol: number | null; age: number | null }>();
+  try {
+    const [rows] = await pool.execute(
+      `SELECT id, federation_protocol, TIMESTAMPDIFF(SECOND, last_status_at, NOW()) AS age FROM federation_nodes WHERE is_self = 0`
+    ) as unknown as [Array<{ id: number; federation_protocol: number | null; age: number | null }>];
+    for (const r of rows) {
+      reported.set(Number(r.id), {
+        protocol: r.federation_protocol === null ? null : Number(r.federation_protocol),
+        age: r.age === null ? null : Number(r.age),
+      });
+    }
+  } catch (err) {
+    console.error("[federation] reading what the nodes last reported failed, no password is pushed:", err);
+  }
+  const candidates = allPeers.map((p) => ({
+    ...p,
+    federationProtocol: reported.get(p.id)?.protocol ?? null,
+    reportedSecondsAgo: reported.get(p.id)?.age ?? null,
+  }));
+  const peers = passwordSyncRecipients(self.isMaster, candidates);
+  // Official nodes that were left out: they take the password with their
+  // sync once they are on this version and reporting.
+  const notSent = candidates
+    .filter((p) => p.nodeTier === "official" && !peers.some((q) => q.id === p.id))
+    .map((p) => p.name);
   let sent = 0;
   const errors: string[] = [];
   // Peers that answered but changed nothing: they do not have the login yet
@@ -326,6 +356,6 @@ export async function broadcastPasswordChange(
     }
   }
 
-  await auditLog(self.id, "password_sync_broadcast", { table, rowId, peersSent: sent, notApplied, errors });
-  return { sent, errors, notApplied };
+  await auditLog(self.id, "password_sync_broadcast", { table, rowId, peersSent: sent, notApplied, notSent, errors });
+  return { sent, errors, notApplied, notSent };
 }

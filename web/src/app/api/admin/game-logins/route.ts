@@ -8,8 +8,10 @@ import {
   SETTING_SIGNUP,
   auditGameLogin,
   getGameLoginSettings,
+  getPasswordOrder,
   getUpstreamLogin,
   isPrimaryNode,
+  recoverPasswordOrder,
   saveGameLoginSetting,
   setUpstreamLogin,
 } from "@/lib/game-login-store";
@@ -23,11 +25,12 @@ export async function GET() {
     const auth = await requireRole("admin");
     if (!auth) return NextResponse.json({ error: "Forbidden" }, { status: 403 });
 
-    const [settings, primary, upstreamLogin, sitePasswords] = await Promise.all([
+    const [settings, primary, upstreamLogin, sitePasswords, passwordOrder] = await Promise.all([
       getGameLoginSettings(),
       isPrimaryNode(),
       getUpstreamLogin(),
       getSitePasswordReadiness(),
+      getPasswordOrder(),
     ]);
     const [invites] = await pool.execute(
       `SELECT i.id, i.code, i.note, i.max_uses, i.used_count, i.expires_at, i.revoked_at, i.created_at,
@@ -47,6 +50,9 @@ export async function GET() {
       upstreamLogin,
       // May the site set a password on a login that came from login.eqemulator.net?
       sitePasswords,
+      // Does any official node hold newer passwords than this one (this
+      // node's database restored from a backup)?
+      passwordOrder,
       isPrimaryNode: primary,
       maxLimit: MAX_LOGIN_LIMIT,
       accountsWithAccess: Number(counts[0]?.access_count ?? 0),
@@ -117,6 +123,39 @@ export async function POST(request: NextRequest) {
           message: value === "off"
             ? "Off. The login server stops asking login.eqemulator.net within 15 seconds."
             : "On. The login server asks login.eqemulator.net again within 15 seconds.",
+        });
+      }
+
+      case "recover_passwords": {
+        // After this node's database was restored from a backup: its game
+        // logins and passwords become the current ones on every node.
+        if (body?.confirm !== true) {
+          return NextResponse.json({ error: "Confirm that this node's passwords are the ones to keep" }, { status: 400 });
+        }
+        const result = await recoverPasswordOrder();
+        if (!result.ok) {
+          return NextResponse.json(
+            {
+              error: result.error === "busy"
+                ? "A game login is being created right now. Try again in a moment."
+                : "The password numbers are used up on this node. This needs a look at the database.",
+            },
+            { status: result.error === "busy" ? 409 : 500 }
+          );
+        }
+        await auditGameLogin("game_login_password_order_recovered", {
+          number: result.floor,
+          logins: result.logins,
+          idMark: result.idMark,
+          ignoredReports: result.ignored,
+          by: adminId,
+        });
+        return NextResponse.json({
+          success: true,
+          message:
+            `Done for ${result.logins} game logins. Each standby takes this node's copy at its next sync, within about a minute. `
+            + "This page shows whether every node has followed."
+            + (result.ignored.length > 0 ? ` The numbers ${result.ignored.join(", ")} reported were not believable and were left out.` : ""),
         });
       }
 

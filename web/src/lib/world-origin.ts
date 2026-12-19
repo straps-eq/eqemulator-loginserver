@@ -34,22 +34,42 @@ export async function recordWorldOrigin(exec: Exec, worldServerId: number, origi
 }
 
 /**
- * Gives every world row that has no origin yet the one that follows from
- * what it is now: a row connected here (or nowhere) was registered by this
- * node's loginserver, and a row routed through another node that has never
- * been touched by this node's loginserver is that node's copy. Rows that were
- * registered here and are routed elsewhere already have their origin: it is
- * written before the routing changes (see adoptLocalWorld in sync.ts), and
- * migration 017 covered the ones from before.
+ * Gives a world row that has no origin yet the one that is certain, and
+ * only that one: a row connected here (or nowhere), and a row this node's
+ * own loginserver has written to at some time (only it fills
+ * last_ip_address), was registered here.
+ *
+ * A row that is routed through another node and has never connected here is
+ * left without an origin. It may be that node's copy, or a world of this
+ * node that has only ever connected over there; nothing in the row says
+ * which, and what hangs on it (a profile, a claim, an owner) does not say
+ * either. So it is not guessed. Without an origin a row is protected exactly
+ * like a world registered here: no other node can change it, its profile or
+ * its owner. An admin who knows the node's history can record the origin by
+ * hand (docs/game-logins.md). A copy the sync inserts gets its origin in the
+ * same transaction (sync.ts), so this only concerns rows from before.
  */
 export async function recordMissingOrigins(exec: Exec = pool): Promise<number> {
   const [res] = await exec.execute(
     `INSERT IGNORE INTO world_server_origins (world_server_id, origin_node_id)
-     SELECT lws.id,
-            IF(lws.federation_source_node_id > 0 AND COALESCE(lws.last_ip_address, '') = '', lws.federation_source_node_id, 0)
+     SELECT lws.id, ${REGISTERED_HERE}
        FROM login_world_servers lws
        LEFT JOIN world_server_origins o ON o.world_server_id = lws.id
-      WHERE o.world_server_id IS NULL`
+      WHERE o.world_server_id IS NULL
+        AND (lws.federation_source_node_id IS NULL OR lws.federation_source_node_id = 0
+             OR COALESCE(lws.last_ip_address, '') <> '')`
   ) as unknown as [{ affectedRows: number }];
   return res.affectedRows;
+}
+
+/** The worlds that have no origin on record: routed through another node, never connected here. */
+export async function worldsWithoutOrigin(exec: Exec = pool): Promise<Array<{ id: number; shortName: string; routedThrough: number }>> {
+  const [rows] = await exec.execute(
+    `SELECT lws.id, lws.short_name, lws.federation_source_node_id AS node
+       FROM login_world_servers lws
+       LEFT JOIN world_server_origins o ON o.world_server_id = lws.id
+      WHERE o.world_server_id IS NULL
+      ORDER BY lws.id`
+  ) as unknown as [Array<{ id: number; short_name: string; node: number | null }>];
+  return rows.map((r) => ({ id: Number(r.id), shortName: r.short_name, routedThrough: Number(r.node ?? 0) }));
 }

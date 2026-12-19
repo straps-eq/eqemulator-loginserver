@@ -87,10 +87,52 @@ export async function localLoginserverKeepsPasswords(fresh = false): Promise<boo
   return value;
 }
 
-/** The protocol number this node reports in heartbeats right now. */
-export async function reportedProtocol(): Promise<number> {
+/** The protocol number this node reports in heartbeats right now. `fresh` asks the loginserver for this answer. */
+export async function reportedProtocol(fresh = false): Promise<number> {
   if (FEDERATION_PROTOCOL < PROTOCOL_KEEPS_SITE_PASSWORDS) return FEDERATION_PROTOCOL;
-  return (await localLoginserverKeepsPasswords()) ? FEDERATION_PROTOCOL : PROTOCOL_KEEPS_SITE_PASSWORDS - 1;
+  return (await localLoginserverKeepsPasswords(fresh)) ? FEDERATION_PROTOCOL : PROTOCOL_KEEPS_SITE_PASSWORDS - 1;
+}
+
+const ASK_PEER_TIMEOUT_MS = 5000;
+
+/**
+ * Sends every official standby a heartbeat now and stores what it answers,
+ * as the minute-by-minute heartbeat does. A standby answers a heartbeat by
+ * asking its own loginserver at that moment (status.buildLocalStatus with
+ * `fresh`). Returns the names of the standbys that did not answer in time.
+ */
+async function askOfficialPeersNow(): Promise<Set<string>> {
+  const { getActivePeers } = await import("@/lib/federation/node");
+  const { federationPost } = await import("@/lib/federation/client");
+  const status = await import("@/lib/federation/status");
+  const peers = (await getActivePeers()).filter((p) => p.nodeTier === "official");
+  const silent = new Set<string>();
+  if (peers.length === 0) return silent;
+  const ours = await status.buildLocalStatus();
+  await Promise.all(peers.map(async (peer) => {
+    try {
+      const answer = await Promise.race([
+        federationPost<{ software_version?: unknown; federation_protocol?: unknown; updater_status?: unknown; credentials?: unknown }>(
+          peer.endpointUrl, "/api/federation/heartbeat", ours, peer.tlsCertHash,
+          { recipientPublicKey: peer.publicKey, recipientVersion: peer.softwareVersion }
+        ),
+        new Promise<null>((resolve) => setTimeout(() => resolve(null), ASK_PEER_TIMEOUT_MS)),
+      ]);
+      if (!answer || !answer.ok || !answer.data) {
+        silent.add(peer.name);
+        return;
+      }
+      await status.storeNodeStatus(peer.id, {
+        software_version: answer.data.software_version,
+        federation_protocol: answer.data.federation_protocol,
+        updater_status: answer.data.updater_status,
+        credentials: answer.data.credentials,
+      });
+    } catch {
+      silent.add(peer.name);
+    }
+  }));
+  return silent;
 }
 
 /**
@@ -102,6 +144,19 @@ export async function reportedProtocol(): Promise<number> {
  */
 export async function getSitePasswordReadiness(options: { fresh?: boolean } = {}): Promise<SitePasswordReadiness> {
   const local = await localLoginserverKeepsPasswords(options.fresh === true);
+  // Before a password is set, every official standby is asked now. What it
+  // reported a minute ago does not cover a login server that was rolled
+  // back since; a standby that does not answer counts as not heard from.
+  let silent = new Set<string>();
+  if (options.fresh === true && local) {
+    try {
+      silent = await askOfficialPeersNow();
+    } catch (err) {
+      console.error("[managed-passwords] asking the standbys failed:", err);
+      const unknown = "the other login nodes (they could not be asked)";
+      return { ready: false, waitingOn: [unknown], notHeardFrom: [unknown] };
+    }
+  }
   let peers: Array<{ name: string; protocol: number | null; reportedSecondsAgo: number | null }> = [];
   try {
     const [rows] = await pool.execute(
@@ -112,7 +167,7 @@ export async function getSitePasswordReadiness(options: { fresh?: boolean } = {}
     peers = rows.map((r) => ({
       name: r.name,
       protocol: r.federation_protocol === null ? null : Number(r.federation_protocol),
-      reportedSecondsAgo: r.age === null ? null : Number(r.age),
+      reportedSecondsAgo: r.age === null || silent.has(r.name) ? null : Number(r.age),
     }));
   } catch (err) {
     // The status columns are missing (migration 012) or the table cannot be

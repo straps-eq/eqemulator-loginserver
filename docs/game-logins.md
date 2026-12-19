@@ -164,20 +164,26 @@ the settings on the Loginserver tab also happen on that node only.
   accepts it from the master only, and it is never applied to a disabled
   login. A push a node did not take is noted in the
   audit log (`notApplied`); the next sync brings the master's copy anyway.
+- The master gives game logins, their password hashes and their links only
+  to an official node that reported federation protocol 3 within the last 3
+  minutes, in the sync and in the push alike. A node on an older version, or
+  one that has gone quiet, gets everything else and an empty list of game
+  logins. It keeps the logins and links it has; an empty list removes
+  nothing. A push that was not sent for this reason is in the audit log
+  (`notSent`). A standby gives game logins to no one. More under "While
+  nodes are on different versions" below.
 - The master numbers every password it sets and every login it switches off
-  (`login_accounts.credential_rev`, higher each time). The number travels
-  with the password. A standby takes a pushed password only when its number
-  is higher than the one it holds, and takes the master's full copy unless it
-  already holds a higher one. Two changes that arrive in the wrong order end
-  on the later one.
-- The number is the last one plus one, or the time of the change in seconds
-  when that is higher. So after the master's database is restored from a
-  backup, the next password set on the master still wins on every standby.
-  Until then a standby keeps the later password it already holds for a login
-  and says so in its log (`kept as they are: this node already holds a newer
-  password`). To make a standby take the master's copy of every login, run
-  `UPDATE login_accounts SET credential_rev = 0;` on the standby; it takes
-  them with the next sync that carries a change to any game login.
+  (`login_accounts.credential_rev`, one higher each time, counted per
+  login). The number travels with the password. A standby takes a pushed
+  password only when its number is higher than the one it holds, and takes
+  the master's full copy unless it already holds a higher one. Two changes
+  that arrive in the wrong order end on the later one.
+- A password that arrives with no number comes from a master on an older
+  version. A standby takes it only for a login it holds with number 0, not
+  set on the website and not switched off, which is every login such a
+  master knows about. It never replaces a numbered password and never
+  switches a login back on. A number that is there but is not a whole number
+  is refused together with its row.
 - A login is matched by its source and name. If the id it arrives with is
   held by a different login on the standby, nothing is moved and nothing is
   overwritten: both rows stay as they are, the conflict is logged on every
@@ -190,7 +196,9 @@ the settings on the Loginserver tab also happen on that node only.
   conflict (previous point) is left alone. Links are matched by the login
   they are for, so a login that was unlinked and linked again on the master
   ends up with the master's new link, and a link that changed owner never
-  keeps the last owner's proof.
+  keeps the last owner's proof. Replacing a link is one step: if the new one
+  cannot be written, the old one is put back, and it stays until the new one
+  is stored.
 - A standby remembers which links it took from the master
   (`account_login_links.received_from_node_id`). When the master says its
   list is complete and a link taken from it is no longer on that list, the
@@ -215,6 +223,78 @@ id, the first time that player logs in there.
 A standby must run a version with migration 016 before Microsoft or Yahoo
 sign-in is switched on at the master, or it cannot store those links.
 
+### While nodes are on different versions
+
+Upgrade the standbys first, then the master.
+
+- New master, older standby: the standby gets no game logins and no password
+  pushes until it reports protocol 3, which it does once its website and its
+  loginserver are both on this version. It goes on answering logins with
+  what it has. Meanwhile the site sets no password on an `eqemu` login (see
+  "When every login server has to be ready first").
+- Older master, new standby: the standby takes the master's logins by the
+  rules above. An older master sends no numbers, so its passwords reach only
+  the logins the standby holds without one.
+- A new standby gives game logins to no one, so an older master cannot take
+  a login or a password from it.
+
+Two things this does not cover. Two nodes that are both on an older version
+go on exchanging logins by the old rules until one of them is upgraded. And
+an older standby answers logins with the passwords it holds: a password
+changed on the master while that standby is behind reaches it only after its
+upgrade.
+
+### After the main node was restored from a backup
+
+A backup is older than the standbys. After a restore the master holds, for
+some logins, the password from before the backup, and the standbys hold the
+later one under a higher number. A standby keeps what it holds and says so
+in its log (`kept as they are: this node already holds a newer password`).
+It also reports it: with its status, every node sends the highest number it
+holds, how many of the master's logins it kept back at its last sync, and
+the highest id it holds of a login made on the site.
+
+The **Loginserver** tab on the master shows the result under "Game passwords
+on the standby nodes": each official node is in step, holds newer passwords,
+or has not reported.
+
+To make the master's passwords the ones every node uses, press **This node
+was restored from a backup** there. It
+
+- gives every game login on the master one new number, above every number
+  an official node has reported and above the master's own (the time in
+  seconds, when that is higher still),
+- raises the mark for new login ids above the highest id any node holds, so
+  an id given out after the backup is never given out a second time, and
+- writes `game_login_password_order_recovered` to the audit log.
+
+Each standby takes the master's copy of every login at its next sync, within
+about a minute, and the tab then shows it as in step. Nothing has to be
+cleared by hand: the new numbers change what the master sends, so every
+standby applies it. The button changes no password on the master. It is for
+admins, on the main node only, and asks to be confirmed.
+
+What a restore loses, button or not, is what was made on the master after
+the backup:
+
+- A password set after the backup. The master has the older one; once the
+  button is pressed, so does every standby.
+- A login made after the backup. It stays on the standbys that have it (no
+  sync removes a login), and its id is not given out again, but the master
+  does not have it.
+- A link made after the backup. It is not on the restored master's list, so
+  the standbys drop it at their next sync after the restore, unless that
+  would be more than 25 links at once and more than a quarter of what the
+  standby took from the master (the rule above).
+
+If any of that matters, copy `login_accounts` and `account_login_links` out
+of a standby before the restored master is started, and put the rows back on
+the master by hand before pressing the button.
+
+A node that is not reporting when the button is pressed is covered by the
+time in seconds. If it comes back and the tab shows it holding newer
+passwords, press the button again.
+
 ## World servers and their profiles on more than one node
 
 A world server is registered on the node its operator set it up on. When it
@@ -232,6 +312,11 @@ is connected.
 Nothing removes a world server or a profile by itself:
 
 - A copy another node no longer lists stays, as an offline world.
+- Two rows with the same short name, one connected here and one routed
+  through another node, are both kept. Earlier versions removed the routed
+  one. The web log lists them when the list changes (`have the same short
+  name as a world connected here`); whether one of them should go is for an
+  admin to decide.
 - A world nobody has reported for 10 minutes is shown as down, in the game
   and on the site, until it is reported again. If it was registered here, it
   goes back to being listed as this node's own.
@@ -247,6 +332,67 @@ Nothing removes a world server or a profile by itself:
 An operator can still delete their own world server account on their account
 page. Apart from that, taking a world or a profile out for good is done by
 hand in the database, after a backup; no part of the sync does it.
+
+### Who owns a world
+
+A world's owner (`login_world_servers.login_server_admin_id`) is the world
+server account it registered with. The loginserver writes it when the world
+registers for the first time. When a world connects again, the loginserver
+updates the time and address of its last connection and nothing else:
+
+- A world that connects without an account, or with a wrong password, keeps
+  its owner.
+- A world that connects with a different world server account keeps its
+  owner, and the loginserver logs a warning (`owner not changed`).
+- A world that has no owner gets one the first time it connects with a valid
+  world server account.
+
+Giving a world to another world server account is done by hand in the
+database. Before this version every reconnect wrote the owner again from the
+connection, so a world that reconnected without its account was left with no
+owner, and one that reconnected with another account changed hands.
+
+### Worlds without an origin
+
+Migration 017 records the origin of every world it can be sure of: a world
+that is connected to this node, or has connected to it before, is registered
+here. A row that is routed through another node and has never connected here
+gets no origin. It may be a copy from that node, or a world registered here
+long ago that has only been seen through the other node since, and nothing
+tells the two apart. A world without an origin is changed by no other node,
+so it stays exactly as it is, and the web log lists such worlds when the
+list changes (`have no origin on record`).
+
+On a standby that has only ever held copies of the master's worlds, record
+them as copies after the upgrade, in the database:
+
+```sql
+INSERT IGNORE INTO world_server_origins (world_server_id, origin_node_id)
+SELECT id, federation_source_node_id FROM login_world_servers
+ WHERE federation_source_node_id > 0 AND COALESCE(last_ip_address, '') = '';
+```
+
+Run it only where every such row is known to be a copy. For a single world:
+
+```sql
+INSERT IGNORE INTO world_server_origins (world_server_id, origin_node_id)
+VALUES (<world id>, <the node it came from, or 0 for registered here>);
+```
+
+From the next sync on, the node on record may update the row again.
+
+### World server accounts on more than one node
+
+- A world server account copied from another node stays while a world, a
+  link to a website account or a profile on this node points at it, also
+  after the other node stops listing it. The web log names the ones kept for
+  that reason (`no longer lists ... They are kept`).
+- The links between website accounts and world server accounts follow the
+  master. Which of them can be brought over is worked out before anything is
+  written: a link whose world server account is linked here by a row that
+  stays is left out and logged, with every link that depended on it. The
+  rest are written together or not at all, so a link is never left pointing
+  at no account.
 
 ## Sign-in providers
 
@@ -301,6 +447,11 @@ An account holds one identity per provider. Connecting and unlinking are
 decided while the account is locked, so two requests at the same moment
 cannot both go through. A provider can be unlinked only while another
 provider stays connected: an account always keeps a way to sign in.
+
+An admin can take a provider off any account under **Accounts**, the last
+one too: that is how an identity that should never have been on an account
+is cut off. It waits for the same lock, and the page says so when it was the
+account's last provider.
 
 New accounts are made by signing in with a provider. Email sign-up is closed;
 accounts that already have a website password keep using it.

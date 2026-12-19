@@ -59,20 +59,136 @@ export function accountApplyMode(input: {
  * old to count (its passwords are then taken as before, without comparing).
  */
 export function parseRev(value: unknown): number | null {
-  if (typeof value !== "number" || !Number.isInteger(value) || value < 0 || value > 4294967295) return null;
+  if (typeof value !== "number" || !Number.isInteger(value) || value < 0 || value > 4294967295) return null; // MAX_REV
   return value;
 }
 
 /**
- * May a password that arrives with this revision replace the one held here?
- * The master counts every password it sets or switches off. A full copy of
- * the master's row is taken unless this node already holds a newer one (a
- * push that overtook the copy on its way). A push is taken only when it is
- * newer, so two pushes that arrive in the wrong order end on the later one.
+ * What a sender put in credential_rev. A sender too old to count sends
+ * nothing at all ("absent"). A value that is there but is not a number this
+ * node can use is "invalid": that row is refused, it is not treated like a
+ * row from an old sender.
  */
-export function revAllows(kind: "sync" | "push", incoming: number | null, local: number): boolean {
-  if (incoming === null) return true;
-  return kind === "sync" ? incoming >= local : incoming > local;
+export type SentRev = { state: "absent" } | { state: "invalid" } | { state: "numbered"; rev: number };
+
+export function readRev(value: unknown): SentRev {
+  if (value === undefined || value === null) return { state: "absent" };
+  const rev = parseRev(value);
+  return rev === null ? { state: "invalid" } : { state: "numbered", rev };
+}
+
+/** What this node holds for a login, as far as the order of passwords goes. */
+export interface HeldCredential {
+  rev: number;
+  /** password_managed: the password was set on the website. */
+  managed: boolean;
+  /** The login is switched off. */
+  disabled: boolean;
+}
+
+/**
+ * May a password that arrives with this revision replace the one held here?
+ * The master counts every password it sets or switches off.
+ *
+ * - A full copy of the master's row is taken unless this node already holds
+ *   a newer one (a push that overtook the copy on its way).
+ * - A push is taken only when it is newer, so two pushes that arrive in the
+ *   wrong order end on the later one, and never onto a login that is
+ *   switched off.
+ * - A password with no number at all comes from a master too old to count.
+ *   It is taken only for a login this node holds unnumbered, not set on the
+ *   website and not switched off: the logins such a master knows about.
+ *   Without that, an old copy could replace a numbered password, or switch a
+ *   login back on, and keep its old number while doing so.
+ *
+ * The statements in sync.ts and in the password_sync route say the same in
+ * SQL; this is the rule they are checked against.
+ */
+export function revAllows(kind: "sync" | "push", incoming: number | null, held: HeldCredential): boolean {
+  if (incoming === null) return held.rev === 0 && !held.managed && !held.disabled;
+  if (kind === "push") return !held.disabled && incoming > held.rev;
+  return incoming >= held.rev;
+}
+
+/** The highest number credential_rev can hold (INT UNSIGNED). */
+export const MAX_REV = 4294967295;
+
+/**
+ * What a node says about the game logins it holds, sent with its status:
+ * the highest credential_rev, how many of the master's logins it kept back
+ * at its last sync because it holds a newer password, and the highest id it
+ * holds in the range of logins made on the website. The master uses it to
+ * see a standby that is ahead of it, which is what the master looks like
+ * after its database was restored from a backup, and to put itself in front
+ * again (recoveryFloor).
+ */
+export interface CredentialReport {
+  maxRev: number;
+  heldBack: number | null;
+  ownIdMax: number | null;
+}
+
+export function parseCredentialReport(raw: unknown): CredentialReport | null {
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) return null;
+  const r = raw as Record<string, unknown>;
+  const count = (v: unknown): number | null =>
+    typeof v === "number" && Number.isInteger(v) && v >= 0 && v <= MAX_REV ? v : null;
+  const maxRev = count(r.max_rev);
+  if (maxRev === null) return null;
+  return { maxRev, heldBack: count(r.held_back), ownIdMax: count(r.own_id_max) };
+}
+
+/**
+ * The number every game login on the master gets when an admin declares the
+ * master's passwords the current ones (after a restore from a backup). It
+ * has to be above every number a standby holds, so each standby takes the
+ * master's copy of every login at its next sync, and above the master's own,
+ * so later changes keep counting up from it.
+ *
+ * It is the highest of: the master's own highest number plus one, the
+ * highest number any official node reports plus one, and the time in
+ * seconds. The time is there for a node whose last report is older than its
+ * newest password. A reported number that cannot be real (further ahead
+ * than a year from now) is left out and named, so one wrong report cannot
+ * use the numbers up.
+ */
+export function recoveryFloor(input: {
+  ownMaxRev: number;
+  nowSeconds: number;
+  peers: Array<{ name: string; maxRev: number | null }>;
+}): { floor: number; ignored: string[] } {
+  const limit = input.nowSeconds + 366 * 86400;
+  const ignored: string[] = [];
+  let floor = Math.max(input.ownMaxRev + 1, input.nowSeconds);
+  for (const p of input.peers) {
+    if (p.maxRev === null) continue;
+    if (!Number.isInteger(p.maxRev) || p.maxRev < 0 || p.maxRev > limit) {
+      ignored.push(p.name);
+      continue;
+    }
+    floor = Math.max(floor, p.maxRev + 1);
+  }
+  return { floor, ignored };
+}
+
+/**
+ * How a standby's passwords stand against the master's, from its last report.
+ * - "in_step": it holds nothing newer than the master.
+ * - "ahead": it kept logins back at its last sync, or holds a higher number
+ *   than the master has ever given out.
+ * - "unknown": no report, or none in the last few minutes.
+ */
+export type PasswordOrder = "in_step" | "ahead" | "unknown";
+
+export function passwordOrderOf(
+  masterMaxRev: number,
+  peer: { maxRev: number | null; heldBack: number | null; reportedSecondsAgo: number | null },
+  maxAgeSeconds = 180
+): PasswordOrder {
+  const age = peer.reportedSecondsAgo;
+  if (peer.maxRev === null || age === null || !Number.isFinite(age) || age < -60 || age > maxAgeSeconds) return "unknown";
+  if ((peer.heldBack ?? 0) > 0 || peer.maxRev > masterMaxRev) return "ahead";
+  return "in_step";
 }
 
 /** Reads the flag as sent in a sync payload (0/1, boolean, or missing). */
@@ -216,6 +332,26 @@ export function removableLinkIds(masterIds: number[], receivedIds: number[]): { 
   const ids = received.filter((id) => !master.has(id));
   const refused = ids.length > 25 && ids.length > Math.floor(received.length / 4);
   return { ids, refused };
+}
+
+/**
+ * The same, for a pass in which not every link on the master's list could be
+ * stored here. A login whose link from the master is still waiting (its
+ * login is in conflict on this node, its website account is held back, or
+ * writing it failed) keeps the link this node has for it: taking the old
+ * one away before the new one is in place would leave the login tied to no
+ * account. `waiting` is how many links were kept for that reason.
+ */
+export function removableLinks(
+  masterIds: number[],
+  received: Array<{ id: number; loginAccountId: number }>,
+  loginsWaiting: ReadonlySet<number>
+): { ids: number[]; waiting: number; refused: boolean } {
+  const all = removableLinkIds(masterIds, received.map((r) => r.id));
+  const kept = new Set(received.filter((r) => loginsWaiting.has(r.loginAccountId)).map((r) => r.id));
+  const ids = all.ids.filter((id) => !kept.has(id));
+  const count = received.filter((r) => Number.isInteger(r.id) && r.id > 0).length;
+  return { ids, waiting: all.ids.length - ids.length, refused: ids.length > 25 && ids.length > Math.floor(count / 4) };
 }
 
 /** One entry of a password_sync request, after its shape has been checked. */

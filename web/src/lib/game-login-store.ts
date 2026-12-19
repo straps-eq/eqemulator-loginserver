@@ -19,6 +19,7 @@ import {
   parseSignupMode,
   parseUpstreamLogin,
 } from "@/lib/game-login";
+import { MAX_REV, passwordOrderOf, recoveryFloor, type PasswordOrder } from "@/lib/federation/sync-accounts";
 
 export const SETTING_SIGNUP = "game_login_signup";
 export const SETTING_LIMIT = "game_login_limit";
@@ -225,7 +226,7 @@ export async function createGameLogin(input: {
           `INSERT INTO login_accounts
              (id, account_name, account_password, account_email, source_loginserver, password_managed,
               credential_rev, last_ip_address, last_login_date, created_at, updated_at)
-           VALUES (?, ?, ?, '', ?, 1, UNIX_TIMESTAMP(), '', NOW(), NOW(), NOW())`,
+           VALUES (?, ?, ?, '', ?, 1, 1, '', NOW(), NOW(), NOW())`,
           [id, input.name, input.passwordHash, OWN_SOURCE]
         );
         await conn.execute(
@@ -299,21 +300,21 @@ export async function getOwnedLoginHash(platformAccountId: number, login: OwnedL
 
 /**
  * Every password the site sets, and every login it switches off, raises the
- * login's credential_rev in the same statement. The number travels with the
- * password to the standbys, which take a pushed password only when its
- * number is higher than the one they hold: two changes that arrive in the
- * wrong order end on the later one, on every node.
- *
- * The new number is the old one plus one, or the current time in seconds
- * when that is higher. Counting from the clock keeps the order after this
- * database is restored from a backup: the restored numbers are older than
- * the ones the standbys hold, and the next change here must still win.
+ * login's credential_rev by one in the same statement. The number travels
+ * with the password to the standbys, which take a pushed password only when
+ * its number is higher than the one they hold: two changes that arrive in
+ * the wrong order end on the later one, on every node.
  *
  * LAST_INSERT_ID(expr) makes the server hand the new number back with the
  * result of the UPDATE, so it is the number of this change and not of one
  * that came right after it.
+ *
+ * Counting by one is right as long as the master's table is the newest copy
+ * there is. After the master's database has been restored from a backup it
+ * is not: a standby then holds higher numbers. That is put right by an
+ * admin, once, with recoverPasswordOrder below. It is never guessed here.
  */
-const BUMP_REV = "credential_rev = LAST_INSERT_ID(GREATEST(credential_rev + 1, UNIX_TIMESTAMP()))";
+const BUMP_REV = "credential_rev = LAST_INSERT_ID(credential_rev + 1)";
 
 function newRev(result: { affectedRows: number; insertId: number }): number | null {
   if (!(result.affectedRows > 0)) return null;
@@ -353,7 +354,7 @@ export async function setOwnedGameLoginPassword(
     `UPDATE login_accounts la
        JOIN account_login_links l ON l.login_account_id = la.id
         SET la.account_password = ?, la.password_managed = 1, la.updated_at = NOW(),
-            la.credential_rev = LAST_INSERT_ID(GREATEST(la.credential_rev + 1, UNIX_TIMESTAMP())),
+            la.credential_rev = LAST_INSERT_ID(la.credential_rev + 1),
             l.proven_at = COALESCE(l.proven_at, NOW())
       WHERE la.id = ? AND la.account_name = ? AND l.platform_account_id = ?
         AND la.account_password <> ?${proof}`,
@@ -502,6 +503,156 @@ export async function redeemInvite(platformAccountId: number, code: string): Pro
     }
     throw err;
   } finally {
+    conn.release();
+  }
+}
+
+/** What each official node last reported about the passwords it holds. */
+interface ReportedCredentials {
+  name: string;
+  maxRev: number | null;
+  heldBack: number | null;
+  ownIdMax: number | null;
+  reportedSecondsAgo: number | null;
+}
+
+async function reportedCredentials(conn?: PoolConnection): Promise<ReportedCredentials[]> {
+  try {
+    const rows = await query<{ name: string; max_rev: number | null; held_back: number | null; own_id_max: number | null; age: number | null }>(
+      `SELECT name, credential_max_rev AS max_rev, credentials_held_back AS held_back, own_login_id_max AS own_id_max,
+              TIMESTAMPDIFF(SECOND, last_status_at, NOW()) AS age
+         FROM federation_nodes
+        WHERE is_self = 0 AND status = 'active' AND is_approved = 1 AND node_tier = 'official'
+        ORDER BY id`,
+      [],
+      conn
+    );
+    const num = (v: unknown): number | null => (v === null || v === undefined ? null : Number(v));
+    return rows.map((r) => ({
+      name: r.name,
+      maxRev: num(r.max_rev),
+      heldBack: num(r.held_back),
+      ownIdMax: num(r.own_id_max),
+      reportedSecondsAgo: num(r.age),
+    }));
+  } catch (err) {
+    // The columns come with migration 017. Without them nothing is known.
+    if ((err as { errno?: number })?.errno === 1054) return [];
+    throw err;
+  }
+}
+
+async function ownCredentialMarks(conn?: PoolConnection): Promise<{ maxRev: number; ownIdMax: number; now: number }> {
+  const rows = await query<{ max_rev: number | string; own_id_max: number | string; now: number | string }>(
+    `SELECT COALESCE(MAX(credential_rev), 0) AS max_rev,
+            COALESCE(MAX(IF(id >= ?, id, NULL)), 0) AS own_id_max,
+            UNIX_TIMESTAMP() AS now
+       FROM login_accounts`,
+    [OWN_ID_START],
+    conn
+  );
+  return {
+    maxRev: Number(rows[0]?.max_rev ?? 0) || 0,
+    ownIdMax: Number(rows[0]?.own_id_max ?? 0) || 0,
+    now: Number(rows[0]?.now ?? 0) || Math.floor(Date.now() / 1000),
+  };
+}
+
+export interface PasswordOrderView {
+  /** The highest credential_rev this node has given out. */
+  ownMaxRev: number;
+  nodes: Array<{ name: string; order: PasswordOrder; heldBack: number | null }>;
+}
+
+/**
+ * For the admin page on the master: whether any official node holds newer
+ * passwords than this one. That is what this node looks like to the others
+ * after its database was restored from a backup.
+ */
+export async function getPasswordOrder(): Promise<PasswordOrderView> {
+  const own = await ownCredentialMarks();
+  const peers = await reportedCredentials();
+  return {
+    ownMaxRev: own.maxRev,
+    nodes: peers.map((p) => ({ name: p.name, order: passwordOrderOf(own.maxRev, p), heldBack: p.heldBack })),
+  };
+}
+
+export type RecoverResult =
+  | { ok: true; floor: number; logins: number; idMark: number; ignored: string[] }
+  | { ok: false; error: "busy" | "out_of_numbers" };
+
+/** Website-made login ids a node may report and be believed: the range they are given out from. */
+const OWN_ID_PLAUSIBLE_SPAN = 100_000_000;
+
+/**
+ * Declares this node's game logins and passwords the current ones. For the
+ * master, after its database was restored from a backup: the standbys then
+ * hold passwords with higher numbers than the master's, keep them, and
+ * refuse the master's older ones.
+ *
+ * Every login here gets one number above anything a node holds
+ * (recoveryFloor in sync-accounts.ts), so each standby takes the master's
+ * copy of every login at its next sync: the change of number is a change of
+ * the data, which is what makes a standby apply it again. The mark for the
+ * next website-made login id is raised above the highest such id any node
+ * reports, so an id a standby still holds is not given out a second time.
+ * Nothing is deleted anywhere. Whether every node followed is shown by
+ * getPasswordOrder once they have synced and reported.
+ */
+export async function recoverPasswordOrder(): Promise<RecoverResult> {
+  const conn = await pool.getConnection();
+  let locked = false;
+  try {
+    // The lock that creating a login takes: no id is given out while the mark moves.
+    const lock = await query<{ got: number | null }>(`SELECT GET_LOCK(?, 10) AS got`, [CREATE_LOCK], conn);
+    if (Number(lock[0]?.got) !== 1) return { ok: false, error: "busy" };
+    locked = true;
+
+    const peers = await reportedCredentials(conn);
+    await conn.beginTransaction();
+    try {
+      const own = await ownCredentialMarks(conn);
+      const { floor, ignored } = recoveryFloor({ ownMaxRev: own.maxRev, nowSeconds: own.now, peers });
+      if (floor > MAX_REV) {
+        await conn.rollback();
+        return { ok: false, error: "out_of_numbers" };
+      }
+      const [updated] = await conn.execute(
+        `UPDATE login_accounts SET credential_rev = ?, updated_at = updated_at`, [floor]
+      ) as unknown as [{ affectedRows: number }];
+
+      const mark = await query<{ last: string | null }>(
+        `SELECT config_value AS last FROM platform_config WHERE config_key = ? FOR UPDATE`, [SETTING_LAST_ID], conn
+      );
+      let idMark = Math.max(Number(mark[0]?.last ?? 0) || 0, own.ownIdMax);
+      for (const p of peers) {
+        if (p.ownIdMax === null || p.ownIdMax === 0) continue;
+        if (p.ownIdMax < OWN_ID_START || p.ownIdMax >= OWN_ID_START + OWN_ID_PLAUSIBLE_SPAN) {
+          if (!ignored.includes(p.name)) ignored.push(p.name);
+          continue;
+        }
+        idMark = Math.max(idMark, p.ownIdMax);
+      }
+      if (idMark >= OWN_ID_START) {
+        await conn.execute(
+          `INSERT INTO platform_config (config_key, config_value, updated_at) VALUES (?, ?, NOW())
+           ON DUPLICATE KEY UPDATE config_value = VALUES(config_value), updated_at = NOW()`,
+          [SETTING_LAST_ID, String(idMark)]
+        );
+      }
+      await conn.commit();
+      return { ok: true, floor, logins: updated.affectedRows, idMark, ignored };
+    } catch (err) {
+      await conn.rollback();
+      throw err;
+    }
+  } finally {
+    if (locked) {
+      try {
+        await conn.execute(`SELECT RELEASE_LOCK(?)`, [CREATE_LOCK]);
+      } catch {}
+    }
     conn.release();
   }
 }

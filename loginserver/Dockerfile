@@ -25,9 +25,10 @@ RUN git submodule update --init --recursive
 
 # Apply the login_world_servers_repository.h patch (adds federation_source_node_id column support)
 COPY patches/login_world_servers_repository.h /build/source/common/repositories/login_world_servers_repository.h
+# A newly registered world gets the world server account it connected with as
+# its owner. The owner of a world that already exists is not written here: see
+# patches/world_owner.py further down.
 RUN sed -i '/w\.short_name.*=.*m_server_short_name;/a\\t\tw.login_server_admin_id     = c.admin_id;' \
-        /build/source/loginserver/world_server.cpp \
- && sed -i '/world\.last_ip_address.*=.*m_remote_ip_address;/a\\tworld.login_server_admin_id = c.admin_id;' \
         /build/source/loginserver/world_server.cpp \
  && echo "=== Verify patches ===" \
  && grep -n 'login_server_admin_id' /build/source/loginserver/world_server.cpp \
@@ -157,6 +158,16 @@ RUN python3 /tmp/eql_client.py /build/source \
 COPY patches/auto_register_id.py /tmp/auto_register_id.py
 RUN python3 /tmp/auto_register_id.py /build/source \
  && grep -n 'm_server_id                    = created.id;' /build/source/loginserver/world_server.cpp
+
+# Patch: a connection updates when and from where a world last connected and
+# nothing else. Its owner is set when it is registered, or when it has none
+# and the connection proves a world server account; an owner on record is
+# never cleared or replaced by a reconnect. Details in the script.
+COPY patches/world_owner.py /tmp/world_owner.py
+RUN python3 /tmp/world_owner.py /build/source \
+ && ! grep -n 'LoginWorldServersRepository::UpdateOne' /build/source/loginserver/*.cpp \
+ && ! grep -n 'world.login_server_admin_id = c.admin_id' /build/source/loginserver/world_server.cpp \
+ && grep -c 'WHERE id = {} AND login_server_admin_id = 0' /build/source/loginserver/world_server.cpp | grep -qx 1
 
 # Patch: the in-game server list shows population bands like the website
 # ("Ascendant (Medium)") and never sends the real player count. Off with

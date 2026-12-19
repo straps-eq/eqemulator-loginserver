@@ -9,9 +9,9 @@ import {
   worldServerAdminLinks,
   serverProfiles,
   loginServerAdmins,
-  platformOauthLinks,
 } from "@/db/schema";
-import { eq, and } from "drizzle-orm";
+import { eq } from "drizzle-orm";
+import { removeIdentityAsAdmin } from "@/lib/provider-links";
 
 // PUT — admin actions on an account
 export async function PUT(
@@ -104,15 +104,13 @@ export async function PUT(
       if (!linkId || typeof linkId !== "number") {
         return NextResponse.json({ error: "Invalid link ID" }, { status: 400 });
       }
-      await db
-        .delete(platformOauthLinks)
-        .where(
-          and(
-            eq(platformOauthLinks.id, linkId),
-            eq(platformOauthLinks.platformAccountId, accountId)
-          )
-        );
-      return NextResponse.json({ success: true });
+      // Under the same lock as the player's own connect and disconnect
+      // (lib/provider-links.ts).
+      const removed = await removeIdentityAsAdmin(accountId, linkId);
+      if (removed.result !== "removed") {
+        return NextResponse.json({ error: "That sign-in method is not connected to this account" }, { status: 404 });
+      }
+      return NextResponse.json({ success: true, identitiesLeft: removed.identitiesLeft });
     }
 
     return NextResponse.json({ error: "Invalid action" }, { status: 400 });

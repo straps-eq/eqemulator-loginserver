@@ -60,3 +60,83 @@ function idOf(row: Record<string, unknown>): number {
 export function isForeignOwner(localOwner: unknown, sourceOwner: unknown): boolean {
   return Number(localOwner) !== Number(sourceOwner);
 }
+
+/** One of the master's links between a website account and a world server account, with that account's id on this node. */
+export interface WantedWsLink {
+  id: number;
+  owner: number;
+  adminId: number;
+}
+
+/**
+ * A link row on this node. A `displaced` row is one that holds an id the
+ * master uses for a different link: it keeps its owner and its account and
+ * only gets a new row id.
+ */
+export interface LocalWsLink {
+  id: number;
+  owner: number;
+  adminId: number;
+  displaced?: boolean;
+}
+
+export interface WsLinkPlan {
+  /** The master's links to write. `currentAdminId` is what the row holds now, null when there is none. */
+  apply: Array<WantedWsLink & { currentAdminId: number | null; displaces: boolean }>;
+  /** The master's links that are left out, and why. Nothing is changed for them. */
+  skipped: Array<{ id: number; reason: string }>;
+}
+
+/**
+ * Decides, before anything is written, which of the master's world server
+ * account links can be brought over. A world server account can be linked
+ * once (unique key), so a link is left out when the account it points at is
+ * held by a row that is not going to give it up. Leaving one out can make
+ * another impossible, so this is repeated until nothing changes. What is
+ * left can be applied as a whole: every account it needs is free, or is
+ * given up by a row in the same plan (two links swapping accounts).
+ */
+export function planWsAdminLinks(wanted: WantedWsLink[], local: LocalWsLink[]): WsLinkPlan {
+  const skipped: Array<{ id: number; reason: string }> = [];
+  const byId = new Map<number, WantedWsLink>();
+  const byAdmin = new Map<number, number>();
+  const whole = (n: number) => Number.isInteger(n) && n > 0;
+  for (const w of wanted) {
+    if (!whole(w.id) || !whole(w.owner) || !whole(w.adminId)) continue;
+    if (byId.has(w.id)) continue;
+    const other = byAdmin.get(w.adminId);
+    if (other !== undefined) {
+      skipped.push({ id: w.id, reason: `the master's link ${other} points at the same world server account (${w.adminId})` });
+      continue;
+    }
+    byId.set(w.id, w);
+    byAdmin.set(w.adminId, w.id);
+  }
+
+  let changed = true;
+  while (changed) {
+    changed = false;
+    for (const w of Array.from(byId.values())) {
+      const holder = local.find((l) => l.adminId === w.adminId && !(l.id === w.id && !l.displaced));
+      if (!holder) continue;
+      const holderMovesTo = holder.displaced ? undefined : byId.get(holder.id);
+      if (holderMovesTo && holderMovesTo.adminId !== holder.adminId) continue;
+      byId.delete(w.id);
+      skipped.push({
+        id: w.id,
+        reason: `world server account ${w.adminId} is linked here by row ${holder.id} (website account ${holder.owner})`,
+      });
+      changed = true;
+    }
+  }
+
+  const apply = Array.from(byId.values()).map((w) => {
+    const current = local.find((l) => l.id === w.id && !l.displaced);
+    return {
+      ...w,
+      currentAdminId: current ? current.adminId : null,
+      displaces: local.some((l) => l.id === w.id && l.displaced === true),
+    };
+  });
+  return { apply, skipped };
+}

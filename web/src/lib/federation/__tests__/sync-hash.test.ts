@@ -11,7 +11,7 @@ import {
   SyncCollections,
 } from "../sync-hash";
 import { generateKeyPair, signMessage, verifyMessage } from "../crypto";
-import { collectionsForTier, mayReceiveFullSync, passwordSyncRecipients } from "../sync-export";
+import { collectionsForTier, mayReceiveFullSync, mayReceiveGameLogins, passwordSyncRecipients } from "../sync-export";
 
 const H1 = "0123456789abcdef0123456789abcdef";
 const H2 = "fedcba9876543210fedcba9876543210";
@@ -101,20 +101,74 @@ test("a mesh export hashes differently from the full export", () => {
   assert.notEqual(computeStableHash(collectionsForTier("mesh", full)), computeStableHash(full));
 });
 
-test("a password hash is pushed only to the nodes that also get hashes in the full sync", () => {
+const reporting = { federationProtocol: 3, reportedSecondsAgo: 30 };
+
+test("a password hash is pushed only to the nodes that also get game logins in the full sync", () => {
   const peers = [
-    { nodeId: 2, nodeTier: "official" },
-    { nodeId: 13, nodeTier: "mesh" },
-    { nodeId: 14, nodeTier: null },
-    { nodeId: 15, nodeTier: "Official" },
-    { nodeId: 16, nodeTier: "" },
-    { nodeId: 17 },
-    { nodeId: 18, nodeTier: "official" },
+    { nodeId: 2, nodeTier: "official", ...reporting },
+    { nodeId: 13, nodeTier: "mesh", ...reporting },
+    { nodeId: 14, nodeTier: null, ...reporting },
+    { nodeId: 15, nodeTier: "Official", ...reporting },
+    { nodeId: 16, nodeTier: "", ...reporting },
+    { nodeId: 17, ...reporting },
+    { nodeId: 18, nodeTier: "official", ...reporting },
+    // Official, but on a version from before the rules these hashes come with.
+    { nodeId: 19, nodeTier: "official", federationProtocol: 2, reportedSecondsAgo: 30 },
+    // Official and new, but not heard from in the last few minutes.
+    { nodeId: 20, nodeTier: "official", federationProtocol: 3, reportedSecondsAgo: 400 },
+    // Official, never reported.
+    { nodeId: 21, nodeTier: "official" },
   ];
-  const chosen = passwordSyncRecipients(peers);
+  const chosen = passwordSyncRecipients(true, peers);
   assert.deepEqual(chosen.map((p) => p.nodeId), [2, 18]);
   for (const p of peers) {
-    assert.equal(chosen.includes(p), mayReceiveFullSync(p.nodeTier));
+    assert.equal(chosen.includes(p), mayReceiveGameLogins(true, p));
   }
-  assert.deepEqual(passwordSyncRecipients([]), []);
+  assert.deepEqual(passwordSyncRecipients(true, []), []);
+  // A standby pushes to nobody, and neither does a node that does not know its role.
+  assert.deepEqual(passwordSyncRecipients(false, peers), []);
+  assert.deepEqual(passwordSyncRecipients(null, peers), []);
+  assert.deepEqual(passwordSyncRecipients(undefined, peers), []);
+});
+
+test("game logins go from the master to an official node that reported the needed version just now", () => {
+  const ok = { nodeTier: "official", federationProtocol: 3, reportedSecondsAgo: 0 };
+  assert.equal(mayReceiveGameLogins(true, ok), true);
+  assert.equal(mayReceiveGameLogins(true, { ...ok, federationProtocol: 4 }), true);
+  assert.equal(mayReceiveGameLogins(true, { ...ok, reportedSecondsAgo: 180 }), true);
+  // Not from a standby.
+  assert.equal(mayReceiveGameLogins(false, ok), false);
+  assert.equal(mayReceiveGameLogins(null, ok), false);
+  // Not to a mesh node.
+  assert.equal(mayReceiveGameLogins(true, { ...ok, nodeTier: "mesh" }), false);
+  // Not to an older version, or to one that never said.
+  for (const federationProtocol of [2, 1, 0, null, undefined, NaN]) {
+    assert.equal(mayReceiveGameLogins(true, { ...ok, federationProtocol }), false);
+  }
+  // Not on a report that is old, missing, or from the future.
+  for (const reportedSecondsAgo of [181, 86400, null, undefined, NaN, -61]) {
+    assert.equal(mayReceiveGameLogins(true, { ...ok, reportedSecondsAgo }), false);
+  }
+});
+
+test("an official node that may not have game logins still gets everything else", () => {
+  const full = {
+    accounts: [{ id: 1, account_name: "a", account_password: "$7$x" }],
+    login_links: [{ id: 7, platform_account_id: 5, login_account_id: 1 }],
+    servers: [{ id: 3, short_name: "srv" }],
+    admins: [{ id: 2, account_name: "op", account_password: "$7$y" }],
+    profiles: [{ short_name: "srv", description: "d" }],
+    platform_accounts: [{ id: 5, username: "u" }],
+    oauth_links: [{ id: 6, provider: "discord", provider_user_id: "123" }],
+    ws_admin_links: [{ id: 8, platform_account_id: 5, login_server_admin_id: 2 }],
+    platform_admins: [{ id: 9, login_account_id: 5, role: "admin" }],
+  };
+  assert.deepEqual(collectionsForTier("official", full, true), full);
+  const out = collectionsForTier("official", full, false);
+  // Sent as empty lists, never left out: an older receiver walks them unguarded.
+  assert.deepEqual(out, { ...full, accounts: [], login_links: [] });
+  assert.ok(!JSON.stringify(out.accounts).includes("$7$"));
+  // A mesh node gets the public collections either way.
+  assert.deepEqual(collectionsForTier("mesh", full, true), collectionsForTier("mesh", full, false));
+  assert.deepEqual(collectionsForTier("mesh", full, false).accounts, []);
 });

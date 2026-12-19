@@ -20,13 +20,14 @@ import { getSelfNode, getActivePeers, updatePeerSyncSeq, auditLog } from "./node
 import { getLatestSeq, pruneChangelog, pruneAuditLog } from "./changelog";
 import { computeStableHash, computeVolatileHash, computeStableCollectionHashes, unchangedSignatureMessage, type SyncCondition } from "./sync-hash";
 import {
-  acceptsGameLogins, accountApplyMode, accountKey, managedFlag, parseRev, parseSyncedAccount,
-  planAccountWrite, planLinkApply, removableLinkIds, type LocalLink,
+  acceptsGameLogins, accountApplyMode, accountKey, managedFlag, parseSyncedAccount,
+  planAccountWrite, planLinkApply, readRev, removableLinks, type LocalLink,
 } from "./sync-accounts";
+import { noteHeldBack } from "./credential-order";
 import { DISABLED_PASSWORD } from "@/lib/game-login";
 import { attachWaitingProfiles } from "@/lib/server-profile-store";
-import { mayBeChangedBy, recordMissingOrigins, recordWorldOrigin, REGISTERED_HERE } from "@/lib/world-origin";
-import { buildAdminIdMap, remapAdminId, pickServerWinners, isForeignOwner } from "./sync-remap";
+import { mayBeChangedBy, recordMissingOrigins, recordWorldOrigin, worldsWithoutOrigin, REGISTERED_HERE } from "@/lib/world-origin";
+import { buildAdminIdMap, remapAdminId, pickServerWinners, isForeignOwner, planWsAdminLinks, type LocalWsLink, type WantedWsLink } from "./sync-remap";
 import { verifyMessage } from "./crypto";
 import { cacheGet, cacheSet, cacheDel } from "@/lib/redis";
 import { randomBytes } from "crypto";
@@ -105,6 +106,8 @@ interface HeartbeatResponse {
   software_version?: string;
   federation_protocol?: number;
   updater_status?: unknown;
+  /** What the node holds in the way of game login passwords (credential-order.ts). */
+  credentials?: unknown;
   desired_version_stable?: string | null;
   desired_version_canary?: string | null;
   desired_updated_at?: string | null;
@@ -166,6 +169,15 @@ function reportUnlistedWorlds(sourceNodeId: number, shortNames: string[]): void 
     `[sync_data] node ${sourceNodeId} no longer lists ${shortNames.length} world(s) this node has a copy of: `
     + `${shortNames.slice(0, 20).join(", ")}. The rows and their profiles are kept; they are no longer offered as up.`
   );
+}
+
+/** Said when the list changes, not every minute. */
+const lastReports = new Map<string, string>();
+function reportOnChange(topic: string, items: string[], say: (items: string[]) => string): void {
+  const key = items.slice().sort().join("|");
+  if ((lastReports.get(topic) || "") === key) return;
+  lastReports.set(topic, key);
+  if (items.length > 0) console.warn(say(items));
 }
 
 /** Waiting profiles nobody can match are reported when the list changes, not every minute. */
@@ -366,8 +378,9 @@ async function runSyncCycleOnce(): Promise<SyncCycleResult> {
             [shortName]
           ) as unknown as [Array<{ id: number; federation_source_node_id: number }>];
           if (rows.length > 0) {
-            // A copy that connects here stays the other node's registration.
-            await recordWorldOrigin(pool, Number(rows[0].id), Number(rows[0].federation_source_node_id));
+            // Routing only. A copy whose origin is on record keeps it: it
+            // stays the other node's registration while it is connected
+            // here. Nothing is recorded for a row without one.
             await pool.execute(`UPDATE login_world_servers SET federation_source_node_id = NULL WHERE id = ?`, [rows[0].id]);
             await pool.execute(`DELETE FROM federation_server_status WHERE world_server_id = ?`, [rows[0].id]);
             reclaimedServers.add(shortName);
@@ -414,6 +427,7 @@ async function runSyncCycleOnce(): Promise<SyncCycleResult> {
         software_version: hb.data.software_version,
         federation_protocol: hb.data.federation_protocol,
         updater_status: hb.data.updater_status,
+        credentials: hb.data.credentials,
       });
 
       // First contact after the peer upgraded to >= 1.7.0: send our status now
@@ -683,23 +697,34 @@ async function runSyncCycleOnce(): Promise<SyncCycleResult> {
     if (blankResult.affectedRows > 0) {
       console.log(`[housekeeping] purged ${blankResult.affectedRows} blank-name login_server_admins`);
     }
-    // A copy of another node's world that is also registered here: the row
-    // registered here is the one in use. The copy is removed only when it is
-    // nothing but a copy: it came from another node and no profile, claim or
-    // probe setting hangs on it. Anything else is left where it is.
-    const [dupResult] = await pool.execute(
-      `DELETE fed FROM login_world_servers fed
-       INNER JOIN login_world_servers loc ON loc.short_name = fed.short_name
-         AND (loc.federation_source_node_id IS NULL OR loc.federation_source_node_id = 0)
-       INNER JOIN world_server_origins o ON o.world_server_id = fed.id AND o.origin_node_id > 0
-       LEFT JOIN server_profiles sp ON sp.world_server_id = fed.id
-       LEFT JOIN server_claims sc ON sc.world_server_id = fed.id
-       LEFT JOIN world_client_probe_optout po ON po.world_server_id = fed.id
-       WHERE fed.federation_source_node_id IS NOT NULL AND fed.federation_source_node_id > 0
-         AND sp.id IS NULL AND sc.id IS NULL AND po.world_server_id IS NULL`
-    ) as unknown as [{ affectedRows: number }];
-    if (dupResult.affectedRows > 0) {
-      console.log(`[housekeeping] removed ${dupResult.affectedRows} bare cop${dupResult.affectedRows === 1 ? "y" : "ies"} of worlds that are registered here`);
+    // Two rows for one world (the same short name, one registered or
+    // connected here and one routed through another node) are left as they
+    // are. Older versions removed the routed one. Nothing here can tell that
+    // it is only a leftover copy and not a world somebody owns, so it is
+    // reported for an admin to look at and never removed by the sync.
+    try {
+      const [dupRows] = await pool.execute(
+        `SELECT fed.id, fed.short_name
+           FROM login_world_servers fed
+           JOIN login_world_servers loc ON loc.short_name = fed.short_name AND loc.id <> fed.id
+            AND (loc.federation_source_node_id IS NULL OR loc.federation_source_node_id = 0)
+          WHERE fed.federation_source_node_id > 0
+          ORDER BY fed.id`
+      ) as unknown as [Array<{ id: number; short_name: string }>];
+      reportOnChange("duplicate-worlds", dupRows.map((r) => `${r.short_name} (id ${r.id})`), (items) =>
+        `[housekeeping] ${items.length} world row(s) routed through another node have the same short name as a world connected here: `
+        + `${items.slice(0, 20).join(", ")}. Both rows are kept; nothing removes them automatically.`
+      );
+      // Worlds from before origins were recorded, routed through another
+      // node and never connected here: nobody is assumed to own them, so no
+      // node can change them until an admin records where they came from.
+      const unknown = await worldsWithoutOrigin();
+      reportOnChange("worlds-without-origin", unknown.map((w) => `${w.shortName} (id ${w.id}, through node ${w.routedThrough})`), (items) =>
+        `[housekeeping] ${items.length} world(s) have no origin on record and are protected from changes by other nodes: `
+        + `${items.slice(0, 20).join(", ")}. See docs/game-logins.md, "Worlds without an origin".`
+      );
+    } catch (err) {
+      errors.push(`looking for duplicate and unplaced worlds failed: ${err instanceof Error ? err.message : String(err)}`);
     }
 
     // What another node said about a world stops counting when that node has
@@ -864,6 +889,8 @@ async function applyFullDataSync(data: SyncDataResponse, sourceNodeId: number): 
     // Only their links are taken further down.
     const reconciledLogins = new Set<number>();
     let heldBack = 0;
+    let unnumberedRefused = 0;
+    let badRevs = 0;
 
     const conflicts: Array<{ id: number; incoming: string; held: string }> = [];
     let disabledHere = 0;
@@ -875,6 +902,16 @@ async function applyFullDataSync(data: SyncDataResponse, sourceNodeId: number): 
           continue;
         }
         const { id: incomingId, name, source: srcLs } = parsed;
+        // credential_rev counts the master's password changes. A master too
+        // old to count sends none. A value that is there and is not a
+        // number is neither: the row is refused, not treated as an old one.
+        const sentRev = readRev(acct.credential_rev);
+        if (sentRev.state === "invalid") {
+          badRevs++;
+          skipped++;
+          continue;
+        }
+        const rev = sentRev.state === "numbered" ? sentRev.rev : null;
         const incomingManaged = managedFlag(acct.password_managed);
         const mode = accountApplyMode({ senderIsMaster, receiverIsMaster: isMasterNode, incomingManaged });
         if (mode === "skip") {
@@ -931,9 +968,6 @@ async function applyFullDataSync(data: SyncDataResponse, sourceNodeId: number): 
           console.log(`[sync_data] ${name} (${srcLs}) takes the master's id: ${localIdForIdentity} -> ${incomingId}`);
         }
 
-        // credential_rev counts the master's password changes. A master too
-        // old to count sends none, and its copy is taken as before.
-        const rev = parseRev(acct.credential_rev);
         let affected = 0;
         if (plan === "insert") {
           const [res] = await conn.execute(
@@ -953,7 +987,11 @@ async function applyFullDataSync(data: SyncDataResponse, sourceNodeId: number): 
         } else {
           // The row has to be the login the master means, id and name both,
           // and this node must not already hold a newer password for it (a
-          // push that overtook this copy on its way here).
+          // push that overtook this copy on its way here). A copy with no
+          // number, from a master too old to count, is taken only for a
+          // login held here without a number, not set on the website and
+          // not switched off: it never replaces a numbered password and
+          // never switches a login back on (revAllows in sync-accounts.ts).
           const [res] = await conn.execute(
             `UPDATE login_accounts
                 SET account_password = ?, account_email = ?,
@@ -961,7 +999,8 @@ async function applyFullDataSync(data: SyncDataResponse, sourceNodeId: number): 
                     credential_rev = COALESCE(?, credential_rev),
                     last_login_date = ?, updated_at = ?
               WHERE id = ? AND account_name = ? AND source_loginserver = ?
-                AND (? IS NULL OR credential_rev <= ?)`,
+                AND ((? IS NOT NULL AND credential_rev <= ?)
+                  OR (? IS NULL AND credential_rev = 0 AND password_managed = 0 AND account_password <> ?))`,
             [
               acct.account_password as string, (acct.account_email as string) || "",
               flag,
@@ -969,11 +1008,14 @@ async function applyFullDataSync(data: SyncDataResponse, sourceNodeId: number): 
               toMySQLDatetime(acct.last_login_date),
               toMySQLDatetime(acct.updated_at),
               incomingId, name, srcLs,
-              rev, rev,
+              rev, rev, rev, DISABLED_PASSWORD,
             ] as (string | number | null)[]
           ) as unknown as [{ affectedRows: number }];
           affected = res.affectedRows;
-          if (affected === 0) heldBack++;
+          if (affected === 0) {
+            if (rev === null) unnumberedRefused++;
+            else heldBack++;
+          }
         }
         // Under the master's id and identity now, whether or not this copy
         // was the newest: its link may be taken.
@@ -989,6 +1031,23 @@ async function applyFullDataSync(data: SyncDataResponse, sourceNodeId: number): 
     if (heldBack > 0) {
       skipped += heldBack;
       console.log(`[sync_data] ${heldBack} login(s) kept as they are: this node already holds a newer password than the copy that arrived`);
+    }
+    if (unnumberedRefused > 0) {
+      skipped += unnumberedRefused;
+      console.warn(`[sync_data] ${unnumberedRefused} login(s) kept as they are: the copy that arrived has no number (a master on an older version) and the login here is numbered, set on the website or switched off`);
+    }
+    if (badRevs > 0) {
+      console.warn(`[sync_data] ${badRevs} login(s) from node ${sourceNodeId} refused: credential_rev is not a number`);
+    }
+    if (takesLogins) {
+      // Reported to the master with the next heartbeat: a standby that holds
+      // newer passwords than the master is what a restore of the master's
+      // database from a backup looks like (credential-order.ts).
+      try {
+        await noteHeldBack(heldBack + unnumberedRefused);
+      } catch (err) {
+        console.error("[sync_data] noting the logins that were kept back failed:", err);
+      }
     }
     if (conflicts.length > 0) {
       // Not an error that a retry would fix, so it does not hold the rest
@@ -1062,17 +1121,33 @@ async function applyFullDataSync(data: SyncDataResponse, sourceNodeId: number): 
       }
     }
 
-    // Remove admins from this source that no longer exist on the peer
+    // A world server account this node has as the sender's copy, which the
+    // sender no longer lists, is removed only when nothing here points at
+    // it: no world, no link to a website account and no profile. One that
+    // is still in use stays, with whatever hangs on it, and is reported.
+    // The statement checks that itself, against the rows as they are.
     if (syncedAdminNames.size > 0) {
       const [existingAdmins] = await conn.execute(
         `SELECT id, account_name FROM login_server_admins WHERE federation_source_node_id = ?`,
         [sourceNodeId]
       ) as unknown as [Array<{ id: number; account_name: string }>];
+      const keptInUse: string[] = [];
       for (const row of existingAdmins) {
-        if (!syncedAdminNames.has(row.account_name)) {
-          await conn.execute(`DELETE FROM login_server_admins WHERE id = ?`, [row.id]);
-        }
+        if (syncedAdminNames.has(row.account_name)) continue;
+        const [gone] = await conn.execute(
+          `DELETE a FROM login_server_admins a
+            WHERE a.id = ? AND a.federation_source_node_id = ?
+              AND NOT EXISTS (SELECT 1 FROM login_world_servers w WHERE w.login_server_admin_id = a.id)
+              AND NOT EXISTS (SELECT 1 FROM world_server_admin_links l WHERE l.login_server_admin_id = a.id)
+              AND NOT EXISTS (SELECT 1 FROM server_profiles p WHERE p.login_server_admin_id = a.id)`,
+          [row.id, sourceNodeId]
+        ) as unknown as [{ affectedRows: number }];
+        if (gone.affectedRows === 0) keptInUse.push(`${row.account_name} (id ${row.id})`);
       }
+      reportOnChange(`admins-kept:${sourceNodeId}`, keptInUse, (items) =>
+        `[sync_data] node ${sourceNodeId} no longer lists ${items.length} world server account(s) that a world, a link or a profile here still points at: `
+        + `${items.slice(0, 20).join(", ")}. They are kept.`
+      );
     }
 
     // Source admin id -> local admin id. Re-applied on every full apply, so rows
@@ -1384,20 +1459,29 @@ async function applyFullDataSync(data: SyncDataResponse, sourceNodeId: number): 
     if (takesLogins && Array.isArray(data.login_links)) {
       let linksHeld = 0;
       const masterLinkIds: number[] = [];
+      // Logins with a link on the master's list that this node did not
+      // store in this pass. The link this node already has for such a login
+      // is not removed further down (removableLinks).
+      const loginsWaiting = new Set<number>();
       for (const ll of data.login_links) {
+        let inLinkSavepoint = false;
+        const loginId = Number(ll.login_account_id);
         try {
           const linkId = Number(ll.id);
           const ownerId = Number(ll.platform_account_id);
-          const loginId = Number(ll.login_account_id);
           if (![linkId, ownerId, loginId].every((n) => Number.isInteger(n) && n > 0)) {
             skipped++;
             continue;
           }
           // On the master's list, whether or not it can be stored here now.
           masterLinkIds.push(linkId);
-          if (blocked(ownerId)) continue;
+          if (blocked(ownerId)) {
+            loginsWaiting.add(loginId);
+            continue;
+          }
           if (!reconciledLogins.has(loginId)) {
             linksHeld++;
+            loginsWaiting.add(loginId);
             continue;
           }
 
@@ -1420,9 +1504,13 @@ async function applyFullDataSync(data: SyncDataResponse, sourceNodeId: number): 
             byLogin: asLocal(near.find((r) => Number(r.login_account_id) === loginId)),
             masterNodeId: sourceNodeId,
           });
+          // Replacing a link takes more than one statement (remove the old
+          // row, move one out of the way, write the master's). They happen
+          // together or not at all.
+          await conn.query(`SAVEPOINT link_apply`);
+          inLinkSavepoint = true;
           for (const id of plan.remove) {
             await conn.execute(`DELETE FROM account_login_links WHERE id = ?`, [id]);
-            console.log(`[sync_data] link ${id} replaced by the master's link ${linkId} for login ${loginId}`);
           }
           for (const id of plan.move) {
             await moveRowToFreshId(conn, "account_login_links", id, `made on this node; the master uses id ${linkId} for login ${loginId}`);
@@ -1453,10 +1541,23 @@ async function applyFullDataSync(data: SyncDataResponse, sourceNodeId: number): 
               [ownerId, provenAt, sourceNodeId, linkId, loginId] as (string | number | null)[]
             );
           }
+          await conn.query(`RELEASE SAVEPOINT link_apply`);
+          inLinkSavepoint = false;
+          for (const id of plan.remove) {
+            console.log(`[sync_data] link ${id} replaced by the master's link ${linkId} for login ${loginId}`);
+          }
           applied++;
         } catch (err) {
+          if (inLinkSavepoint) {
+            try {
+              await conn.query(`ROLLBACK TO SAVEPOINT link_apply`);
+            } catch (undoErr) {
+              console.error(`[sync_data] undoing the half-applied link ${ll.id} failed:`, undoErr);
+            }
+          }
           rowErrors++;
-          console.error(`[sync_data] login_links error for id ${ll.id}:`, err);
+          if (Number.isInteger(loginId) && loginId > 0) loginsWaiting.add(loginId);
+          console.error(`[sync_data] login_links error for id ${ll.id}, left as it was:`, err);
         }
       }
       if (linksHeld > 0) {
@@ -1471,9 +1572,16 @@ async function applyFullDataSync(data: SyncDataResponse, sourceNodeId: number): 
       if (Array.isArray(data.complete) && data.complete.includes("login_links")) {
         try {
           const [received] = await conn.execute(
-            `SELECT id FROM account_login_links WHERE received_from_node_id = ?`, [sourceNodeId]
-          ) as unknown as [Array<{ id: number }>];
-          const gone = removableLinkIds(masterLinkIds, received.map((r) => Number(r.id)));
+            `SELECT id, login_account_id FROM account_login_links WHERE received_from_node_id = ?`, [sourceNodeId]
+          ) as unknown as [Array<{ id: number; login_account_id: number }>];
+          const gone = removableLinks(
+            masterLinkIds,
+            received.map((r) => ({ id: Number(r.id), loginAccountId: Number(r.login_account_id) })),
+            loginsWaiting
+          );
+          if (gone.waiting > 0) {
+            console.log(`[sync_data] ${gone.waiting} link(s) the master has replaced are kept for now: the master's new link for their login is not stored here yet`);
+          }
           if (gone.refused) {
             console.warn(`[sync_data] ${gone.ids.length} link(s) taken from the master are no longer on its list, too many to remove at once; left alone`);
           } else {
@@ -1536,88 +1644,113 @@ async function applyFullDataSync(data: SyncDataResponse, sourceNodeId: number): 
       }
     }
 
-    // Upsert world_server_admin_links
+    // Links between website accounts and world server accounts, from the
+    // master. A world server account can be linked once (unique key), and
+    // rows written by older versions hold the master's own account ids, so
+    // bringing these over can mean moving several rows at once. All of it
+    // is decided first (planWsAdminLinks in sync-remap.ts): a link whose
+    // account is held by a row that will not give it up is left out before
+    // anything is touched. What remains is applied inside a savepoint and
+    // undone as a whole if any step fails, so a row is never left pointing
+    // at no account.
     if (takesLogins && data.ws_admin_links && data.ws_admin_links.length > 0) {
-      // 1. A local link holding a master link's id moves to a fresh id: one
-      //    of another platform account, or one pointing at a world admin
-      //    created on this node (rows synced by older versions hold the
-      //    master's raw admin id, never a different local admin's).
+      const wanted: Array<WantedWsLink & { sourceAdminId: number; linkedAt: unknown }> = [];
       for (const wl of data.ws_admin_links) {
-        if (!wl.id || blockedAccounts.has(Number(wl.platform_account_id))) continue;
+        if (!wl.id || blocked(wl.platform_account_id)) continue;
+        const target = localAdminId(wl.login_server_admin_id, `ws_admin_link ${wl.id}`);
+        if (!target) continue;
+        wanted.push({
+          id: Number(wl.id),
+          owner: Number(wl.platform_account_id),
+          adminId: target,
+          sourceAdminId: Number(wl.login_server_admin_id),
+          linkedAt: wl.linked_at,
+        });
+      }
+      try {
+        const [localRows] = await conn.execute(
+          `SELECT l.id, l.platform_account_id AS owner, l.login_server_admin_id AS admin_id,
+                  a.id AS admin_row, a.federation_source_node_id AS admin_src
+             FROM world_server_admin_links l
+             LEFT JOIN login_server_admins a ON a.id = l.login_server_admin_id`
+        ) as unknown as [Array<{ id: number; owner: number; admin_id: number; admin_row: number | null; admin_src: number | null }>];
+        const wantedById = new Map(wanted.map((w) => [w.id, w]));
+        const local: LocalWsLink[] = localRows.map((r) => {
+          const w = wantedById.get(Number(r.id));
+          // A local row under an id the master uses for another link keeps
+          // its owner and its account and only gets a new row id: one of
+          // another website account, or one pointing at a world server
+          // account made on this node (rows from older versions hold the
+          // master's raw account id, never a different local account's).
+          const localAdmin = !!w && r.admin_row !== null && !(Number(r.admin_src) > 0)
+            && Number(r.admin_id) !== w.sourceAdminId && Number(r.admin_id) !== w.adminId;
+          return {
+            id: Number(r.id),
+            owner: Number(r.owner),
+            adminId: Number(r.admin_id),
+            displaced: !!w && (isForeignOwner(r.owner, w.owner) || localAdmin),
+          };
+        });
+        const plan = planWsAdminLinks(wanted, local);
+        if (plan.skipped.length > 0) skipped += plan.skipped.length;
+        reportOnChange(`ws-links-skipped:${sourceNodeId}`, plan.skipped.map((k) => `link ${k.id}: ${k.reason}`), (items) =>
+          `[sync_data] ${items.length} world server account link(s) from the master left as they are: ${items.slice(0, 20).join("; ")}`
+        );
+
+        await conn.query(`SAVEPOINT ws_links`);
+        const corrected: string[] = [];
         try {
-          const target = remapAdminId(adminIdMap, wl.login_server_admin_id);
-          const [rows] = await conn.execute(
-            `SELECT l.platform_account_id AS owner, l.login_server_admin_id AS admin_id, a.id AS admin_row, a.federation_source_node_id AS admin_src
-             FROM world_server_admin_links l LEFT JOIN login_server_admins a ON a.id = l.login_server_admin_id
-             WHERE l.id = ? LIMIT 1`,
-            [wl.id] as number[]
-          ) as unknown as [Array<{ owner: number; admin_id: number; admin_row: number | null; admin_src: number | null }>];
-          if (rows.length === 0) continue;
-          const r = rows[0];
-          const localAdmin = r.admin_row !== null && !(Number(r.admin_src) > 0) &&
-            Number(r.admin_id) !== Number(wl.login_server_admin_id) && Number(r.admin_id) !== target;
-          if (isForeignOwner(r.owner, wl.platform_account_id) || localAdmin) {
-            await moveRowToFreshId(conn, "world_server_admin_links", wl.id,
-              `platform account ${r.owner}, admin ${r.admin_id}; master row ${wl.id} is platform account ${wl.platform_account_id}`);
+          for (const a of plan.apply) {
+            if (!a.displaces) continue;
+            await moveRowToFreshId(conn, "world_server_admin_links", a.id, `the master uses row ${a.id} for website account ${a.owner}`);
+          }
+          // Rows whose account is about to change are first put on a value
+          // no account has, so two corrections cannot block each other (two
+          // links swapping accounts). The savepoint makes sure none stays there.
+          for (const a of plan.apply) {
+            if (a.currentAdminId === null || a.currentAdminId === a.adminId) continue;
+            await conn.execute(
+              `UPDATE world_server_admin_links SET login_server_admin_id = ? WHERE id = ?`,
+              [WS_LINK_PARK_BASE + a.id, a.id]
+            );
+            corrected.push(`${a.id} -> local admin ${a.adminId}`);
+          }
+          // A plain UPDATE of the row or a plain INSERT, never "insert or
+          // update": if the rows changed since they were read and a unique
+          // key is in the way, the statement fails and everything above is
+          // undone, where an upsert would rewrite whichever row holds the key.
+          let wsChanged = 0;
+          for (const a of plan.apply) {
+            const w = wantedById.get(a.id)!;
+            if (a.currentAdminId === null) {
+              await conn.execute(
+                `INSERT INTO world_server_admin_links (id, platform_account_id, login_server_admin_id, linked_at)
+                 VALUES (?, ?, ?, ?)`,
+                [a.id, a.owner, a.adminId, toMySQLDatetime(w.linkedAt)] as (string | number | null)[]
+              );
+              wsChanged++;
+              continue;
+            }
+            const [res] = await conn.execute(
+              `UPDATE world_server_admin_links SET platform_account_id = ?, login_server_admin_id = ? WHERE id = ?`,
+              [a.owner, a.adminId, a.id]
+            ) as unknown as [{ affectedRows: number }];
+            if (res.affectedRows === 0) throw new Error(`link ${a.id} is no longer there`);
+            if (a.currentAdminId !== a.adminId) wsChanged++;
+          }
+          await conn.query(`RELEASE SAVEPOINT ws_links`);
+          applied += wsChanged;
+          if (corrected.length > 0) {
+            console.log(`[sync_data] ws_admin_links: login_server_admin_id corrected for link ${corrected.join(", link ")}`);
           }
         } catch (err) {
+          await conn.query(`ROLLBACK TO SAVEPOINT ws_links`);
           rowErrors++;
-          console.error(`[sync_data] ws_admin_link ${wl.id} local row check error:`, err);
+          console.error(`[sync_data] bringing over world server account links failed, none of them was changed:`, err);
         }
-      }
-      // 2. Older versions stored the master's admin ids here. Before correcting
-      //    them, park the master's link rows whose admin id is about to change
-      //    on a value no admin has, so the unique login_server_admin_id cannot
-      //    make two corrections block each other (e.g. two links swapping ids).
-      //    Parked rows are kept; one whose correction is then skipped points at
-      //    no admin rather than at someone else's.
-      for (const wl of data.ws_admin_links) {
-        const target = remapAdminId(adminIdMap, wl.login_server_admin_id);
-        if (!wl.id || !target || blockedAccounts.has(Number(wl.platform_account_id))) continue;
-        try {
-          const [res] = await conn.execute(
-            `UPDATE world_server_admin_links SET login_server_admin_id = ? WHERE id = ? AND platform_account_id = ? AND login_server_admin_id != ?`,
-            [WS_LINK_PARK_BASE + Number(wl.id), wl.id, wl.platform_account_id, target] as number[]
-          ) as unknown as [{ affectedRows: number }];
-          if (res.affectedRows > 0) console.log(`[sync_data] ws_admin_link ${wl.id}: correcting login_server_admin_id to local admin ${target}`);
-        } catch (err) {
-          rowErrors++;
-          console.error(`[sync_data] ws_admin_link ${wl.id} park error:`, err);
-        }
-      }
-      // 3. Upsert, pointing at this node's copy of the admin
-      for (const wl of data.ws_admin_links) {
-        try {
-          if (blocked(wl.platform_account_id)) continue;
-          const linkAdminId = localAdminId(wl.login_server_admin_id, `ws_admin_link ${wl.id}`);
-          if (!linkAdminId) continue;
-          // login_server_admin_id is unique: never take over another link row
-          const [holder] = await conn.execute(
-            `SELECT id, platform_account_id FROM world_server_admin_links WHERE login_server_admin_id = ? AND id != ? LIMIT 1`,
-            [linkAdminId, wl.id] as number[]
-          ) as unknown as [Array<{ id: number; platform_account_id: number }>];
-          if (holder.length > 0) {
-            skipped++;
-            console.warn(`[sync_data] ws_admin_link ${wl.id}: local admin ${linkAdminId} is already linked by row ${holder[0].id} (platform account ${holder[0].platform_account_id}); left as is`);
-            continue;
-          }
-          await conn.execute(
-            `INSERT INTO world_server_admin_links (id, platform_account_id, login_server_admin_id, linked_at)
-             VALUES (?, ?, ?, ?)
-             ON DUPLICATE KEY UPDATE
-               platform_account_id = VALUES(platform_account_id),
-               login_server_admin_id = VALUES(login_server_admin_id)`,
-            [
-              wl.id, wl.platform_account_id, linkAdminId,
-              toMySQLDatetime(wl.linked_at),
-            ] as (string | number | null)[]
-          );
-          const [r] = await conn.execute(`SELECT ROW_COUNT() as c`) as unknown as [Array<{ c: number }>];
-          if (r[0].c > 0) applied++;
-        } catch (err) {
-          rowErrors++;
-          console.error(`[sync_data] ws_admin_links upsert error for id ${wl.id}:`, err);
-        }
+      } catch (err) {
+        rowErrors++;
+        console.error(`[sync_data] reading world server account links failed:`, err);
       }
     }
 
