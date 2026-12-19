@@ -30,8 +30,24 @@ export async function forgetHeldBack(): Promise<void> {
   await cacheDel(HELD_BACK_KEY);
 }
 
-/** True when no held-back count is remembered: the next sync from the master must apply in full. */
+const UNRESOLVED = "unresolved";
+
+/**
+ * Called by the sync when it went through the master's game logins but some
+ * could not be compared with the ones here (refused, id held by another
+ * login, a claim). The count stays unknown in the report, but the sync is
+ * not made to apply the master's data in full every minute for it: the
+ * next full apply (the master's data changed, or the remembered state ran
+ * out) looks again.
+ */
+export async function noteHeldBackUnresolved(): Promise<void> {
+  await cacheSet(HELD_BACK_KEY, UNRESOLVED, HELD_BACK_TTL_SECONDS);
+}
+
+/** True when nothing is remembered at all: the next sync from the master must apply in full. */
 export async function heldBackMissing(): Promise<boolean> {
+  const raw = await cacheGet(HELD_BACK_KEY);
+  if (raw === UNRESOLVED) return false;
   return (await readHeldBack()) === null;
 }
 

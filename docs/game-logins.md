@@ -257,12 +257,17 @@ maintenance window with the sync paused on both nodes, from just before the
 final lists ("Lists to keep for a release") until both upgrades are done and
 compared. Tell the world operators first that world server accounts,
 profiles and banners should not be changed during the window (logins and
-worlds go on as normal). On each node, in `/opt/eqemu` (add
+worlds go on as normal). Once they have been told, a node that runs
+`docker-compose.release.yml` copies its banners out of the web container
+once more (UPGRADING.md) right before the commands below, because they
+recreate that container and a banner uploaded since the first copy would
+go with it; compare `docker compose exec -T web sh -c 'cd /app/public/uploads/banners && sha256sum *'`
+with the copies. On each node, in `/opt/eqemu` (add
 `-f docker-compose.release.yml` to both `docker compose` commands on a node
 that runs that file):
 
 ```bash
-cp .env ~/env-before-release
+cp -p .env ~/env-before-release      # keeps .env's owner and mode (600)
 sed -i 's/^FEDERATION_SYNC_SECRET=.*/FEDERATION_SYNC_SECRET=/' .env
 docker compose up -d --no-deps web    # recreates the website only; logins go on
 docker compose exec -T web sh -c 'test -z "$FEDERATION_SYNC_SECRET" && echo "sync paused" || echo "STILL SET"'
@@ -279,19 +284,24 @@ admin **Sync Now** button (do not press it on either node until the release
 steps say so) and an operator deleting their own world server account on
 their account page (which is why the operators are told first).
 
-The 1.7.19 loginserver also still writes a world's owner when it
-reconnects, as it always has: a world that reconnects without its world
-server account login can lose its owner there. So owner corrections (the
+The 1.7.3 and 1.7.19 loginservers (on both nodes until each is upgraded)
+also still write a world's owner when it reconnects, as they always have: a
+world that reconnects without its world server account login can lose its
+owner there, or get a different one. Pausing the website's sync does not
+stop that. So owner corrections (the
 "Who owns a world" report) are made after the master's upgrade, not before,
 and the owner lists taken before the release are compared with the owners
-after it. The new standby never clears an owner because the master's row
+after it on both nodes. A cleared owner or an owner changed to a different
+account that nobody can explain stops the release at that point: it is
+sorted out before origins are recorded or the sync is turned back on. The new standby never clears an owner because the master's row
 has none.
 
 After both upgrades, and after the lists taken then have been compared with
 the ones from before, the value goes back: copy the line from
 `~/env-before-release` into `.env` on the master first, then on the
 standby, and recreate the website on each with `docker compose up -d
---no-deps web`. Take a backup of both databases before the window in any
+--no-deps web`. Then `rm -f ~/env-before-release` on both: it holds every
+secret in `.env`. Take a backup of both databases before the window in any
 case.
 
 Do not roll the master's website back to 1.7.19 after this version ran
@@ -314,10 +324,15 @@ around.
 -- 1. Worlds, owners and profiles. On this version, after the upgrade,
 --    replace "NULL AS origin_node_id" with "o.origin_node_id" and add
 --    "LEFT JOIN world_server_origins o ON o.world_server_id = w.id".
-SELECT w.id, w.short_name, w.federation_source_node_id AS routed_through, NULL AS origin_node_id,
+SELECT w.id, w.short_name, w.long_name, w.federation_source_node_id AS routed_through, NULL AS origin_node_id,
+       w.is_server_trusted AS trusted, w.login_server_list_type_id AS list_type,
+       LEFT(SHA2(CONCAT_WS('|', COALESCE(w.long_name, ''), COALESCE(w.tag_description, ''),
+            COALESCE(w.login_server_list_type_id, ''), COALESCE(w.is_server_trusted, ''), COALESCE(w.note, '')), 256), 12)
+         AS world_fingerprint,
        w.login_server_admin_id AS owner_id, a.account_name AS owner,
        LEFT(SHA2(a.account_password, 256), 12) AS owner_fingerprint,
        p.id AS profile_id, p.login_server_admin_id AS profile_owner_id, pa.account_name AS profile_owner,
+       (p.id IS NOT NULL AND COALESCE(p.login_server_admin_id, 0) <> COALESCE(w.login_server_admin_id, 0)) AS profile_owner_differs,
        LEFT(SHA2(CONCAT_WS('|', COALESCE(p.description, ''), COALESCE(p.website_url, ''), COALESCE(p.discord_url, ''),
        COALESCE(SUBSTRING_INDEX(p.banner_image_url, '/', -1), ''), COALESCE(p.expansion_era, ''),
        COALESCE(p.custom_ruleset, ''), COALESCE(p.tags, ''), COALESCE(p.display_tier, ''),
@@ -341,20 +356,25 @@ SELECT p.id, p.world_server_id, p.login_server_admin_id, a.account_name, p.updat
 
 -- 3. Every world server account, own and copied, with where it came from.
 SELECT id, account_name, COALESCE(federation_source_node_id, 0) AS source, registration_date,
-       LEFT(SHA2(account_password, 256), 12) AS fingerprint
+       LEFT(SHA2(account_password, 256), 12) AS fingerprint,
+       LEFT(SHA2(CONCAT_WS('|', COALESCE(first_name, ''), COALESCE(last_name, ''), COALESCE(email, ''),
+            COALESCE(registration_date, '')), 256), 12) AS details_fingerprint
   FROM login_server_admins ORDER BY account_name, id;
 
--- 4. Who can manage each world server account: the website account linked
---    to it, by name, email fingerprint and sign-in fingerprints.
-SELECT a.account_name, a.id AS admin_id, LEFT(SHA2(a.account_password, 256), 12) AS fingerprint,
-       l.platform_account_id, pa.username, LEFT(SHA2(LOWER(pa.email), 256), 12) AS email_fingerprint,
+-- 4. Every link between a website account and a world server account, with
+--    who the website account is (name, email fingerprint, sign-in
+--    fingerprints). Links whose world server account is gone show with an
+--    empty account_name.
+SELECT l.id AS link_id, l.login_server_admin_id AS admin_id, a.account_name,
+       LEFT(SHA2(a.account_password, 256), 12) AS fingerprint,
+       l.platform_account_id, l.linked_at, pa.username, LEFT(SHA2(LOWER(pa.email), 256), 12) AS email_fingerprint,
        (SELECT GROUP_CONCAT(CONCAT(ol.provider, ':', LEFT(SHA2(ol.provider_user_id, 256), 12))
                             ORDER BY ol.provider, ol.provider_user_id SEPARATOR ' ')
           FROM platform_oauth_links ol WHERE ol.platform_account_id = pa.id) AS sign_ins
-  FROM login_server_admins a
-  JOIN world_server_admin_links l ON l.login_server_admin_id = a.id
+  FROM world_server_admin_links l
+  LEFT JOIN login_server_admins a ON a.id = l.login_server_admin_id
   LEFT JOIN platform_accounts pa ON pa.id = l.platform_account_id
- ORDER BY a.account_name, pa.username;
+ ORDER BY a.account_name, l.id;
 
 -- 5. Server claims, without their tokens.
 SELECT id, world_server_id, login_account_id, verification_method, verified, created_at
@@ -366,10 +386,12 @@ Also keep `sha256sum uploads/banners/*` from each node. A node that runs
 first (UPGRADING.md), so take the checksums after that.
 
 After each upgrade, run the same queries again (list 1 in its form for this
-version) and compare. Look at every world whose owner, owner fingerprint,
-profile owner or profile fingerprint changed, whether it went to nobody or
-to a different account, and at every account or link that is new, gone or
-different.
+version) and compare. Look at every world whose world fingerprint, owner,
+owner fingerprint, profile owner or profile fingerprint changed, whether the
+owner went to nobody or to a different account, at every world whose
+`profile_owner_differs` is 1, and at every account (fingerprint or details
+fingerprint) or link that is new, gone or different. Each of those is
+explained before the sync is turned back on.
 
 ### After the main node was restored from a backup
 
@@ -627,7 +649,8 @@ UPDATE world_server_origins SET origin_node_id = <master node id>
 ```
 
 Then, on the same node, open **Admin**, **Federation** and press **Sync
-Now**. A sync whose data has not changed since the last one is skipped, and
+Now**. During a release whose sync is paused, leave this for the step that
+turns the sync back on: pressing it runs a sync even with the secret blank. A sync whose data has not changed since the last one is skipped, and
 the statement above changes nothing the master sends; Sync Now applies the
 master's data in full. Check that the worlds and their profiles show the
 master's values.
@@ -697,12 +720,20 @@ origin_node_id = ... WHERE world_server_id = ...`), followed by Sync Now.
   twice" list; a name that is the standby's own and is on the master with a
   different fingerprint (two different accounts, or a password changed on
   one side); a name on the master with source 0 that is also the
-  standby's own (made on both sides); a copy on the standby whose
-  fingerprint is not the master's; and a name the standby holds as two
-  copies of the same node's account. The sync leaves all of those as they
-  are (two copies of one account are not used for that node's worlds or
-  links at all, and the web log says `could not be matched to one account
-  for certain`); what to do with them is decided by hand.
+  standby's own (made on both sides); and a name the standby holds as two
+  copies of the same node's account. The sync leaves those as they are
+  (two copies of one account are not used for that node's worlds or links
+  at all, and the web log says `could not be matched to one account for
+  certain`); what to do with them is decided by hand.
+
+  A single copy of the master's account on the standby is different: it is
+  the master's account, and the first sync after the release writes the
+  master's password and details over it, as every sync always has. So a
+  copy whose fingerprint or details fingerprint is not the master's is
+  looked at before the standby's sync is turned back on. Usually the master
+  is right (a password changed on the master that has not reached the
+  standby yet). If the standby's value is the one to keep, set it on the
+  master first (reset the password there) and take the lists again.
 - World server accounts are made on the master, and a node writes only the
   master's. From any other node the copies already held are used to match
   the owners of that node's worlds, and nothing is added, changed or removed;

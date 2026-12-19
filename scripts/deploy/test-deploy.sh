@@ -222,6 +222,14 @@ fi
   printf 'kept\n' >"$UNHEALTHY_FILE"; printf 'x\n' >"$INSTALLING_FILE"
   (finish ok 0 "test" >/dev/null 2>&1)
   if [ ! -e "$UNHEALTHY_FILE" ] && [ ! -e "$INSTALLING_FILE" ]; then ok; else bad "markers kept by a recovery run that ended ok"; fi
+  # A dump is whole only when gzip's check passes and it ends in the closing line.
+  printf 'CREATE TABLE x (a int);\n-- Dump completed on 2026-12-19\n' | gzip >"$T/dump-ok.sql.gz"
+  yes dump_complete "$T/dump-ok.sql.gz"
+  head -c -4 "$T/dump-ok.sql.gz" >"$T/dump-cut.sql.gz"   # trailer cut: the text still ends in the closing line
+  if grep -q 'Dump completed' <<<"$(gunzip -c "$T/dump-cut.sql.gz" 2>/dev/null || true)"; then ok; else bad "damaged dump test file lost its closing line"; fi
+  no dump_complete "$T/dump-cut.sql.gz"
+  printf 'CREATE TABLE x (a int);\n' | gzip >"$T/dump-short.sql.gz"
+  no dump_complete "$T/dump-short.sql.gz"
   echo "PASS=$PASS FAIL=$FAIL" >"$T/sub.result"
 )
 # shellcheck disable=SC1091

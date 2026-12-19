@@ -114,8 +114,13 @@ export interface WsLinkPlan {
  * another impossible, so this is repeated until nothing changes. What is
  * left can be applied as a whole: every account it needs is free, or is
  * given up by a row in the same plan (two links swapping accounts).
+ *
+ * `keep` are world server accounts here that could not be matched to one of
+ * the master's for certain: a link here that points at one of them stays
+ * exactly as it is (row id, owner and account), so the master's link that
+ * uses the same row id is left out.
  */
-export function planWsAdminLinks(wanted: WantedWsLink[], local: LocalWsLink[]): WsLinkPlan {
+export function planWsAdminLinks(wanted: WantedWsLink[], local: LocalWsLink[], keep: Set<number> = new Set()): WsLinkPlan {
   const skipped: Array<{ id: number; reason: string }> = [];
   const byId = new Map<number, WantedWsLink>();
   const byAdmin = new Map<number, number>();
@@ -123,6 +128,15 @@ export function planWsAdminLinks(wanted: WantedWsLink[], local: LocalWsLink[]): 
   for (const w of wanted) {
     if (!whole(w.id) || !whole(w.owner) || !whole(w.adminId)) continue;
     if (byId.has(w.id)) continue;
+    const kept = local.find((l) => l.id === w.id && keep.has(l.adminId) && l.adminId !== w.adminId);
+    if (kept) {
+      skipped.push({ id: w.id, reason: `row ${w.id} here links world server account ${kept.adminId}, which could not be matched for certain, and stays as it is` });
+      continue;
+    }
+    if (keep.has(w.adminId)) {
+      skipped.push({ id: w.id, reason: `world server account ${w.adminId} could not be matched for certain` });
+      continue;
+    }
     const other = byAdmin.get(w.adminId);
     if (other !== undefined) {
       skipped.push({ id: w.id, reason: `the master's link ${other} points at the same world server account (${w.adminId})` });
@@ -207,15 +221,21 @@ export function pickAdminPrimaries<T extends { id?: unknown; account_name?: unkn
 
 /**
  * Whether a sender's profile for a world copy waits this cycle because of
- * its owner. It waits when the world has an owner here that the sender did
- * not name for certain (the sender's owner is not matched here, or the
- * sender has none), so a profile tied to an operator here is not swapped
- * for one the sender holds under nobody or under an unmatched account. A
- * node that is not sent world server accounts (a mesh node) matches no
- * owner and still takes the public profile.
+ * its owner. It waits when the sender does not name an owner matched here
+ * for certain (it has none, or one not matched here) and the world here has
+ * an operator: an owner on the world row, or an operator on its profile (a
+ * world that lost its owner while its profile kept it). So a profile tied
+ * to an operator here is not swapped for one the sender holds under nobody
+ * or under an unmatched account. A node that is not sent world server
+ * accounts (a mesh node) matches no owner and still takes the public profile.
  */
-export function profileWaitsForOwner(opts: { adminsSent: boolean; mappedOwner: number | null; ownerHere: number }): boolean {
+export function profileWaitsForOwner(opts: {
+  adminsSent: boolean;
+  mappedOwner: number | null;
+  ownerHere: number;
+  profileOwnerHere?: number;
+}): boolean {
   if (!opts.adminsSent) return false;
   if (opts.mappedOwner !== null && opts.mappedOwner > 0) return false;
-  return opts.ownerHere > 0;
+  return opts.ownerHere > 0 || (opts.profileOwnerHere ?? 0) > 0;
 }

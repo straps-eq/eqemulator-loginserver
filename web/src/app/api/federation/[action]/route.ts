@@ -657,6 +657,10 @@ async function handleSyncData(req: NextRequest) {
     // Said only when the links were really sent. "accounts" says the game
     // logins were sent in full, so a standby may report what it kept back.
     complete: givesGameLogins ? ["login_links", "accounts"] : [],
+    // Whether this node's world server accounts were sent at all. A node
+    // that is not sent them (a mesh node) cannot match world owners, and an
+    // empty list alone does not say which of the two it is.
+    admins_sent: wants("admins"),
     live_servers: liveServers,
     live_servers_known: liveKnown,
     timestamp: Date.now(),

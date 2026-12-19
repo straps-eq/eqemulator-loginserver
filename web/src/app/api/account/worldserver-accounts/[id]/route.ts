@@ -11,7 +11,7 @@ import { createScryptHash } from "@/lib/scrypt-verify";
 import { appendChangelog } from "@/lib/federation/changelog";
 import { encryptString } from "@/lib/federation/crypto";
 import { isPrimaryNode, WORLD_ACCOUNTS_ON_MASTER } from "@/lib/game-login-store";
-import { ProfileHeldByOther, profileRowForAdmin } from "@/lib/server-profile-store";
+import { PROFILE_CHANGED_MESSAGE, ProfileHeldByOther, profileNotAsShown, profileRowForAdmin, readExpectedProfileId, rowNotAsShown } from "@/lib/server-profile-store";
 import { profileKeptElsewhere, profileKeptElsewhereMessage } from "@/lib/world-origin";
 
 // Verify the caller owns this admin account
@@ -107,6 +107,13 @@ export async function PUT(
       // The profile row of this world server account, made when there is
       // none. Before the world has connected once it has no world to
       // belong to yet and waits under the account (server-profile-store.ts).
+      // The page sends the id of the profile it showed; a save that would
+      // now go to another row is refused, so one profile's fields are never
+      // written into another.
+      const expected = readExpectedProfileId(body.expectedProfileId);
+      if (await profileNotAsShown(adminId, expected)) {
+        return NextResponse.json({ error: PROFILE_CHANGED_MESSAGE, code: "profile_changed" }, { status: 409 });
+      }
       let row;
       try {
         row = await profileRowForAdmin(adminId);
@@ -117,6 +124,9 @@ export async function PUT(
           { error: "This world's profile is kept under a different world server account, so it was not changed. Ask an admin to look at it." },
           { status: 409 }
         );
+      }
+      if (rowNotAsShown(row, expected)) {
+        return NextResponse.json({ error: PROFILE_CHANGED_MESSAGE, code: "profile_changed" }, { status: 409 });
       }
       // The world of exactly this profile row: when it was registered on
       // another node, its profile follows that node's copy, and a change

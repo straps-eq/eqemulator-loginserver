@@ -31,6 +31,8 @@ interface AdminAccount {
   registrationDate: string;
   servers: WorldServer[];
   profile: ServerProfile | null;
+  /** The profile row the page shows; sent back with a save. */
+  profileId: number | null;
 }
 
 function AccountCard({
@@ -102,6 +104,7 @@ function AccountCard({
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           action: "update_profile",
+          expectedProfileId: acct.profileId ?? null,
           description: description || "",
           websiteUrl: websiteUrl || "",
           discordUrl: discordUrl || "",
@@ -149,6 +152,7 @@ function AccountCard({
     try {
       const form = new FormData();
       form.append("banner", file);
+      form.append("expectedProfileId", acct.profileId === null || acct.profileId === undefined ? "null" : String(acct.profileId));
       const res = await fetch(`/api/account/worldserver-accounts/${acct.id}/banner`, {
         method: "POST",
         body: form,

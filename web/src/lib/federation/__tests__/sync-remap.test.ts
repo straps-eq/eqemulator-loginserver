@@ -203,6 +203,29 @@ test("profileWaitsForOwner: an owner here that the sender did not name keeps its
   assert.equal(profileWaitsForOwner({ adminsSent: true, mappedOwner: 9, ownerHere: 7 }), false);
   // No owner here: no operator here to protect.
   assert.equal(profileWaitsForOwner({ adminsSent: true, mappedOwner: null, ownerHere: 0 }), false);
+  // A world that lost its owner while its profile kept its operator: wait.
+  assert.equal(profileWaitsForOwner({ adminsSent: true, mappedOwner: null, ownerHere: 0, profileOwnerHere: 7 }), true);
+  assert.equal(profileWaitsForOwner({ adminsSent: true, mappedOwner: 7, ownerHere: 0, profileOwnerHere: 7 }), false);
+  assert.equal(profileWaitsForOwner({ adminsSent: true, mappedOwner: null, ownerHere: 0, profileOwnerHere: 0 }), false);
   // A node that is not sent world server accounts takes the public profile.
   assert.equal(profileWaitsForOwner({ adminsSent: false, mappedOwner: null, ownerHere: 7 }), false);
+});
+
+test("a link here to an account that could not be matched stays, and so does what depends on it", () => {
+  // Row 1 here points at account 200, one of two copies of one account.
+  // The master's link 1 (same owner) points at account 100: left out.
+  // The master's link 2 wants account 200 itself: left out too.
+  const plan = planWsAdminLinks(
+    [{ id: 1, owner: 10, adminId: 100 }, { id: 2, owner: 11, adminId: 200 }, { id: 3, owner: 12, adminId: 102 }],
+    [{ id: 1, owner: 10, adminId: 200 }],
+    new Set([200, 201])
+  );
+  assert.deepEqual(ids(plan), { apply: [3], skipped: [1, 2] });
+  // Also when the row here would only have moved to a fresh id.
+  const moved = planWsAdminLinks(
+    [{ id: 1, owner: 10, adminId: 100 }],
+    [{ id: 1, owner: 99, adminId: 201, displaced: true }],
+    new Set([201])
+  );
+  assert.deepEqual(ids(moved), { apply: [], skipped: [1] });
 });

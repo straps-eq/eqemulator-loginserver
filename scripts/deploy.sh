@@ -896,6 +896,16 @@ backfill_env() {
 # ══════════════════════════════════════════════
 # Snapshot / config swap / nginx
 # ══════════════════════════════════════════════
+# A dump is whole when the file passes gzip's own check and its last line is
+# mariadb-dump's closing comment. Each step's own result counts: a damaged
+# file whose text still ends in that comment is not whole.
+dump_complete() { # FILE
+  local last
+  gzip -t "$1" 2>/dev/null || return 1
+  last="$(set -o pipefail; gunzip -c "$1" | tail -n 1)" || return 1
+  [[ "$last" == *"Dump completed"* ]]
+}
+
 take_snapshot() {
   local ts; ts="$(date -u +%Y%m%dT%H%M%SZ)"
   SNAP="$SNAP_ROOT/$ts-${CUR_VERSION}-to-${M_VERSION}"
@@ -911,7 +921,7 @@ take_snapshot() {
         # shellcheck disable=SC2016 # expanded inside the container
         docker exec eqemu-mariadb sh -c 'MYSQL_PWD="$MARIADB_ROOT_PASSWORD" exec mariadb-dump -uroot \
           --single-transaction --quick --routines --events --triggers --databases "$MARIADB_DATABASE"' | gzip >"$dump") \
-     || ! grep -q 'Dump completed' <<<"$(gunzip -c "$dump" | tail -n 1)"; then
+     || ! dump_complete "$dump"; then
     rm -f "$dump"
     finish failed "$E_FAIL" "pre-upgrade dump failed or is incomplete; nothing was changed"
   fi

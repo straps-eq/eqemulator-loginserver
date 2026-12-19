@@ -5,7 +5,7 @@ import { worldServerAdminLinks, serverProfiles, loginWorldServers } from "@/db/s
 import { eq, and } from "drizzle-orm";
 import sharp from "sharp";
 import { appendChangelog } from "@/lib/federation/changelog";
-import { ProfileHeldByOther, profileRowForAdmin } from "@/lib/server-profile-store";
+import { PROFILE_CHANGED_MESSAGE, ProfileHeldByOther, profileNotAsShown, profileRowForAdmin, readExpectedProfileId, rowNotAsShown } from "@/lib/server-profile-store";
 import { profileKeptElsewhere, profileKeptElsewhereMessage } from "@/lib/world-origin";
 import { writeFile, mkdir, readdir, unlink } from "fs/promises";
 import { rateLimit } from "@/lib/rate-limit";
@@ -103,6 +103,8 @@ export async function POST(
 
     const formData = await request.formData();
     const file = formData.get("banner") as File | null;
+    const expectedField = formData.get("expectedProfileId");
+    const expected = readExpectedProfileId(expectedField === null ? undefined : String(expectedField));
     if (!file) {
       return NextResponse.json({ error: "No file provided" }, { status: 400 });
     }
@@ -136,6 +138,10 @@ export async function POST(
     // The profile row of this world server account, made when there is none
     // (server-profile-store.ts). It used to be given the account's id as its
     // world when the world had not connected yet, which is another world's id.
+    // The banner goes to the profile the page showed, or nowhere.
+    if (await profileNotAsShown(adminId, expected)) {
+      return NextResponse.json({ error: PROFILE_CHANGED_MESSAGE, code: "profile_changed" }, { status: 409 });
+    }
     let row;
     try {
       row = await profileRowForAdmin(adminId);
@@ -146,6 +152,9 @@ export async function POST(
         { error: "This world's profile is kept under a different world server account, so it was not changed. Ask an admin to look at it." },
         { status: 409 }
       );
+    }
+    if (rowNotAsShown(row, expected)) {
+      return NextResponse.json({ error: PROFILE_CHANGED_MESSAGE, code: "profile_changed" }, { status: 409 });
     }
     // The world of exactly this profile row: one registered on another node
     // keeps its banner there (the next sync would replace one uploaded here).

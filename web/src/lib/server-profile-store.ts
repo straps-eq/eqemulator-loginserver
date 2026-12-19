@@ -89,38 +89,80 @@ export async function profileRowForAdmin(adminId: number): Promise<ProfileRow> {
   }
 }
 
+/**
+ * The operator's profile rows by kind: the row of a world registered here
+ * (0), a waiting row or one whose world row is gone (1), the row of another
+ * node's world (2). Among rows of one kind the lowest id. A second row left
+ * waiting must not catch the edits of an attached one, and a copy of
+ * another node's world must not hide the operator's own profile here.
+ */
+async function rankedProfile(
+  exec: Exec,
+  adminId: number
+): Promise<{ id: number; worldServerId: number | null; rank: number } | null> {
+  const [rows] = await exec.execute(
+    `SELECT sp.id, sp.world_server_id,
+            CASE
+              WHEN sp.world_server_id IS NULL OR sp.world_server_id = 0 OR lws.id IS NULL THEN 1
+              WHEN o.origin_node_id = 0 THEN 0
+              WHEN o.world_server_id IS NULL
+                   AND (lws.federation_source_node_id IS NULL OR lws.federation_source_node_id = 0) THEN 0
+              ELSE 2
+            END AS rnk
+       FROM server_profiles sp
+       LEFT JOIN login_world_servers lws ON lws.id = sp.world_server_id
+       LEFT JOIN world_server_origins o ON o.world_server_id = lws.id
+      WHERE sp.login_server_admin_id = ?
+      ORDER BY rnk, sp.id
+      LIMIT 1`,
+    [adminId]
+  ) as unknown as [Array<{ id: number; world_server_id: number | null; rnk: number }>];
+  if (rows.length === 0) return null;
+  return { id: Number(rows[0].id), worldServerId: rows[0].world_server_id || null, rank: Number(rows[0].rnk) };
+}
+
+export interface ProfileTarget {
+  /** The profile row an edit goes to, or null when the edit would make one. */
+  profileId: number | null;
+  /** Its world, when it has one (or the world a new row would be made for). */
+  worldServerId: number | null;
+  /** The world's profile is held by another world server account: an edit is refused. */
+  heldByOther: boolean;
+}
+
+/**
+ * Which profile an operator's edit goes to, read only. The account page
+ * shows this one, and an edit is refused when it no longer is the one the
+ * page showed. profileRowLocked follows the same steps when it writes.
+ */
+export async function profileTargetForAdmin(adminId: number, exec: Exec = pool): Promise<ProfileTarget> {
+  const best = await rankedProfile(exec, adminId);
+  if (best && best.rank < 2) return { profileId: best.id, worldServerId: best.worldServerId, heldByOther: false };
+  const worlds = await ownWorldIdsForAdmin(adminId, exec);
+  if (worlds.length === 1) {
+    const [existing] = await exec.execute(
+      `SELECT id, login_server_admin_id FROM server_profiles WHERE world_server_id = ? LIMIT 1`,
+      [worlds[0]]
+    ) as unknown as [Array<{ id: number; login_server_admin_id: number | null }>];
+    if (existing.length === 0) return { profileId: null, worldServerId: worlds[0], heldByOther: false };
+    const holder = Number(existing[0].login_server_admin_id || 0);
+    if (holder > 0 && holder !== adminId) return { profileId: null, worldServerId: worlds[0], heldByOther: true };
+    return { profileId: Number(existing[0].id), worldServerId: worlds[0], heldByOther: false };
+  }
+  if (best) return { profileId: best.id, worldServerId: best.worldServerId, heldByOther: false };
+  return { profileId: null, worldServerId: null, heldByOther: false };
+}
+
 /** The work of profileRowForAdmin, on the connection that holds the account's lock. */
 async function profileRowLocked(conn: PoolConnection, adminId: number): Promise<ProfileRow> {
-  const find = async (): Promise<ProfileRow | null> => {
-    // The row of a world registered here first, then a waiting row, and
-    // only then the row of another node's world (which cannot be edited
-    // here, so the caller says where it can). A second row left waiting
-    // must not catch the edits of an attached one, and a copy of another
-    // node's world must not hide the operator's own profile here. Among
-    // rows of the same kind the lowest id is taken, as before.
-    const [rows] = await conn.execute(
-      `SELECT sp.id, sp.world_server_id
-         FROM server_profiles sp
-         LEFT JOIN login_world_servers lws ON lws.id = sp.world_server_id
-         LEFT JOIN world_server_origins o ON o.world_server_id = lws.id
-        WHERE sp.login_server_admin_id = ?
-        ORDER BY CASE
-                   WHEN sp.world_server_id IS NULL OR sp.world_server_id = 0 OR lws.id IS NULL THEN 1
-                   WHEN o.origin_node_id = 0 THEN 0
-                   WHEN o.world_server_id IS NULL AND lws.id IS NOT NULL
-                        AND (lws.federation_source_node_id IS NULL OR lws.federation_source_node_id = 0) THEN 0
-                   ELSE 2
-                 END,
-                 sp.id
-        LIMIT 1`,
-      [adminId]
-    ) as unknown as [Array<{ id: number; world_server_id: number | null }>];
-    if (rows.length === 0) return null;
-    return { id: Number(rows[0].id), worldServerId: rows[0].world_server_id || null, created: false };
+  const find = async (): Promise<(ProfileRow & { rank: number }) | null> => {
+    const best = await rankedProfile(conn, adminId);
+    return best ? { id: best.id, worldServerId: best.worldServerId, created: false, rank: best.rank } : null;
   };
 
   const own = await find();
-  if (own) {
+  if (own && own.rank === 0) return own;
+  if (own && own.rank === 1) {
     if (own.worldServerId !== null) return own;
     // Their profile is still waiting. If their world has connected since,
     // and it is certain which one it is for, it is attached now.
@@ -128,10 +170,14 @@ async function profileRowLocked(conn: PoolConnection, adminId: number): Promise<
     return attached > 0 ? (await find()) ?? own : own;
   }
 
-  // One world of their own, and only one: with two there is no telling which
-  // of them the profile is for.
+  // No profile of a world here (none at all, or only another node's). One
+  // world of their own, and only one, gets one: with two there is no
+  // telling which of them the profile is for.
   const worlds = await ownWorldIdsForAdmin(adminId, conn);
   const worldServerId = worlds.length === 1 ? worlds[0] : null;
+  // Otherwise another node's world's profile is what they have; the caller
+  // says where it is edited.
+  if (worldServerId === null && own) return own;
   if (worldServerId !== null) {
     const [existing] = await conn.execute(
       `SELECT id, login_server_admin_id FROM server_profiles WHERE world_server_id = ? LIMIT 1`,
@@ -148,7 +194,7 @@ async function profileRowLocked(conn: PoolConnection, adminId: number): Promise<
         [adminId, existing[0].id, worldServerId]
       );
       const row = await find();
-      if (row) return row;
+      if (row && row.rank === 0) return row;
       throw new ProfileHeldByOther(worldServerId, holder);
     }
   }
@@ -243,4 +289,31 @@ export async function attachWaitingProfiles(exec: Exec = pool, onlyAdminId: numb
     }
   }
   return result;
+}
+
+export const PROFILE_CHANGED_MESSAGE = "The profile this page shows is no longer the one a save would change. Reload the page and try again.";
+
+/**
+ * The profile id the account page showed, sent back with a save: null when
+ * the page showed none, undefined when the page did not say (an older page).
+ */
+export function readExpectedProfileId(value: unknown): number | null | undefined {
+  if (value === undefined) return undefined;
+  if (value === null || value === "" || value === "null") return null;
+  const n = Number(value);
+  return Number.isInteger(n) && n > 0 ? n : undefined;
+}
+
+/** Whether a save would go to a different profile than the page showed. */
+export async function profileNotAsShown(adminId: number, expected: number | null | undefined): Promise<boolean> {
+  if (expected === undefined) return false;
+  const target = await profileTargetForAdmin(adminId);
+  return target.profileId !== expected;
+}
+
+/** After the row was found or made: the same check, for a change in between. */
+export function rowNotAsShown(row: ProfileRow, expected: number | null | undefined): boolean {
+  if (expected === undefined) return false;
+  if (expected === null) return !row.created;
+  return row.id !== expected;
 }
