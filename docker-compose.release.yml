@@ -79,6 +79,8 @@ services:
       - RESEND_API_KEY=${RESEND_API_KEY:-}
       - RESEND_FROM_EMAIL=${RESEND_FROM_EMAIL:-}
       - FEDERATION_SYNC_SECRET=${FEDERATION_SYNC_SECRET:-}
+      # Set to 1 to stop new game logins being made (docs/game-logins.md, restore from a backup)
+      - GAME_LOGIN_CREATION_PAUSED=${GAME_LOGIN_CREATION_PAUSED:-}
       - FEDERATION_KEY_ENCRYPTION_SECRET=${FEDERATION_KEY_ENCRYPTION_SECRET:-}
       - METRICS_BEARER_TOKEN=${METRICS_BEARER_TOKEN:-}
       - PROMETHEUS_URL=${PROMETHEUS_URL:-}
@@ -104,6 +106,8 @@ services:
     volumes:
       # Read-only view of the host updater state (updater-status.json).
       - ./state:/host-state:ro
+      # Banners operators upload; kept on the host, as in docker-compose.yml.
+      - ./uploads:/app/public/uploads
     networks:
       - internal
 
@@ -131,6 +135,7 @@ services:
       - ./nginx/conf.d:/etc/nginx/conf.d:ro
       - ./certbot/conf:/etc/letsencrypt:ro
       - ./certbot/www:/var/www/certbot:ro
+      - ./uploads:/var/www/uploads:ro
     # Reload every 6h so a renewed certificate is served without a restart.
     command: "/bin/sh -c 'while :; do sleep 6h & wait $${!}; nginx -s reload; done & exec nginx -g \"daemon off;\"'"
     networks:
@@ -157,7 +162,7 @@ services:
       - AGENT_TOKEN=${UPGRADE_AGENT_TOKEN}
       - COMPOSE_DIR=/host
       - DB_ROOT_PASSWORD=${DB_ROOT_PASSWORD}
-      - LSPX_WATCHDOG=${LSPX_WATCHDOG:-restart}
+      - LSPX_WATCHDOG=${LSPX_WATCHDOG:-alert}
     working_dir: /host
     networks:
       - internal

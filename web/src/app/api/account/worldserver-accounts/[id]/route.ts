@@ -4,12 +4,15 @@ import { db } from "@/lib/db";
 import {
   loginServerAdmins,
   worldServerAdminLinks,
-  serverProfiles,
 } from "@/db/schema";
 import { eq, and } from "drizzle-orm";
 import { createScryptHash } from "@/lib/scrypt-verify";
 import { appendChangelog } from "@/lib/federation/changelog";
 import { encryptString } from "@/lib/federation/crypto";
+import { isPrimaryNode, WORLD_ACCOUNTS_ON_MASTER } from "@/lib/game-login-store";
+import { PROFILE_CHANGED_MESSAGE, ProfileHeldByOther, ProfileKeptElsewhere, ProfileNotAsShown, readExpectedProfileId, writeProfileForAdmin } from "@/lib/server-profile-store";
+import { deleteWorldServerAccount } from "@/lib/account-deletion";
+import { profileKeptElsewhereMessage } from "@/lib/world-origin";
 
 // Verify the caller owns this admin account
 async function verifyOwnership(adminId: number, platformAccountId: number) {
@@ -51,6 +54,20 @@ export async function PUT(
 
     // Password reset
     if (body.action === "reset_password") {
+      // A copy of the master's account, changed here, would get the old
+      // password back from the master. This node's own account (made here
+      // before world server accounts were master-only) is never written by
+      // the master's sync, so its operator can still change it here.
+      if (!(await isPrimaryNode())) {
+        const [own] = await db
+          .select({ source: loginServerAdmins.federationSourceNodeId })
+          .from(loginServerAdmins)
+          .where(eq(loginServerAdmins.id, adminId))
+          .limit(1);
+        if (!own || Number(own.source ?? 0) > 0) {
+          return NextResponse.json({ error: WORLD_ACCOUNTS_ON_MASTER, code: "not_primary" }, { status: 409 });
+        }
+      }
       const { password } = body;
       if (!password || password.length < 8) {
         return NextResponse.json(
@@ -86,55 +103,56 @@ export async function PUT(
     if (body.action === "update_profile") {
       const { description, websiteUrl, discordUrl, expansionEra } = body;
 
-      // Check if profile exists for this admin
-      const existing = await db
-        .select()
-        .from(serverProfiles)
-        .where(eq(serverProfiles.loginServerAdminId, adminId));
 
-      if (existing.length > 0) {
-        await db
-          .update(serverProfiles)
-          .set({
-            description: description || null,
-            websiteUrl: websiteUrl || null,
-            discordUrl: discordUrl || null,
-            expansionEra: expansionEra || null,
-            updatedAt: new Date(),
-          })
-          .where(eq(serverProfiles.loginServerAdminId, adminId));
-
-        await appendChangelog("server_profiles", existing[0].id, "update", {
-          id: existing[0].id,
+      // The profile row of this world server account, made when there is
+      // none. Before the world has connected once it has no world to
+      // belong to yet and waits under the account (server-profile-store.ts).
+      // The page sends the id of the profile it showed; a save that would
+      // now go to another row is refused, so one profile's fields are never
+      // written into another.
+      const expected = readExpectedProfileId(body.expectedProfileId);
+      if (expected === undefined) {
+        return NextResponse.json({ error: PROFILE_CHANGED_MESSAGE, code: "profile_changed" }, { status: 409 });
+      }
+      // Found, checked and written in one transaction
+      // (writeProfileForAdmin): a sync that moves the row in between, to
+      // another world or another account, makes the save a 409 and writes
+      // nothing.
+      let row;
+      try {
+        row = await writeProfileForAdmin(adminId, expected, {
           description: description || null,
           website_url: websiteUrl || null,
           discord_url: discordUrl || null,
           expansion_era: expansionEra || null,
         });
-      } else {
-        const [insertResult] = await db.insert(serverProfiles).values({
-          worldServerId: 0,
-          loginServerAdminId: adminId,
-          description: description || null,
-          websiteUrl: websiteUrl || null,
-          discordUrl: discordUrl || null,
-          expansionEra: expansionEra || null,
-          createdAt: new Date(),
-          updatedAt: new Date(),
-        });
-
-        await appendChangelog("server_profiles", Number(insertResult.insertId), "insert", {
-          id: Number(insertResult.insertId),
-          world_server_id: 0,
-          login_server_admin_id: adminId,
-          description: description || null,
-          website_url: websiteUrl || null,
-          discord_url: discordUrl || null,
-          expansion_era: expansionEra || null,
-        });
+      } catch (err) {
+        if (err instanceof ProfileNotAsShown) {
+          return NextResponse.json({ error: PROFILE_CHANGED_MESSAGE, code: "profile_changed" }, { status: 409 });
+        }
+        // The world was registered on another node: its profile follows
+        // that node's copy, and a change saved here would be replaced.
+        if (err instanceof ProfileKeptElsewhere) {
+          return NextResponse.json({ error: profileKeptElsewhereMessage(err.world), code: "profile_elsewhere" }, { status: 409 });
+        }
+        if (!(err instanceof ProfileHeldByOther)) throw err;
+        console.warn(`[profile] world server account ${adminId}: ${err.message}`);
+        return NextResponse.json(
+          { error: "This world's profile is kept under a different world server account, so it was not changed. Ask an admin to look at it." },
+          { status: 409 }
+        );
       }
 
-      return NextResponse.json({ success: true });
+      await appendChangelog("server_profiles", row.id, row.created ? "insert" : "update", {
+        id: row.id,
+        ...(row.created ? { world_server_id: row.worldServerId ?? 0, login_server_admin_id: adminId } : {}),
+        description: description || null,
+        website_url: websiteUrl || null,
+        discord_url: discordUrl || null,
+        expansion_era: expansionEra || null,
+      });
+
+      return NextResponse.json({ success: true, profileId: row.id });
     }
 
     return NextResponse.json({ error: "Invalid action" }, { status: 400 });
@@ -169,11 +187,39 @@ export async function DELETE(
       return NextResponse.json({ error: "Not authorized" }, { status: 403 });
     }
 
-    // Delete profile, link, then admin account
-    const profiles = await db.select({ id: serverProfiles.id }).from(serverProfiles).where(eq(serverProfiles.loginServerAdminId, adminId));
-    await db.delete(serverProfiles).where(eq(serverProfiles.loginServerAdminId, adminId));
-    await db.delete(worldServerAdminLinks).where(eq(worldServerAdminLinks.loginServerAdminId, adminId));
-    await db.delete(loginServerAdmins).where(eq(loginServerAdmins.id, adminId));
+    // Deleted here, the account would come back with the master's next sync.
+    if (!(await isPrimaryNode())) {
+      return NextResponse.json({ error: WORLD_ACCOUNTS_ON_MASTER, code: "not_primary" }, { status: 409 });
+    }
+
+    // Refused while any world row names this account as its owner, on
+    // whichever node the world was registered (lib/account-deletion.ts).
+    const result = await deleteWorldServerAccount(adminId);
+    if (!result.ok && result.reason === "holds_profiles") {
+      const list = result.profiles.map((n) => `"${n}"`).join(", ");
+      return NextResponse.json(
+        {
+          error: `This account still holds the profile of ${result.count === 1 ? "a world" : `${result.count} worlds`} (${list}${result.count > result.profiles.length ? ", ..." : ""}), `
+            + `so it was not deleted: the profile would go with it. You can reset this account's password instead, `
+            + `or ask an admin to move the profile to the world's current account first.`,
+          code: "holds_profiles",
+        },
+        { status: 409 }
+      );
+    }
+    if (!result.ok) {
+      const list = result.worlds.map((n) => `"${n}"`).join(", ");
+      return NextResponse.json(
+        {
+          error: `This account still owns ${result.count === 1 ? "a world" : `${result.count} worlds`} (${list}${result.count > result.worlds.length ? ", ..." : ""}), `
+            + `so it was not deleted. A world keeps the account it was registered with. You can reset this account's password instead, `
+            + `or ask an admin to move the world to another account first.`,
+          code: "owns_worlds",
+        },
+        { status: 409 }
+      );
+    }
+    const profiles = result.profileIds.map((id) => ({ id }));
 
     // Changelog: local deletes only (not propagated per origin authority)
     for (const p of profiles) {

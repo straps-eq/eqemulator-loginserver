@@ -5,16 +5,15 @@ import { pool } from "@/lib/db";
 import { rateLimit } from "@/lib/rate-limit";
 import { createScryptHash } from "@/lib/scrypt-verify";
 import {
-  NAME_MAX,
   NAME_MIN,
   OWN_SOURCE,
   PASSWORD_MAX,
   PASSWORD_MIN,
   CreateBlock,
-  canSetPassword,
   gameLoginNameError,
   gameLoginPasswordError,
   generateGamePassword,
+  nameMaxFor,
 } from "@/lib/game-login";
 import { auditGameLogin, createGameLogin, getCreateStatus } from "@/lib/game-login-store";
 
@@ -24,6 +23,8 @@ const BLOCK_MESSAGE: Record<CreateBlock, string> = {
   not_primary: "Game logins are created on the main site. Sign in at eqemulator.dev to make one.",
   invite_required: "Creating a game login needs an invite code for now.",
   limit_reached: "You have reached the number of game logins one account can hold.",
+  paused: "New game logins are paused for maintenance. Try again later.",
+  starting: "New game logins open again in a minute or two, once the site has heard from the other login servers.",
 };
 
 /** The game logins linked to this website account, and whether it may create another. */
@@ -35,7 +36,7 @@ export async function GET() {
     }
 
     const [rows] = await pool.execute(
-      `SELECT la.id, la.account_name, la.source_loginserver, la.last_login_date, la.created_at, l.linked_at
+      `SELECT la.id, la.account_name, la.source_loginserver, la.last_login_date, la.created_at, l.linked_at, l.proven_at
          FROM account_login_links l
          JOIN login_accounts la ON la.id = l.login_account_id
         WHERE l.platform_account_id = ?
@@ -43,7 +44,7 @@ export async function GET() {
       [session.accountId]
     ) as unknown as [Array<{
       id: number; account_name: string; source_loginserver: string | null;
-      last_login_date: Date | null; created_at: Date | null; linked_at: Date | null;
+      last_login_date: Date | null; created_at: Date | null; linked_at: Date | null; proven_at: Date | null;
     }>];
 
     const status = await getCreateStatus(session.accountId);
@@ -57,7 +58,10 @@ export async function GET() {
         // What to type in the game. Our own logins need the prefix until the
         // loginserver looks plain names up in our accounts too.
         loginAs: prefixHint && r.source_loginserver === OWN_SOURCE ? `${OWN_SOURCE}:${r.account_name}` : r.account_name,
-        canSetPassword: status.isPrimaryNode && canSetPassword(r.source_loginserver),
+        canSetPassword: status.isPrimaryNode,
+        // A link from before the site recorded proof: the current password
+        // is asked for once before a new one can be set.
+        needsCurrentPassword: r.proven_at === null,
         createdHere: r.source_loginserver === OWN_SOURCE,
         lastLoginDate: r.last_login_date,
         createdAt: r.created_at,
@@ -70,7 +74,7 @@ export async function GET() {
         count: status.loginCount,
         limit: status.settings.limit,
       },
-      rules: { nameMin: NAME_MIN, nameMax: NAME_MAX, passwordMin: PASSWORD_MIN, passwordMax: PASSWORD_MAX },
+      rules: { nameMin: NAME_MIN, nameMax: nameMaxFor(prefixHint), passwordMin: PASSWORD_MIN, passwordMax: PASSWORD_MAX },
     });
   } catch (error) {
     console.error("List game logins error:", error);
@@ -98,7 +102,9 @@ export async function POST(request: NextRequest) {
     const body = await request.json().catch(() => null) as { name?: unknown; password?: unknown } | null;
     const name = typeof body?.name === "string" ? body.name.trim() : "";
 
-    const nameError = gameLoginNameError(name);
+    const status = await getCreateStatus(session.accountId);
+
+    const nameError = gameLoginNameError(name, status.settings.prefixHint);
     if (nameError) return NextResponse.json({ error: nameError }, { status: 400 });
 
     const generated = body?.password === undefined || body?.password === null || body?.password === "";
@@ -106,9 +112,10 @@ export async function POST(request: NextRequest) {
     const passwordError = gameLoginPasswordError(password, name);
     if (passwordError) return NextResponse.json({ error: passwordError }, { status: 400 });
 
-    const status = await getCreateStatus(session.accountId);
     if (status.block) {
-      return NextResponse.json({ error: BLOCK_MESSAGE[status.block], block: status.block }, { status: 403 });
+      // A hold is temporary (503); the others are about this account (403).
+      const held = status.block === "paused" || status.block === "starting";
+      return NextResponse.json({ error: BLOCK_MESSAGE[status.block], block: status.block }, { status: held ? 503 : 403 });
     }
 
     const hash = await createScryptHash(password as string);
@@ -125,6 +132,12 @@ export async function POST(request: NextRequest) {
       }
       if (result.error === "limit_reached") {
         return NextResponse.json({ error: BLOCK_MESSAGE.limit_reached, block: "limit_reached" }, { status: 403 });
+      }
+      if (result.error === "paused" || result.error === "starting") {
+        return NextResponse.json({ error: BLOCK_MESSAGE[result.error], block: result.error }, { status: 503 });
+      }
+      if (result.error === "out_of_ids") {
+        return NextResponse.json({ error: "New game logins cannot be made right now. The problem has been logged for the site admin." }, { status: 503 });
       }
       return NextResponse.json({ error: "The server is busy. Try again in a moment." }, { status: 503 });
     }

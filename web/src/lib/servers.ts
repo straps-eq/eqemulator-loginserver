@@ -25,26 +25,9 @@ export async function getServer(segment: string) {
 }
 
 /** Live row for a world from the loginserver, falling back to the federated cache. */
-export async function getLiveData(shortName: string, longName: string) {
-  const http = require("http");
-  const apiUrl = process.env.LOGINSERVER_API_URL || "http://loginserver:6000";
-  const token = process.env.LOGINSERVER_API_TOKEN || "";
-  const servers: any[] = await new Promise((resolve) => {
-    const req = http.get(`${apiUrl}/v1/servers/list`, {
-      headers: { Authorization: `Bearer ${token}` },
-    }, (res: any) => {
-      let data = "";
-      res.on("data", (chunk: string) => data += chunk);
-      res.on("end", () => {
-        try {
-          const json = JSON.parse(data);
-          resolve(Array.isArray(json) ? json : []);
-        } catch { resolve([]); }
-      });
-    });
-    req.on("error", () => resolve([]));
-    req.setTimeout(5000, () => { req.destroy(); resolve([]); });
-  });
+export async function getLiveData(shortName: string, longName: string, worldId?: number) {
+  const { readLocalServerList } = await import("@/lib/federation/local-server-list");
+  const servers: any[] = ((await readLocalServerList()) ?? []) as any[];
 
   const local = servers.find(
     (s) => s.server_short_name === shortName || s.server_long_name === longName
@@ -55,9 +38,13 @@ export async function getLiveData(shortName: string, longName: string) {
   try {
     const { getFederatedLiveServers } = require("@/lib/federation/sync");
     const federated = getFederatedLiveServers();
-    return federated.find(
-      (s: any) => s.server_short_name === shortName || s.server_long_name === longName
-    ) || null;
+    // By the row each entry was written to here; by name only for an entry
+    // cached without one.
+    const byName = (s: any) => s.server_short_name === shortName || s.server_long_name === longName;
+    if (worldId === undefined) return federated.find(byName) || null;
+    return federated.find((s: any) => Number(s.local_world_id) === worldId)
+      || federated.find((s: any) => s.local_world_id === undefined && byName(s))
+      || null;
   } catch {
     return null;
   }
@@ -75,7 +62,8 @@ export async function canSeeExactCounts(server: { loginServerAdminId: number | n
     const { getSession } = await import("@/lib/session");
     const session = await getSession();
     if (!session.isLoggedIn || !session.accountId) return false;
-    if (session.isAdmin) return true;
+    const { getCurrentAdminRole } = await import("@/lib/admin-auth");
+    if (await getCurrentAdminRole(session.accountId)) return true;
     const adminId = server.loginServerAdminId || 0;
     if (adminId <= 0) return false;
     const { worldServerAdminLinks } = await import("@/db/schema");

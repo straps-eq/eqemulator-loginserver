@@ -3,6 +3,9 @@
 -- Additive and idempotent: one new column with a default, two more values at
 -- the end of an enum, and two new tables. No existing row is changed.
 -- verify: SELECT COUNT(*)=1 FROM information_schema.COLUMNS WHERE table_schema=DATABASE() AND table_name='login_accounts' AND column_name='password_managed'
+-- verify: SELECT COUNT(*)=1 FROM information_schema.COLUMNS WHERE table_schema=DATABASE() AND table_name='platform_oauth_links' AND column_name='provider' AND column_type LIKE '%microsoft%' AND column_type LIKE '%yahoo%'
+-- verify: SELECT COUNT(*)=2 FROM information_schema.TABLES WHERE table_schema=DATABASE() AND table_name IN ('game_login_invites','game_login_access')
+-- verify: SELECT COUNT(DISTINCT table_name)=2 FROM information_schema.TABLE_PRIVILEGES WHERE table_schema=DATABASE() AND table_name IN ('game_login_invites','game_login_access') AND grantee LIKE '%eqemu_web%' AND privilege_type='INSERT'
 --   login_accounts.password_managed  1 once the password was set on this site.
 --     The loginserver then stops asking the upstream loginserver about it.
 --   game_login_invites   codes an admin hands out

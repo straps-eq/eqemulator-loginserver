@@ -57,6 +57,15 @@ upgrade by hand. Set `auto=true` to let it install within the window.
 | `backup_dir` | `~/eqemu-backups/pre-upgrade` | Where pre-upgrade dumps go (`/opt/eqemu/backups` is often root-owned). |
 | `compose_file` | compose default | Set to `docker-compose.release.yml` if you run that file. |
 
+`docker-compose.release.yml` now keeps uploaded banners in `./uploads` on the
+host, as `docker-compose.yml` always did. A node that runs the release file
+held them inside the web container until now: copy them out once before the
+upgrade, or they are hidden by the new mount:
+
+```bash
+mkdir -p uploads && docker cp eqemu-web:/app/public/uploads/. uploads/ && sudo chown -R 1001:1001 uploads
+```
+
 ---
 
 ## 2. Manual upgrade
@@ -104,6 +113,22 @@ What it does, in order (stops at the first problem):
 8. **Rollback** if any gate fails: previous `versions.env`, previous images,
    previous tracked files and nginx config, restart, gates again. The
    database stays migrated (migrations are additive by policy).
+   Exception: a release whose migration carries the line
+   `-- no-automatic-web-rollback` (from `017_login_proof_and_upstream_switch.sql`
+   on) is not rolled back by itself once that migration is applied and the
+   previous website image does not have it. The older website's housekeeping
+   would delete rows the new one keeps (profiles without a world id, copies
+   of worlds a peer dropped). The new version stays running and the result is
+   `needs_operator` with the failed check: fix it in place. Some containers
+   may still run the previous images. The timer then reports `needs_operator`
+   and changes nothing, however healthy the node looks, until you run
+   `deploy.sh <that version>` by hand (it re-installs the same version and
+   re-checks images, nginx, the loginserver and the heartbeat) and that run
+   finishes `ok`. These rules are in the new `deploy.sh`; the run that
+   installs a release is done by the `deploy.sh` already on the node, so the
+   first upgrade to a release with such a migration is run with that
+   release's own `deploy.sh` (see "Releasing" in the pull request that adds
+   the migration, and below).
 9. **Report** to `state/updater-status.json` (and Discord if configured).
 
 Exit codes: `0` ok / up to date / pending, `1` failed (nothing changed),
@@ -120,17 +145,58 @@ re-checks config, migrations and images and changes nothing if all match.
 
 - **Automatic:** see step 8. The failed version is remembered and the timer
   will not retry it; a newer release or a manual run clears that.
+- **Run a release with its own `deploy.sh`:** the timer runs the copy on the
+  node, which is replaced only during the upgrade. To have a new release's
+  rules (for example its rollback guard) apply to its own installation, first
+  set `auto=false` in `updater.conf` so that the timer cannot install it with
+  the old copy. The timer keeps running and only checks; it takes the same
+  lock as a run by hand, so the two never overlap. Then:
+
+  ```bash
+  (
+    set -euo pipefail
+    cd /opt/eqemu
+    # The node's copy checks the signed release.json, fetches tag vX.Y.Z and
+    # refuses it unless it is the commit the signature names.
+    scripts/deploy.sh X.Y.Z --dry-run 2>&1 | tee ~/dry-X.Y.Z.log
+    C="$(git rev-parse --verify 'refs/tags/vX.Y.Z^{commit}')"
+    grep -q "release.json verified: X.Y.Z .*commit ${C:0:12})" ~/dry-X.Y.Z.log   # the tag is the signed commit
+    git show "$C:scripts/deploy.sh" > ~/deploy-X.Y.Z.sh
+    EQEMU_DIR=/opt/eqemu bash ~/deploy-X.Y.Z.sh X.Y.Z --dry-run
+    EQEMU_DIR=/opt/eqemu bash ~/deploy-X.Y.Z.sh X.Y.Z
+  )
+  ```
+
+  Paste it as one block. Each line runs only if the one before it
+  succeeded, so a failed dry run never leads to a script taken from a tag
+  that was not checked; the parentheses keep that rule out of your shell.
+  The script comes from the commit the signature names, not from a
+  download, and it checks the release's signature and digests again itself.
+  Afterwards the node's own `scripts/deploy.sh` is the new one; set `auto`
+  back if you want it.
 - **Undo the last upgrade:** `scripts/deploy.sh --rollback` (add `--dry-run`
   to see what it would restore). Works for the first managed upgrade too,
-  using the `:previous` images.
+  using the `:previous` images. After a release with
+  `-- no-automatic-web-rollback` in a migration, read
+  `docs/game-logins.md` ("World servers and their profiles on more than one
+  node") first: the older website deletes profiles and world copies the new
+  one keeps, so take a database dump before going back, and do it only if the
+  new version cannot be fixed.
 - **Test the automatic rollback:** `scripts/deploy.sh <version> --test-rollback`
   installs the release, then fails the health gates on purpose, so you can watch
   the automatic rollback put the previous version back. Manual runs only.
+  For a release whose migration is marked `-- no-automatic-web-rollback`,
+  the forced failure ends in `needs_operator` with the new version still
+  running, not in a rollback; run that test only before such a release, on a
+  copy.
 - **Go to an older signed release:** `scripts/deploy.sh 1.7.0 --allow-downgrade`.
   The timer will not move you back up to the version you left until a newer
   release appears or you upgrade by hand.
 - **Database:** rollbacks never touch the database. If a migration must be
-  undone, restore the pre-upgrade dump by hand:
+  undone, restore the pre-upgrade dump by hand. On the federation master,
+  follow the order in `docs/game-logins.md` ("After the main node was
+  restored from a backup") instead of running only this: game logins made
+  after the dump must not have their ids given out again.
 
   ```bash
   gunzip -c ~/eqemu-backups/pre-upgrade/pre-upgrade-<from>-to-<to>-<ts>.sql.gz \

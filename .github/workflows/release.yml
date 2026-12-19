@@ -305,11 +305,22 @@ jobs:
           body: |
             ## Upgrade an existing node
 
+            Install a release with its own `deploy.sh` (a node coming from 1.7.19 or older must do it this way; set `auto=false` in `updater.conf` first):
+
             ```bash
-            cd /opt/eqemu
-            scripts/deploy.sh ${{ env.VERSION }} --dry-run   # checks only
-            scripts/deploy.sh ${{ env.VERSION }}
+            (
+              set -euo pipefail
+              cd /opt/eqemu
+              scripts/deploy.sh ${{ env.VERSION }} --dry-run 2>&1 | tee ~/dry-${{ env.VERSION }}.log   # checks the signed release.json and fetches the signed tag
+              C="$(git rev-parse --verify 'refs/tags/${{ env.TAG }}^{commit}')"
+              grep -q "release.json verified: ${{ env.VERSION }} .*commit ${C:0:12})" ~/dry-${{ env.VERSION }}.log
+              git show "$C:scripts/deploy.sh" > ~/deploy-${{ env.VERSION }}.sh
+              EQEMU_DIR=/opt/eqemu bash ~/deploy-${{ env.VERSION }}.sh ${{ env.VERSION }} --dry-run
+              EQEMU_DIR=/opt/eqemu bash ~/deploy-${{ env.VERSION }}.sh ${{ env.VERSION }}
+            )
             ```
+
+            Paste it as one block: each line runs only if the one before it succeeded.
 
             See [UPGRADING.md](https://github.com/straps-eq/eqemulator-loginserver/blob/${{ env.TAG }}/UPGRADING.md). `release.json` (signed: `release.json.bundle`) pins the images below by digest.
 

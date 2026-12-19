@@ -5,13 +5,10 @@ import { db } from "@/lib/db";
 import {
   platformAccounts,
   platformAdmins,
-  accountLoginLinks,
-  worldServerAdminLinks,
-  serverProfiles,
-  loginServerAdmins,
-  platformOauthLinks,
 } from "@/db/schema";
-import { eq, and } from "drizzle-orm";
+import { eq } from "drizzle-orm";
+import { removeIdentityAsAdmin } from "@/lib/provider-links";
+import { deleteWebsiteAccount } from "@/lib/account-deletion";
 
 // PUT — admin actions on an account
 export async function PUT(
@@ -64,6 +61,22 @@ export async function PUT(
         await db.delete(platformAdmins).where(eq(platformAdmins.loginAccountId, accountId));
         return NextResponse.json({ success: true });
       }
+      // Admins and moderators get a code by email every time they sign in,
+      // so the address has to be a confirmed one first.
+      const target = await db
+        .select({ emailVerified: platformAccounts.emailVerified })
+        .from(platformAccounts)
+        .where(eq(platformAccounts.id, accountId))
+        .limit(1);
+      if (target.length === 0) {
+        return NextResponse.json({ error: "Account not found" }, { status: 404 });
+      }
+      if (!target[0].emailVerified) {
+        return NextResponse.json(
+          { error: "This account's email address is not confirmed. Confirm it first, so the sign-in codes can reach it." },
+          { status: 400 }
+        );
+      }
       const existing = await db
         .select()
         .from(platformAdmins)
@@ -88,15 +101,18 @@ export async function PUT(
       if (!linkId || typeof linkId !== "number") {
         return NextResponse.json({ error: "Invalid link ID" }, { status: 400 });
       }
-      await db
-        .delete(platformOauthLinks)
-        .where(
-          and(
-            eq(platformOauthLinks.id, linkId),
-            eq(platformOauthLinks.platformAccountId, accountId)
-          )
-        );
-      return NextResponse.json({ success: true });
+      // A moderator may not change an admin's account here, as with roles
+      // and deleting.
+      if (auth.role !== "admin" && (await getCurrentAdminRole(accountId)) === "admin") {
+        return NextResponse.json({ error: "Only admins can change an admin's sign-in methods" }, { status: 403 });
+      }
+      // Under the same lock as the player's own connect and disconnect
+      // (lib/provider-links.ts).
+      const removed = await removeIdentityAsAdmin(accountId, linkId);
+      if (removed.result !== "removed") {
+        return NextResponse.json({ error: "That sign-in method is not connected to this account" }, { status: 404 });
+      }
+      return NextResponse.json({ success: true, identitiesLeft: removed.identitiesLeft });
     }
 
     return NextResponse.json({ error: "Invalid action" }, { status: 400 });
@@ -140,15 +156,23 @@ export async function DELETE(
       return NextResponse.json({ error: "Only admins can delete an admin's account" }, { status: 403 });
     }
 
-    // Delete related data
-    await db.delete(platformAdmins).where(eq(platformAdmins.loginAccountId, accountId));
-    await db.delete(accountLoginLinks).where(eq(accountLoginLinks.platformAccountId, accountId));
-
-    // Delete worldserver admin links (but not the admin accounts themselves)
-    await db.delete(worldServerAdminLinks).where(eq(worldServerAdminLinks.platformAccountId, accountId));
-
-    // Delete platform account
-    await db.delete(platformAccounts).where(eq(platformAccounts.id, accountId));
+    // Its admin role and game login links go with it. Refused while it
+    // still manages a world server account: that link is the operator's
+    // only way to reach the account and its worlds on the site
+    // (lib/account-deletion.ts). The world server accounts are never
+    // deleted here.
+    const result = await deleteWebsiteAccount(accountId);
+    if (!result.ok) {
+      const names = result.accounts.length > 0 ? ` (${result.accounts.join(", ")}${result.count > result.accounts.length ? ", ..." : ""})` : "";
+      return NextResponse.json(
+        {
+          error: `This account manages ${result.count === 1 ? "a world server account" : `${result.count} world server accounts`}${names}, so it was not deleted. `
+            + `Move that link to the operator's other website account first (docs/game-logins.md, "Deleting accounts").`,
+          code: "manages_world_accounts",
+        },
+        { status: 409 }
+      );
+    }
 
     return NextResponse.json({ success: true });
   } catch (error) {

@@ -282,7 +282,7 @@ export async function probeWorldClient(opts: ProbeOptions): Promise<ProbeResult>
     session.onApp = (p) => {
       if (p.length < 2) return;
       const opcode = p.readUInt16LE(0);
-      obs.appOpcodes.push(opcode);
+      if (obs.appOpcodes.length < 64) obs.appOpcodes.push(opcode);
       if (opcode === charInfoOp && !obs.charInfoPayload) {
         obs.charInfoPayload = Buffer.from(p.subarray(2));
         finish();

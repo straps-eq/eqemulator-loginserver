@@ -878,7 +878,7 @@ function waitForWebHealth(timeoutMs = 30000) {
         if (status === "running") {
           try {
             execSync(
-              'wget -q -O /dev/null --timeout=3 http://eqemu-web:3000/api/status 2>/dev/null',
+              'wget -q -O /dev/null --timeout=3 http://eqemu-web:3000/api/health 2>/dev/null',
               { encoding: "utf8", timeout: 8000 }
             );
             resolve({ healthy: true, waitedMs: Date.now() - start });
@@ -976,7 +976,7 @@ function checkWebHealth() {
       // Container is running — try HTTP health check
       try {
         execSync(
-          'wget -q -O /dev/null --timeout=5 http://eqemu-web:3000/api/status 2>/dev/null',
+          'wget -q -O /dev/null --timeout=5 "http://eqemu-web:3000/api/health?live=1" 2>/dev/null',
           { encoding: "utf8", timeout: 10000 }
         );
         if (webFailCount > 0) {
@@ -1108,6 +1108,12 @@ function parseContainerLogs() {
         pushEvent("warn", "loginserver", "auth", `LSPX auth failed: ${extFail[1]}`);
         continue;
       }
+      // The upstream switch, and the loginserver pausing its upstream checks
+      const lspxEvent = lspxEventFor(line);
+      if (lspxEvent) {
+        pushEvent(lspxEvent.level, "loginserver", "lspx", lspxEvent.message);
+        continue;
+      }
       // Federation play success
       const fedPlayOk = line.match(/auth forwarded successfully for account \[([^\]]+)\]/);
       if (fedPlayOk) {
@@ -1220,7 +1226,7 @@ function getHealth(res) {
   if (services.web.healthy) {
     try {
       execSync(
-        'wget -q -O /dev/null --timeout=3 http://eqemu-web:3000/api/status 2>/dev/null',
+        'wget -q -O /dev/null --timeout=3 "http://eqemu-web:3000/api/health?live=1" 2>/dev/null',
         { encoding: "utf8", timeout: 8000 }
       );
       services.web.http_ok = true;
@@ -1271,8 +1277,13 @@ function getLogs(res, urlStr) {
 }
 
 // ── LSPX Watchdog ──
-// Watches the loginserver log for a wedged LSPX proxy to login.eqemulator.net
-// and restarts the loginserver when the upstream check stops answering.
+// Watches the loginserver log for login.eqemulator.net going silent and
+// reports it. The loginserver deals with a silent upstream itself: after 3
+// checks without an answer it stops asking for a while and tries again later
+// (loginserver/patches/own_accounts.py), so a restart no longer helps and
+// only drops every connected world. LSPX_WATCHDOG=restart brings the old
+// behaviour back, where the loginserver is restarted when the upstream check
+// stops answering.
 //
 // Only upstream *timeouts* count. A rejected login ("External authentication
 // failed" without a preceding "Deadline exceeded") means upstream answered,
@@ -1289,18 +1300,37 @@ function getLogs(res, urlStr) {
 //   LSPX | External login account id [N]                   (N > 0 OK, 0 failed)
 //   LSPX | External authentication failed for user [name]  (failed)
 // The upstream check blocks the login loop, so these never interleave.
+// Written by the loginserver when it stops and starts asking:
+//   LSPX | Upstream paused for [N] seconds after [M] checks without an answer
+//   LSPX | Upstream answering again
+//   LSPX | Upstream switched [on|off]                      (Admin > Loginserver)
 
 const LSPX_CHECK_INTERVAL = 5 * 60 * 1000; // 5 minutes
 const LSPX_MIN_TIMEOUTS = 5; // Upstream checks that must time out in the window
 const LSPX_RESTART_COOLDOWN = 15 * 60 * 1000; // Never restart more than once per 15 min
 const LSPX_MAX_RESTARTS = 3; // ...nor more than this many per LSPX_RESTART_WINDOW
 const LSPX_RESTART_WINDOW = 6 * 60 * 60 * 1000;
-// restart (default) | alert (log an event only) | off
-const LSPX_WATCHDOG_MODE = (process.env.LSPX_WATCHDOG || "restart").toLowerCase();
+// alert (default: log an event only) | restart | off
+function lspxWatchdogMode(value) {
+  const mode = String(value || "").trim().toLowerCase();
+  return mode === "restart" || mode === "off" ? mode : "alert";
+}
+const LSPX_WATCHDOG_MODE = lspxWatchdogMode(process.env.LSPX_WATCHDOG);
 const lspxRestarts = []; // timestamps of watchdog restarts
 
+// The event for a loginserver log line about the upstream switch or pause,
+// or null for any other line.
+function lspxEventFor(line) {
+  let m = String(line || "").match(/LSPX \| Upstream paused for \[(\d+)\] seconds/);
+  if (m) return { level: "warn", message: `login.eqemulator.net is not answering; not asking it for ${m[1]} seconds` };
+  if (/LSPX \| Upstream answering again/.test(line)) return { level: "info", message: "login.eqemulator.net is answering again" };
+  m = String(line || "").match(/LSPX \| Upstream switched \[(on|off)\]/);
+  if (m) return { level: m[1] === "off" ? "warn" : "info", message: `Checks with login.eqemulator.net switched ${m[1]}` };
+  return null;
+}
+
 function analyzeLspxLog(text) {
-  const r = { attempts: 0, successes: 0, rejected: 0, timeouts: 0 };
+  const r = { attempts: 0, successes: 0, rejected: 0, timeouts: 0, paused: 0 };
   let inAttempt = false;
   let timedOut = false;
   const finish = (ok) => {
@@ -1311,6 +1341,7 @@ function analyzeLspxLog(text) {
     timedOut = false;
   };
   for (const line of String(text || "").split("\n")) {
+    if (/LSPX \| Upstream paused for \[\d+\] seconds/.test(line)) { r.paused++; continue; }
     if (/LSPX \| Attempting login account (creation )?via \[/.test(line)) {
       r.attempts++;
       inAttempt = true;
@@ -1332,8 +1363,11 @@ function analyzeLspxLog(text) {
 function decideLspxAction(a, restarts, now, mode = LSPX_WATCHDOG_MODE) {
   if (mode === "off") return null;
   // Any upstream answer (accept or reject) proves the proxy path works.
-  if (a.timeouts < LSPX_MIN_TIMEOUTS || a.successes > 0 || a.rejected > 0) return null;
-  if (mode !== "restart") return "alert";
+  if (a.successes > 0 || a.rejected > 0) return null;
+  const silent = a.timeouts >= LSPX_MIN_TIMEOUTS;
+  // The loginserver saying it stopped asking is reported, never a reason to restart.
+  if (!silent && !(a.paused > 0)) return null;
+  if (mode !== "restart" || !silent) return "alert";
   const last = restarts.length ? restarts[restarts.length - 1] : 0;
   if (now - last < LSPX_RESTART_COOLDOWN) return "cooldown";
   if (restarts.filter(t => now - t < LSPX_RESTART_WINDOW).length >= LSPX_MAX_RESTARTS) return "rate-limited";
@@ -1349,7 +1383,8 @@ function checkLspxHealth() {
     const now = Date.now();
     const action = decideLspxAction(a, lspxRestarts, now);
     if (!action) return;
-    const summary = `${a.timeouts} of ${a.attempts} LSPX upstream checks timed out, none answered`;
+    const summary = `${a.timeouts} of ${a.attempts} LSPX upstream checks timed out, none answered`
+      + (a.paused > 0 ? "; the loginserver has stopped asking for now" : "");
     if (action === "restart") {
       log(`LSPX watchdog: ${summary} — restarting loginserver`);
       pushEvent("warn", "upgrade-agent", "lspx", `${summary}; restarting loginserver`);
@@ -1369,7 +1404,7 @@ function checkLspxHealth() {
 if (LSPX_WATCHDOG_MODE !== "off") {
   healthIntervals.push(setInterval(checkLspxHealth, LSPX_CHECK_INTERVAL));
 }
-log(`LSPX watchdog: ${LSPX_WATCHDOG_MODE} (every 5m; acts on ≥${LSPX_MIN_TIMEOUTS} upstream timeouts with no upstream answer)`);
+log(`LSPX watchdog: ${LSPX_WATCHDOG_MODE} (every 5m; acts on ≥${LSPX_MIN_TIMEOUTS} upstream timeouts with no upstream answer, or on the loginserver pausing its upstream checks)`);
 
 // ── Container Logs (on-demand) ──
 const ALLOWED_CONTAINERS = new Set(["web", "loginserver", "mariadb", "redis", "nginx", "upgrade-agent", "prometheus", "certbot"]);
@@ -1467,4 +1502,4 @@ server.listen(PORT, "0.0.0.0", () => {
 });
 
 // For scripts/test/upgrade-agent.test.js; unused when run as the agent.
-module.exports = { analyzeLspxLog, decideLspxAction, checkLspxHealth, lspxRestarts };
+module.exports = { analyzeLspxLog, decideLspxAction, checkLspxHealth, lspxRestarts, lspxWatchdogMode, lspxEventFor };

@@ -10,7 +10,8 @@ export async function register() {
     setTimeout(async () => {
       try {
         const res = await fetch(`http://localhost:${port}/api/health`);
-        if (res.ok) {
+        // 503 carries the list of what is missing.
+        if (res.ok || res.status === 503) {
           const data = await res.json();
           if (data.issues && data.issues.length > 0) {
             console.warn(`[startup] ⚠ ${data.issues.length} issue(s) detected:`);

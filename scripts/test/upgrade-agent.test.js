@@ -155,6 +155,8 @@ const PORT = 39000 + Math.floor(Math.random() * 1000);
 Object.assign(process.env, {
   AGENT_TOKEN: TOKEN, AGENT_PORT: String(PORT), COMPOSE_DIR: composeDir, HOST_PROJECT_DIR: "/opt/eqemu",
   MIGRATIONS_DIR: migDir, DB_ROOT_PASSWORD: DB_PW, DOCKER_CONFIG: userDockerCfg,
+  // The restart behaviour is what the watchdog tests below exercise; the default is alert.
+  LSPX_WATCHDOG: "restart",
 });
 const agent = require("../upgrade-agent.js");
 
@@ -371,14 +373,14 @@ async function test(name, fn) {
     // The 2026-11-25 pattern: many made-up names rejected, local logins fine.
     S.lsLogs = [localOk, ...["zz1", "zz2", "zz3", "zz4", "zz5", "zz6", "zz7", "zz8"].map(u => lspxNew(u)), localOk].join("\n");
     const a = agent.analyzeLspxLog(S.lsLogs);
-    assert.deepStrictEqual(a, { attempts: 8, successes: 0, rejected: 8, timeouts: 0 });
+    assert.deepStrictEqual(a, { attempts: 8, successes: 0, rejected: 8, timeouts: 0, paused: 0 });
     agent.checkLspxHealth();
     assert.strictEqual(S.lsRestarts.length, 0);
   });
 
   await test("LSPX watchdog: real success lines are counted", async () => {
     const a = agent.analyzeLspxLog([lspxNew("alice", { id: 42 }), lspxExisting(77), lspxExisting(0)].join("\n"));
-    assert.deepStrictEqual(a, { attempts: 3, successes: 2, rejected: 1, timeouts: 0 });
+    assert.deepStrictEqual(a, { attempts: 3, successes: 2, rejected: 1, timeouts: 0, paused: 0 });
   });
 
   await test("LSPX watchdog: timeouts plus any upstream answer do not restart", async () => {
@@ -394,7 +396,7 @@ async function test(name, fn) {
   await test("LSPX watchdog: only upstream timeouts restart, with cooldown and rate limit", async () => {
     reset(); resetWatchdog();
     S.lsLogs = [...["a", "b", "c"].map(u => lspxNew(u, { timeout: true })), lspxExisting(0, true), lspxExisting(0, true)].join("\n");
-    assert.deepStrictEqual(agent.analyzeLspxLog(S.lsLogs), { attempts: 5, successes: 0, rejected: 0, timeouts: 5 });
+    assert.deepStrictEqual(agent.analyzeLspxLog(S.lsLogs), { attempts: 5, successes: 0, rejected: 0, timeouts: 5, paused: 0 });
     agent.checkLspxHealth();
     assert.strictEqual(S.lsRestarts.length, 1);
     agent.checkLspxHealth(); // within cooldown
@@ -410,6 +412,54 @@ async function test(name, fn) {
     assert.strictEqual(agent.decideLspxAction(five, [], now, "alert"), "alert");
     assert.strictEqual(agent.decideLspxAction(five, [], now, "off"), null);
     resetWatchdog();
+  });
+
+  await test("LSPX watchdog: reports only, unless restart is asked for", async () => {
+    assert.strictEqual(agent.lspxWatchdogMode(undefined), "alert");
+    assert.strictEqual(agent.lspxWatchdogMode(""), "alert");
+    assert.strictEqual(agent.lspxWatchdogMode("something"), "alert");
+    assert.strictEqual(agent.lspxWatchdogMode("alert"), "alert");
+    assert.strictEqual(agent.lspxWatchdogMode(" Restart "), "restart");
+    assert.strictEqual(agent.lspxWatchdogMode("OFF"), "off");
+  });
+
+  await test("LSPX watchdog: a loginserver that stopped asking upstream is reported, not restarted", async () => {
+    reset(); resetWatchdog();
+    const paused = (n) => `${P}LSPX | Upstream paused for [${n}] seconds after [3] checks without an answer`;
+    const skipped = `${P}LSPX | Not asking upstream for [carol] reason [paused, 100 seconds left]`;
+    // Three silent checks, the pause, then logins refused without asking.
+    S.lsLogs = [...["a", "b", "c"].map(u => lspxNew(u, { timeout: true })), paused(120), skipped, skipped, localOk].join("\n");
+    const a = agent.analyzeLspxLog(S.lsLogs);
+    assert.deepStrictEqual(a, { attempts: 3, successes: 0, rejected: 0, timeouts: 3, paused: 1 });
+    for (const mode of ["restart", "alert"]) {
+      assert.strictEqual(agent.decideLspxAction(a, [], Date.now(), mode), "alert");
+    }
+    assert.strictEqual(agent.decideLspxAction(a, [], Date.now(), "off"), null);
+    agent.checkLspxHealth();
+    assert.strictEqual(S.lsRestarts.length, 0);
+    assert(logs.some(l => l.includes("the loginserver has stopped asking for now")));
+    // Upstream came back inside the window: nothing to report.
+    const recovered = agent.analyzeLspxLog([S.lsLogs, lspxNew("typo"), `${P}LSPX | Upstream answering again`].join("\n"));
+    assert.strictEqual(agent.decideLspxAction(recovered, [], Date.now(), "alert"), null);
+    // A pause with five timeouts still restarts when restart is asked for.
+    const long = agent.analyzeLspxLog([...["a", "b", "c"].map(u => lspxNew(u, { timeout: true })), paused(120), lspxNew("d", { timeout: true }), paused(240), lspxNew("e", { timeout: true }), paused(480)].join("\n"));
+    assert.deepStrictEqual(long, { attempts: 5, successes: 0, rejected: 0, timeouts: 5, paused: 3 });
+    assert.strictEqual(agent.decideLspxAction(long, [], Date.now(), "restart"), "restart");
+    assert.strictEqual(agent.decideLspxAction(long, [], Date.now(), "alert"), "alert");
+    resetWatchdog();
+  });
+
+  await test("LSPX events: the upstream switch and pause show up in the event list", async () => {
+    assert.deepStrictEqual(
+      agent.lspxEventFor(`${P}LSPX | Upstream paused for [240] seconds after [3] checks without an answer`),
+      { level: "warn", message: "login.eqemulator.net is not answering; not asking it for 240 seconds" }
+    );
+    assert.deepStrictEqual(agent.lspxEventFor(`${P}LSPX | Upstream answering again`), { level: "info", message: "login.eqemulator.net is answering again" });
+    assert.deepStrictEqual(agent.lspxEventFor(`${P}LSPX | Upstream switched [off]`), { level: "warn", message: "Checks with login.eqemulator.net switched off" });
+    assert.deepStrictEqual(agent.lspxEventFor(`${P}LSPX | Upstream switched [on]`), { level: "info", message: "Checks with login.eqemulator.net switched on" });
+    assert.strictEqual(agent.lspxEventFor(`${P}LSPX | Not asking upstream for [carol] reason [paused, 100 seconds left]`), null);
+    assert.strictEqual(agent.lspxEventFor(`${P}LSPX | Attempting login account via [eqemu]`), null);
+    assert.strictEqual(agent.lspxEventFor(""), null);
   });
 
   await test("secrets never logged", async () => {

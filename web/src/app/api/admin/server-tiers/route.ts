@@ -51,7 +51,7 @@ export async function GET() {
   // Map of db_id → manual tier override (only non-null)
   const overrides: Record<string, string> = {};
   for (const p of profiles) {
-    if (p.displayTier) {
+    if (p.displayTier && p.worldServerId) {
       overrides[String(p.worldServerId)] = p.displayTier;
     }
   }

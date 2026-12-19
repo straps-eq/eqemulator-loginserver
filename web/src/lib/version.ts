@@ -21,8 +21,16 @@ export const PACKAGE_VERSION: string = pkg.version;
 export const APP_VERSION: string =
   normalizeVersion(process.env.APP_VERSION) || PACKAGE_VERSION;
 
-/** Federation protocol revision this build speaks (reported in heartbeats). */
-export const FEDERATION_PROTOCOL = 2;
+/**
+ * Federation protocol revision this build speaks (reported in heartbeats).
+ *   2: signed status heartbeats (1.7.0).
+ *   3: the node keeps a password set on the site. Reported only while the
+ *      node's own loginserver says so too (lib/managed-passwords.ts); a node
+ *      with this website but an older loginserver still reports 2.
+ */
+export const FEDERATION_PROTOCOL = 3;
+/** From this revision on a node keeps passwords set on the site. */
+export const PROTOCOL_KEEPS_SITE_PASSWORDS = 3;
 
 /**
  * Compare two versions. Returns -1 if a < b, 0 if equal, 1 if a > b.

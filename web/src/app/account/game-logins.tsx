@@ -13,12 +13,14 @@ interface GameLogin {
   /** What to type as the account name in the game. */
   loginAs: string;
   canSetPassword: boolean;
+  /** The login's current password is asked for once before a new one is set. */
+  needsCurrentPassword?: boolean;
   createdHere: boolean;
 }
 
 interface CreateInfo {
   allowed: boolean;
-  block: "not_primary" | "invite_required" | "limit_reached" | null;
+  block: "not_primary" | "paused" | "starting" | "invite_required" | "limit_reached" | null;
   message: string | null;
   count: number;
   limit: number;
@@ -125,6 +127,7 @@ export function GameLogins() {
   const [passwordFor, setPasswordFor] = useState<number | null>(null);
   const [newOwn, setNewOwn] = useState(false);
   const [newPassword, setNewPassword] = useState("");
+  const [currentPassword, setCurrentPassword] = useState("");
 
   const load = useCallback(async () => {
     try {
@@ -166,6 +169,7 @@ export function GameLogins() {
     setClaimName("");
     setClaimPassword("");
     setPasswordFor(null);
+    setCurrentPassword("");
     setNewOwn(false);
     setNewPassword("");
   }
@@ -254,12 +258,14 @@ export function GameLogins() {
     try {
       const { ok, data } = await post(`/api/account/game-logins/${login.id}/password`, {
         password: newOwn ? newPassword : undefined,
+        currentPassword: login.needsCurrentPassword ? currentPassword : undefined,
       });
       if (!ok) {
         setError(data.error || "Could not change the password");
         return;
       }
       reset("none");
+      await load();
       setResult({ kind: "password", accountName: login.accountName, loginAs: login.loginAs, password: data.password });
     } catch {
       setError("Something went wrong. Try again.");
@@ -374,6 +380,23 @@ export function GameLogins() {
 
               {passwordFor === login.id && (
                 <form className="mt-4 space-y-4" onSubmit={(e) => handlePassword(e, login)}>
+                  {login.needsCurrentPassword && (
+                    <div>
+                      <label htmlFor={`login-${login.id}-current`} className={labelClass}>Current password</label>
+                      <Input
+                        id={`login-${login.id}-current`}
+                        type="password"
+                        value={currentPassword}
+                        onChange={(e) => setCurrentPassword(e.target.value)}
+                        placeholder="The password this game login has now"
+                        autoComplete="off"
+                        required
+                      />
+                      <p className="text-xs text-parchment-400 mt-1.5">
+                        Asked once for a game login that was linked a while ago. After this you can set a new password here any time, also when you have forgotten the old one.
+                      </p>
+                    </div>
+                  )}
                   <PasswordChoice
                     idPrefix={`login-${login.id}`}
                     own={newOwn}
@@ -382,7 +405,11 @@ export function GameLogins() {
                     setPassword={setNewPassword}
                     rules={rules}
                   />
-                  <p className="text-xs text-parchment-400">The old password stops working as soon as you save.</p>
+                  <p className="text-xs text-parchment-400">
+                    {login.createdHere
+                      ? "The old password stops working as soon as you save."
+                      : "This sets the password for this login on EQEmulator.dev's login server. The password you used here before stops working as soon as you save."}
+                  </p>
                   <div className="flex gap-3">
                     <Button type="submit" size="sm" disabled={submitting}>
                       {submitting ? "Saving..." : "Set new password"}

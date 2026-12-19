@@ -1,9 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { getSession } from "@/lib/session";
-import { db } from "@/lib/db";
-import { platformOauthLinks } from "@/db/schema";
-import { eq, and } from "drizzle-orm";
 import { isValidProvider } from "@/lib/oauth";
+import { detachProvider } from "@/lib/provider-links";
 
 // Unlink a provider
 export async function DELETE(
@@ -20,27 +18,19 @@ export async function DELETE(
     return NextResponse.json({ error: "Invalid provider" }, { status: 400 });
   }
 
-  // Check how many providers are linked — must keep at least 1
-  const allLinks = await db
-    .select({ id: platformOauthLinks.id })
-    .from(platformOauthLinks)
-    .where(eq(platformOauthLinks.platformAccountId, session.accountId));
-
-  if (allLinks.length <= 1) {
+  // Another provider has to stay connected: every identity of this one goes
+  // at once, so counting rows would let the last way in be removed. Decided
+  // under a lock on the account (lib/provider-links.ts).
+  const result = await detachProvider(session.accountId, provider);
+  if (result === "only_method") {
     return NextResponse.json(
       { error: "Cannot unlink your only sign-in method" },
       { status: 400 }
     );
   }
-
-  await db
-    .delete(platformOauthLinks)
-    .where(
-      and(
-        eq(platformOauthLinks.platformAccountId, session.accountId),
-        eq(platformOauthLinks.provider, provider)
-      )
-    );
+  if (result === "not_linked" || result === "no_account") {
+    return NextResponse.json({ error: "That sign-in method is not connected" }, { status: 404 });
+  }
 
   return NextResponse.json({ success: true });
 }

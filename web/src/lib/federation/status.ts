@@ -12,8 +12,11 @@
  */
 import { promises as fs } from "fs";
 import { pool } from "@/lib/db";
-import { APP_VERSION, FEDERATION_PROTOCOL, normalizeVersion } from "@/lib/version";
+import { APP_VERSION, normalizeVersion } from "@/lib/version";
+import { reportedProtocol } from "@/lib/managed-passwords";
 import { getSelfNode, getConfigValue, setConfig, auditLog } from "./node";
+import { localCredentialReport } from "./credential-order";
+import { parseCredentialReport } from "./sync-accounts";
 
 export const UPDATER_STATUS_PATH =
   process.env.UPDATER_STATUS_PATH || "/host-state/updater-status.json";
@@ -40,6 +43,8 @@ export interface NodeStatusReport {
   software_version: string;
   federation_protocol: number;
   updater_status: UpdaterStatus | null;
+  /** What this node holds in the way of game login passwords (credential-order.ts). */
+  credentials?: { max_rev: number; held_back: number | null; own_id_max: number } | null;
 }
 
 function str(v: unknown, max = 64): string | null {
@@ -95,17 +100,34 @@ export async function readUpdaterStatus(): Promise<UpdaterStatus | null> {
   }
 }
 
-/** The status block this node sends in its heartbeat. */
-export async function buildLocalStatus(): Promise<NodeStatusReport> {
+/**
+ * The status block this node sends in its heartbeat. `fresh` asks this
+ * node's loginserver now instead of using the answer of the last half
+ * minute: the answer to another node's heartbeat is given that way, because
+ * that node may be about to set a password on the strength of it.
+ */
+export async function buildLocalStatus(options: { fresh?: boolean } = {}): Promise<NodeStatusReport> {
   return {
     software_version: APP_VERSION,
-    federation_protocol: FEDERATION_PROTOCOL,
+    federation_protocol: await reportedProtocol(options.fresh === true),
     updater_status: await readUpdaterStatus(),
+    credentials: await localCredentialReport(),
   };
 }
 
-let statusColumnsMissing = false;
+/**
+ * When the status columns were last found missing (migration 012 not
+ * applied). They are looked for again every minute, so a node that gets the
+ * migration while it runs starts storing reports without a restart. Before,
+ * one miss switched status storing off for the life of the process.
+ */
+const STATUS_COLUMNS_RETRY_MS = 60_000;
+let statusColumnsMissingAt = 0;
 let statusColumnsWarned = false;
+
+function statusColumnsMissing(): boolean {
+  return statusColumnsMissingAt > 0 && Date.now() - statusColumnsMissingAt < STATUS_COLUMNS_RETRY_MS;
+}
 
 function isUnknownColumn(err: unknown): boolean {
   const e = err as { errno?: number; code?: string };
@@ -124,14 +146,54 @@ function warnMissingColumns() {
  */
 export async function storeNodeStatus(
   nodeId: number,
-  report: { software_version?: unknown; federation_protocol?: unknown; updater_status?: unknown }
+  report: { software_version?: unknown; federation_protocol?: unknown; updater_status?: unknown; credentials?: unknown }
 ): Promise<void> {
   const version = normalizeVersion(str(report.software_version));
   const protoNum = Number(report.federation_protocol);
   const protocol = Number.isInteger(protoNum) && protoNum > 0 && protoNum < 1000 ? protoNum : null;
   const updater = sanitizeUpdaterStatus(report.updater_status);
 
-  if (!statusColumnsMissing) {
+  // What the node says about its game login passwords, in a statement of its
+  // own: a database without these columns (migration 017 not applied yet)
+  // must not stop the rest of the report from being stored. A node that
+  // sends none (an older version) has its last numbers cleared.
+  const credentials = parseCredentialReport(report.credentials);
+  const credentialValues = [credentials?.maxRev ?? null, credentials?.heldBack ?? null, credentials?.ownIdMax ?? null];
+
+  // Everything in one statement where the columns exist, so the numbers and
+  // last_status_at always describe the same report.
+  if (!statusColumnsMissing()) {
+    try {
+      await pool.execute(
+        `UPDATE federation_nodes
+            SET credential_max_rev = ?, credentials_held_back = ?, own_login_id_max = ?,
+                software_version = COALESCE(?, software_version),
+                federation_protocol = ?,
+                updater_status = ?,
+                last_status_at = NOW()
+          WHERE id = ?`,
+        [...credentialValues, version, protocol, updater ? JSON.stringify(updater) : null, nodeId]
+      );
+      statusColumnsMissingAt = 0;
+      return;
+    } catch (err) {
+      if (!isUnknownColumn(err)) throw err;
+      // A column is missing: store what can be stored, piece by piece.
+    }
+  }
+
+  try {
+    await pool.execute(
+      `UPDATE federation_nodes
+          SET credential_max_rev = ?, credentials_held_back = ?, own_login_id_max = ?
+        WHERE id = ?`,
+      [...credentialValues, nodeId]
+    );
+  } catch (err) {
+    if (!isUnknownColumn(err)) throw err;
+  }
+
+  if (!statusColumnsMissing()) {
     try {
       await pool.execute(
         `UPDATE federation_nodes
@@ -142,10 +204,11 @@ export async function storeNodeStatus(
           WHERE id = ?`,
         [version, protocol, updater ? JSON.stringify(updater) : null, nodeId]
       );
+      statusColumnsMissingAt = 0;
       return;
     } catch (err) {
       if (!isUnknownColumn(err)) throw err;
-      statusColumnsMissing = true;
+      statusColumnsMissingAt = Date.now();
       warnMissingColumns();
     }
   }
@@ -171,7 +234,7 @@ export interface NodeStatusRow {
 /** Read the status columns for all nodes (empty map before migration 012). */
 export async function getNodeStatusRows(): Promise<Map<number, NodeStatusRow>> {
   const out = new Map<number, NodeStatusRow>();
-  if (statusColumnsMissing) return out;
+  if (statusColumnsMissing()) return out;
   try {
     const [rows] = await pool.execute(
       `SELECT id, updater_status, federation_protocol, last_status_at FROM federation_nodes`
@@ -190,7 +253,7 @@ export async function getNodeStatusRows(): Promise<Map<number, NodeStatusRow>> {
     }
   } catch (err) {
     if (isUnknownColumn(err)) {
-      statusColumnsMissing = true;
+      statusColumnsMissingAt = Date.now();
       warnMissingColumns();
     } else {
       throw err;

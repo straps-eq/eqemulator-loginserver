@@ -2,12 +2,14 @@ import { NextRequest, NextResponse } from "next/server";
 import { getClientIp } from "@/lib/client-ip";
 import { getSession } from "@/lib/session";
 import { db } from "@/lib/db";
-import { loginServerAdmins, worldServerAdminLinks, loginWorldServers, serverProfiles } from "@/db/schema";
+import { loginServerAdmins, worldServerAdminLinks, loginWorldServers, serverProfiles, platformAccounts } from "@/db/schema";
 import { eq, inArray } from "drizzle-orm";
 import { createScryptHash } from "@/lib/scrypt-verify";
 import { rateLimit } from "@/lib/rate-limit";
 import { appendChangelog } from "@/lib/federation/changelog";
 import { encryptString, decryptString } from "@/lib/federation/crypto";
+import { isPrimaryNode, WORLD_ACCOUNTS_ON_MASTER } from "@/lib/game-login-store";
+import { profileTargetForAdmin } from "@/lib/server-profile-store";
 
 // GET — list the current user's world server admin accounts + any connected servers
 export async function GET() {
@@ -64,21 +66,30 @@ export async function GET() {
       }
     }
 
-    // Get server profiles for these admin accounts
-    const profiles = await db
+    // The profile each account's edits go to, by the same rule the save
+    // uses (server-profile-store.ts), so the page shows the row it saves.
+    // Its id goes with it: a save is refused if it is no longer that row.
+    const targets = new Map<number, Awaited<ReturnType<typeof profileTargetForAdmin>>>();
+    for (const admin of admins) targets.set(admin.id, await profileTargetForAdmin(admin.id));
+    const targetIds = Array.from(targets.values()).map((t) => t.profileId).filter((id): id is number => id !== null);
+    const profiles = targetIds.length === 0 ? [] : await db
       .select()
       .from(serverProfiles)
-      .where(inArray(serverProfiles.loginServerAdminId, adminIds));
-
-    const profileMap = new Map(profiles.map((p) => [p.loginServerAdminId, p]));
+      .where(inArray(serverProfiles.id, targetIds));
+    const profileById = new Map(profiles.map((p) => [p.id, p]));
 
     // Combine into response
-    const accounts = admins.map((admin) => ({
-      ...admin,
-      password: passwordMap.get(admin.id) || "",
-      servers: servers.filter((s) => s.loginServerAdminId === admin.id),
-      profile: profileMap.get(admin.id) || null,
-    }));
+    const accounts = admins.map((admin) => {
+      const target = targets.get(admin.id);
+      const profile = target && target.profileId !== null ? profileById.get(target.profileId) || null : null;
+      return {
+        ...admin,
+        password: passwordMap.get(admin.id) || "",
+        servers: servers.filter((s) => s.loginServerAdminId === admin.id),
+        profile,
+        profileId: profile ? profile.id : null,
+      };
+    });
 
     return NextResponse.json({ accounts });
   } catch (error) {
@@ -98,6 +109,12 @@ export async function POST(request: NextRequest) {
       return NextResponse.json({ error: "Not authenticated" }, { status: 401 });
     }
 
+    // The master is the only node that takes world server accounts from
+    // another (sync.ts), so one made here would never reach it.
+    if (!(await isPrimaryNode())) {
+      return NextResponse.json({ error: WORLD_ACCOUNTS_ON_MASTER, code: "not_primary" }, { status: 409 });
+    }
+
     const ip = getClientIp(request);
     const rl = await rateLimit(`ws-create:${ip}`, 5, 60 * 60 * 1000);
     if (!rl.ok) {
@@ -109,10 +126,27 @@ export async function POST(request: NextRequest) {
 
     const { accountName, password } = await request.json();
 
-    if (!accountName || !password) {
+    if (typeof accountName !== "string" || typeof password !== "string" || !accountName || !password) {
       return NextResponse.json(
         { error: "Account name and password are required" },
         { status: 400 }
+      );
+    }
+
+    // Server owners get a code by email every time they sign in. The address
+    // has to be a confirmed one first, or the owner could be locked out.
+    const owner = await db
+      .select({ emailVerified: platformAccounts.emailVerified })
+      .from(platformAccounts)
+      .where(eq(platformAccounts.id, session.accountId))
+      .limit(1);
+    if (owner.length === 0 || !owner[0].emailVerified) {
+      return NextResponse.json(
+        {
+          error: "Confirm your email address before you add a world server account. Server owners get a sign-in code at that address.",
+          code: "email_unconfirmed",
+        },
+        { status: 403 }
       );
     }
 

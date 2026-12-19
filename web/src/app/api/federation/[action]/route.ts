@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import crypto from "crypto";
-import { APP_VERSION, FEDERATION_PROTOCOL } from "@/lib/version";
+import { APP_VERSION } from "@/lib/version";
 
 type RouteContext = { params: Promise<{ action: string }> };
 
@@ -73,6 +73,13 @@ async function handleHeartbeat(req: NextRequest) {
         desired_version_canary: own.canary,
         desired_updated_at: own.updatedAt ? own.updatedAt.toISOString() : null,
       };
+      // The switch for asking login.eqemulator.net is set here for every node.
+      try {
+        const { getUpstreamLogin } = await import("@/lib/game-login-store");
+        desired.upstream_login = await getUpstreamLogin();
+      } catch (err) {
+        console.error("[federation] reading the upstream switch failed:", err);
+      }
     }
 
     return NextResponse.json({
@@ -83,8 +90,16 @@ async function handleHeartbeat(req: NextRequest) {
       latest_seq: latestSeq,
       latest_config_version: maxConfigVersion,
       software_version: APP_VERSION,
-      federation_protocol: FEDERATION_PROTOCOL,
-      updater_status: await status.readUpdaterStatus(),
+      // Asked of this node's loginserver for this answer: the node that
+      // sent the heartbeat may be about to set a password on it.
+      ...(await (async () => {
+        const local = await status.buildLocalStatus({ fresh: true });
+        return {
+          federation_protocol: local.federation_protocol,
+          updater_status: local.updater_status,
+          credentials: local.credentials ?? null,
+        };
+      })()),
       ...desired,
       timestamp: Date.now(),
       active_peers: peerList,
@@ -290,83 +305,99 @@ async function handlePasswordSync(req: NextRequest) {
     return NextResponse.json({ error: "Only official nodes may sync passwords" }, { status: 403 });
   }
 
-  let body: { updates?: Array<{ table: string; row_id: number; password_hash: string; managed?: boolean }> };
+  let body: { updates?: unknown };
   try {
     body = JSON.parse(bodyText);
   } catch {
     return NextResponse.json({ error: "Invalid JSON" }, { status: 400 });
   }
 
-  if (!body.updates || !Array.isArray(body.updates) || body.updates.length === 0) {
+  if (!body || !Array.isArray(body.updates) || body.updates.length === 0) {
     return NextResponse.json({ error: "No updates provided" }, { status: 400 });
   }
-
-  // Only allow password updates on known tables with password columns
-  const ALLOWED_PASSWORD_TABLES: Record<string, string> = {
-    login_accounts: "account_password",
-    login_server_admins: "account_password",
-  };
+  if (body.updates.length > 100) {
+    return NextResponse.json({ error: "Too many updates" }, { status: 400 });
+  }
 
   const { pool } = await import("@/lib/db");
   const { auditLog } = await import("@/lib/federation/node");
-  const { accountApplyMode } = await import("@/lib/federation/sync-accounts");
+  const { acceptsGameLogins, parsePasswordUpdate } = await import("@/lib/federation/sync-accounts");
+  const { DISABLED_PASSWORD } = await import("@/lib/game-login");
+  // Passwords have one owner, the master: only it sends them, and it takes
+  // them from no one. The same question every sync path asks
+  // (acceptsGameLogins in lib/federation/sync-accounts.ts).
+  const senderIsMaster = acceptsGameLogins({
+    selfIsMaster: self.isMaster,
+    senderIsMaster: auth.node.isMaster === 1,
+    senderTier: auth.node.nodeTier,
+  });
   let applied = 0;
+  let rejectedInvalid = 0;
   let rejectedWeak = 0;
   let rejectedNotMaster = 0;
 
-  for (const update of body.updates) {
-    const col = ALLOWED_PASSWORD_TABLES[update.table];
-    if (!col) continue;
-    if (typeof update.row_id !== "number" || update.row_id <= 0) continue;
-    if (typeof update.password_hash !== "string" || update.password_hash.length === 0) continue;
-    // Safety: max hash length 512 chars
-    if (update.password_hash.length > 512) continue;
+  for (const raw of body.updates) {
+    // Only game logins travel this way, and every field is checked for its
+    // exact type before it gets near a statement.
+    const update = parsePasswordUpdate(raw);
+    if (!update) {
+      rejectedInvalid++;
+      continue;
+    }
 
     // Enforce minimum hash strength — only scrypt ($7$) or argon2 ($argon2id$)
-    if (!isStrongHash(update.password_hash)) {
+    if (!isStrongHash(update.passwordHash)) {
       rejectedWeak++;
       continue;
     }
 
-    const conn = await pool.getConnection();
+    // The row has to be the login the master means (id, name and source),
+    // decided in the statement itself, against the row as it is at the
+    // moment of the write. A login that has been switched off stays off: a
+    // push that was on its way when it was disabled must not bring it back.
+    // And the push has to be newer than what this node holds: the master
+    // numbers its password changes (credential_rev), so one that arrives
+    // after a later one changes nothing. A push with no number comes from a
+    // master too old to count. It is taken only for a login held here
+    // without a number and not set on the website, the only kind such a
+    // master knows; it can never replace a numbered password
+    // (revAllows in lib/federation/sync-accounts.ts is this rule).
+    let affected = 0;
+    if (senderIsMaster) {
+      const [res] = await pool.execute(
+        `UPDATE login_accounts
+            SET account_password = ?, password_managed = IF(? = 1, 1, password_managed),
+                credential_rev = COALESCE(?, credential_rev)
+          WHERE id = ? AND account_name = ? AND source_loginserver = ? AND account_password <> ?
+            AND ((? IS NOT NULL AND credential_rev < ?)
+              OR (? IS NULL AND credential_rev = 0 AND password_managed = 0))`,
+        [
+          update.passwordHash, update.managed ? 1 : 0, update.rev,
+          update.rowId, update.accountName, update.source, DISABLED_PASSWORD,
+          update.rev, update.rev, update.rev,
+        ]
+      ) as unknown as [{ affectedRows: number }];
+      affected = res.affectedRows;
+    }
+    if (affected > 0) applied++;
+    else if (!senderIsMaster) rejectedNotMaster++;
+  }
+
+  // Pushes can overtake each other. The master's full copy is taken again at
+  // the next sync whether or not it looks changed, which settles the order.
+  if (applied > 0) {
     try {
-      if (update.table === "login_accounts") {
-        // A login whose password is managed on this site follows the master
-        // only, like the account sync (see lib/federation/sync-accounts.ts).
-        const [rows] = await conn.execute(
-          `SELECT source_loginserver, password_managed FROM login_accounts WHERE id = ? LIMIT 1`,
-          [update.row_id]
-        ) as unknown as [Array<{ source_loginserver: string | null; password_managed: number }>];
-        if (rows.length === 0) continue;
-        const mode = accountApplyMode({
-          senderIsMaster: auth.node.isMaster === 1,
-          source: rows[0].source_loginserver,
-          incomingManaged: update.managed === true ? true : null,
-          localManaged: Number(rows[0].password_managed) === 1,
-        });
-        if (mode === "skip") {
-          rejectedNotMaster++;
-          continue;
-        }
-        await conn.execute(
-          `UPDATE login_accounts SET account_password = ?, password_managed = IF(?, 1, password_managed) WHERE id = ?`,
-          [update.password_hash, mode === "full" ? 1 : 0, update.row_id]
-        );
-      } else {
-        await conn.execute(
-          `UPDATE \`${update.table}\` SET \`${col}\` = ? WHERE id = ?`,
-          [update.password_hash, update.row_id]
-        );
-      }
-      applied++;
-    } finally {
-      conn.release();
+      const { clearSyncDataHash } = await import("@/lib/federation/sync");
+      await clearSyncDataHash(auth.node.id);
+    } catch (err) {
+      console.error("[federation] clearing the sync hash after a password push failed:", err);
     }
   }
 
   await auditLog(auth.node.id, "password_sync_received", {
     count: body.updates.length,
     applied,
+    rejectedInvalid,
     rejectedWeakHash: rejectedWeak,
     rejectedNotMaster,
   });
@@ -391,8 +422,34 @@ async function handleSyncData(req: NextRequest) {
     return NextResponse.json({ error: auth.error }, { status: auth.status });
   }
 
+  // Game logins (rows, password hashes and their links) go out from the
+  // master only, and only to an official node that has reported, in the last
+  // few minutes, a version that keeps the rules they come with. An older
+  // node would update them by id alone, and an older master would take them
+  // from a standby by its old rules (mayReceiveGameLogins in sync-export.ts).
+  const { collectionsForTier, collectionWanted, mayReceiveGameLogins } = await import("@/lib/federation/sync-export");
+  let givesGameLogins = false;
+  try {
+    const { pool } = await import("@/lib/db");
+    const [capRows] = await pool.execute(
+      `SELECT federation_protocol, TIMESTAMPDIFF(SECOND, last_status_at, NOW()) AS age FROM federation_nodes WHERE id = ? LIMIT 1`,
+      [auth.node.id]
+    ) as unknown as [Array<{ federation_protocol: number | null; age: number | null }>];
+    givesGameLogins = capRows.length > 0 && mayReceiveGameLogins(self.isMaster, {
+      nodeTier: auth.node.nodeTier,
+      federationProtocol: capRows[0].federation_protocol === null ? null : Number(capRows[0].federation_protocol),
+      reportedSecondsAgo: capRows[0].age === null ? null : Number(capRows[0].age),
+    });
+  } catch (err) {
+    // The status columns cannot be read: nothing is known about the node, so it gets no game logins.
+    console.error(`[sync_data] reading what ${auth.node.name} last reported failed, no game logins sent:`, err);
+  }
+  // A table this node is not sent is not read either, so a node that gets
+  // only the public lists never makes this one read the credential tables.
+  const wants = (name: string) => collectionWanted(auth.node!.nodeTier, name, givesGameLogins);
+
   // Export loginserver accounts (with password hashes for auth replication)
-  const accounts = await db
+  const accounts = !wants("accounts") ? [] : await db
     .select({
       id: loginAccounts.id,
       account_name: loginAccounts.accountName,
@@ -400,6 +457,7 @@ async function handleSyncData(req: NextRequest) {
       account_email: loginAccounts.accountEmail,
       source_loginserver: loginAccounts.sourceLoginserver,
       password_managed: loginAccounts.passwordManaged,
+      credential_rev: loginAccounts.credentialRev,
       last_login_date: loginAccounts.lastLoginDate,
       created_at: loginAccounts.createdAt,
       updated_at: loginAccounts.updatedAt,
@@ -422,8 +480,10 @@ async function handleSyncData(req: NextRequest) {
     })
     .from(loginWorldServers);
 
-  // Export server admins (full federation view, exclude blank/junk names)
-  const admins = await db
+  // Export server admins (full federation view, exclude blank/junk names).
+  // `own` says the row is this node's own account and not a copy it holds of
+  // another node's, so a receiver that gets one name twice knows which is which.
+  const admins = !wants("admins") ? [] : (await db
     .select({
       id: loginServerAdmins.id,
       account_name: loginServerAdmins.accountName,
@@ -432,20 +492,24 @@ async function handleSyncData(req: NextRequest) {
       last_name: loginServerAdmins.lastName,
       email: loginServerAdmins.email,
       registration_date: loginServerAdmins.registrationDate,
+      source: loginServerAdmins.federationSourceNodeId,
     })
     .from(loginServerAdmins)
-    .where(sql`account_name != '' AND account_name IS NOT NULL`);
+    .where(sql`account_name != '' AND account_name IS NOT NULL`))
+    .map(({ source, ...a }) => ({ ...a, own: !(Number(source ?? 0) > 0) }));
 
-  // Export server profiles — match by world_server_id OR login_server_admin_id fallback
+  // Export the profiles that belong to a world, with that world's id here, so
+  // a receiver can tell which of two rows with one short name it belongs to.
+  // A profile an operator wrote
+  // before their world connected has no world yet; it is sent once it is
+  // attached to one here (lib/server-profile-store.ts), never guessed from
+  // the operator's account, which may run several worlds.
   const [profileRows] = await db.execute(
-    sql`SELECT lws.short_name, sp.description, sp.website_url, sp.discord_url,
+    sql`SELECT lws.id AS world_id, lws.short_name, sp.description, sp.website_url, sp.discord_url,
                sp.banner_image_url, sp.expansion_era, sp.custom_ruleset, sp.tags,
                sp.display_tier, sp.show_player_count
         FROM server_profiles sp
-        LEFT JOIN login_world_servers lws ON lws.id = sp.world_server_id
-        LEFT JOIN login_world_servers lws2 ON lws2.login_server_admin_id = sp.login_server_admin_id
-          AND sp.world_server_id = 0 AND sp.login_server_admin_id > 0
-        WHERE COALESCE(lws.id, lws2.id) IS NOT NULL`
+        JOIN login_world_servers lws ON lws.id = sp.world_server_id`
   ) as unknown as [Array<Record<string, unknown>>];
 
   // Make relative banner URLs absolute so mesh nodes can display them
@@ -461,33 +525,20 @@ async function handleSyncData(req: NextRequest) {
   });
 
   // Export live server data (players online, status, zones) from loginserver API
-  const http = await import("http");
   const { dedupeLiveServers } = await import("@/lib/loginserver-api");
-  const apiUrl = process.env.LOGINSERVER_API_URL || "http://loginserver:6000";
-  const token = process.env.LOGINSERVER_API_TOKEN || "";
-  const liveServers: Record<string, unknown>[] = await new Promise((resolve) => {
-    const r = http.get(`${apiUrl}/v1/servers/list`, {
-      headers: { Authorization: `Bearer ${token}` },
-    }, (res) => {
-      let data = "";
-      res.on("data", (chunk: string) => data += chunk);
-      res.on("end", () => {
-        try {
-          const json = JSON.parse(data);
-          // Strip local_ip (private LAN) but keep remote_ip (public, needed for client server list)
-          const safe = (Array.isArray(json) ? json : []).map(
-            ({ local_ip, ...rest }: Record<string, unknown>) => rest
-          );
-          resolve(dedupeLiveServers(safe));
-        } catch { resolve([]); }
-      });
-    });
-    r.on("error", () => resolve([]));
-    r.setTimeout(5000, () => { r.destroy(); resolve([]); });
-  });
+  const { readLocalServerList } = await import("@/lib/federation/local-server-list");
+  // null: this node's loginserver list could not be read (sent as
+  // live_servers_known: false, so the receiver keeps what it had).
+  const localList = await readLocalServerList();
+  // Strip local_ip (private LAN) but keep remote_ip (public, needed for client server list)
+  const liveRead: Record<string, unknown>[] | null = localList === null
+    ? null
+    : dedupeLiveServers(localList.map(({ local_ip, ...rest }) => rest));
+  const liveServers: Record<string, unknown>[] = liveRead ?? [];
+  const liveKnown = liveRead !== null;
 
   // Export platform accounts (identity anchors)
-  const platAccounts = await db
+  const platAccounts = !wants("platform_accounts") ? [] : await db
     .select({
       id: platformAccounts.id,
       username: platformAccounts.username,
@@ -499,7 +550,7 @@ async function handleSyncData(req: NextRequest) {
     .from(platformAccounts);
 
   // Export OAuth links
-  const oauthLinks = await db
+  const oauthLinks = !wants("oauth_links") ? [] : await db
     .select({
       id: platformOauthLinks.id,
       platform_account_id: platformOauthLinks.platformAccountId,
@@ -511,17 +562,18 @@ async function handleSyncData(req: NextRequest) {
     .from(platformOauthLinks);
 
   // Export account-login links
-  const loginLinks = await db
+  const loginLinks = !wants("login_links") ? [] : await db
     .select({
       id: accountLoginLinks.id,
       platform_account_id: accountLoginLinks.platformAccountId,
       login_account_id: accountLoginLinks.loginAccountId,
       linked_at: accountLoginLinks.linkedAt,
+      proven_at: accountLoginLinks.provenAt,
     })
     .from(accountLoginLinks);
 
   // Export world server admin links
-  const wsAdminLinks = await db
+  const wsAdminLinks = !wants("ws_admin_links") ? [] : await db
     .select({
       id: worldServerAdminLinks.id,
       platform_account_id: worldServerAdminLinks.platformAccountId,
@@ -531,7 +583,7 @@ async function handleSyncData(req: NextRequest) {
     .from(worldServerAdminLinks);
 
   // Export platform admins
-  const platAdmins = await db
+  const platAdmins = !wants("platform_admins") ? [] : await db
     .select({
       id: platformAdmins.id,
       login_account_id: platformAdmins.loginAccountId,
@@ -551,12 +603,11 @@ async function handleSyncData(req: NextRequest) {
   // servers, profiles and live status (see lib/federation/sync-export.ts).
   // Hashes are computed over what this node is actually sent.
   const { computeStableHash, computeVolatileHash } = await import("@/lib/federation/sync-hash");
-  const { collectionsForTier } = await import("@/lib/federation/sync-export");
   const collections = collectionsForTier(auth.node.nodeTier, {
     accounts, servers, admins, profiles,
     platform_accounts: platAccounts, oauth_links: oauthLinks, login_links: loginLinks,
     ws_admin_links: wsAdminLinks, platform_admins: platAdmins,
-  } as Record<string, Array<Record<string, unknown>>>);
+  } as Record<string, Array<Record<string, unknown>>>, givesGameLogins);
   const stableHash = computeStableHash(collections);
   const volatileHash = computeVolatileHash(collections);
   const hourBucket = Math.floor(Date.now() / 3_600_000);
@@ -575,6 +626,7 @@ async function handleSyncData(req: NextRequest) {
       stable_hash: stableHash,
       volatile_hash: volatileHash,
       live_servers: liveServers,
+      live_servers_known: liveKnown,
       timestamp: Date.now(),
     };
     const signature = await signMessage(
@@ -599,7 +651,18 @@ async function handleSyncData(req: NextRequest) {
     login_links: collections.login_links,
     ws_admin_links: collections.ws_admin_links,
     platform_admins: collections.platform_admins,
+    // The collections that are this node's whole list, not a part of it. A
+    // standby removes a link the master no longer has only when the master
+    // says so here; an empty or missing list alone never removes anything.
+    // Said only when the links were really sent. "accounts" says the game
+    // logins were sent in full, so a standby may report what it kept back.
+    complete: givesGameLogins ? ["login_links", "accounts"] : [],
+    // Whether this node's world server accounts were sent at all. A node
+    // that is not sent them (a mesh node) cannot match world owners, and an
+    // empty list alone does not say which of the two it is.
+    admins_sent: wants("admins"),
     live_servers: liveServers,
+    live_servers_known: liveKnown,
     timestamp: Date.now(),
   });
 }
@@ -660,13 +723,21 @@ async function handlePlayRequest(req: NextRequest) {
   // identical across nodes) under the same name and source, so a peer cannot
   // pair an id with a different account's name.
   const [accounts] = await pool.execute(
-    `SELECT id FROM login_accounts WHERE id = ? AND account_name = ? AND source_loginserver = ? LIMIT 1`,
+    `SELECT id, account_password FROM login_accounts WHERE id = ? AND account_name = ? AND source_loginserver = ? LIMIT 1`,
     [accountId, account_name, sourceLoginserver]
-  ) as unknown as [Array<{ id: number }>];
+  ) as unknown as [Array<{ id: number; account_password: string }>];
 
   if (accounts.length === 0) {
     await auditLog(auth.node.id, "play_request_rejected", { reason: "unknown_account", server_short_name, account_id: accountId, account_name });
     return NextResponse.json({ error: "Unknown account" }, { status: 403 });
+  }
+
+  // A login that has been switched off here enters no world here, whatever
+  // the sending node still believes about it.
+  const { DISABLED_PASSWORD: disabledMarker } = await import("@/lib/game-login");
+  if (accounts[0].account_password === disabledMarker) {
+    await auditLog(auth.node.id, "play_request_rejected", { reason: "disabled_account", server_short_name, account_id: accountId, account_name });
+    return NextResponse.json({ error: "Account disabled" }, { status: 403 });
   }
 
   // Find the local server ID by short_name (must be a live connected server, not federated)

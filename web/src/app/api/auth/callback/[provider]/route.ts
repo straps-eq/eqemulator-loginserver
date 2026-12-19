@@ -13,13 +13,15 @@ import {
   OAuthProfile,
 } from "@/lib/oauth";
 import { OIDC_PROVIDERS, completeSignIn } from "@/lib/oidc";
-import { decideNewIdentity } from "@/lib/sign-in-rules";
+import { decideNewIdentity, parseIntent, providerOwnsMailbox, routeCallback } from "@/lib/sign-in-rules";
 import { getSession } from "@/lib/session";
 import { db } from "@/lib/db";
 import { platformAccounts, platformOauthLinks, platformAdmins, worldServerAdminLinks } from "@/db/schema";
+import { attachProviderIdentity } from "@/lib/provider-links";
 import { eq, and, asc } from "drizzle-orm";
 import { rateLimit } from "@/lib/rate-limit";
 import { generateMfaCode, sendMfaCode } from "@/lib/email";
+import { isPrimaryNode } from "@/lib/game-login-store";
 import { cacheSet } from "@/lib/redis";
 
 const MFA_CODE_TTL_MS = 5 * 60 * 1000;
@@ -53,7 +55,7 @@ export async function GET(
     return NextResponse.redirect(`${BASE_URL}/login?error=missing_params`);
   }
 
-  const { state: storedState, codeVerifier } = await consumeOAuthState();
+  const { state: storedState, codeVerifier, intent } = await consumeOAuthState();
   if (!storedState || storedState !== returnedState) {
     return NextResponse.redirect(`${BASE_URL}/login?error=invalid_state`);
   }
@@ -99,41 +101,56 @@ export async function GET(
   let accountId: number;
   let accountName: string;
 
-  // If user is already logged in, this is a "Link" action from the account page
+  // What this callback may do depends on who started the sign-in and who is
+  // logged in now (see routeCallback in sign-in-rules.ts).
   const session = await getSession();
-  const isLinkingToExisting = session.isLoggedIn && session.accountId && existingLink.length === 0;
+  const sessionAccountId = session.isLoggedIn && session.accountId ? session.accountId : null;
+  const route = routeCallback({
+    intent: parseIntent(intent),
+    sessionAccountId,
+    linkedAccountId: existingLink.length > 0 ? existingLink[0].platformAccountId : null,
+  });
 
-  if (session.isLoggedIn && session.accountId && existingLink.length > 0) {
-    // The identity is already connected. Stay on the account that is logged
-    // in rather than switching to whichever account holds the link.
-    const sameAccount = existingLink[0].platformAccountId === session.accountId;
-    return NextResponse.redirect(`${BASE_URL}/account${sameAccount ? "" : `?link_error=${provider}`}`);
+  if (route.action === "refuse") {
+    console.warn(`[oauth] ${provider} callback refused: ${route.error}`);
+    return NextResponse.redirect(
+      sessionAccountId !== null
+        ? `${BASE_URL}/account?link_error=${provider}&link_reason=${route.error}`
+        : `${BASE_URL}/login?error=${route.error}`
+    );
   }
 
-  if (isLinkingToExisting) {
-    // Link this provider to the currently logged-in account
-    accountId = session.accountId!;
-    accountName = session.accountName || "";
+  if (route.action === "already_linked") {
+    return NextResponse.redirect(`${BASE_URL}/account`);
+  }
 
-    await db.insert(platformOauthLinks).values({
-      platformAccountId: accountId,
+  if (route.action === "link") {
+    // Connect this provider to the account that asked for it: one identity
+    // per provider, decided under a lock on the account (lib/provider-links.ts).
+    const attached = await attachProviderIdentity({
+      accountId: route.accountId,
       provider,
       providerUserId: profile.id,
       providerEmail: profile.email || null,
-      createdAt: new Date(),
     });
+    if (attached !== "linked") {
+      console.warn(`[oauth] ${provider} not connected to account ${route.accountId}: ${attached}`);
+      return NextResponse.redirect(
+        `${BASE_URL}/account?link_error=${provider}&link_reason=${attached === "has_provider" ? "has_provider" : "linked_elsewhere"}`
+      );
+    }
 
-    console.log(`[oauth] Linked ${provider} to existing session account ${accountName} (${profile.email})`);
+    console.log(`[oauth] Linked ${provider} to account ${session.accountName || route.accountId} (${profile.email})`);
 
     return NextResponse.redirect(`${BASE_URL}/account`);
   }
 
-  if (existingLink.length > 0) {
+  if (route.action === "sign_in") {
     // Returning user — look up their platform account
     const accounts = await db
       .select()
       .from(platformAccounts)
-      .where(eq(platformAccounts.id, existingLink[0].platformAccountId))
+      .where(eq(platformAccounts.id, route.accountId))
       .limit(1);
 
     if (accounts.length === 0) {
@@ -144,14 +161,24 @@ export async function GET(
     accountName = accounts[0].username;
   } else {
     // A provider identity we have not seen, and nobody is logged in. An email
-    // address only matches an account when the provider verified it and the
-    // account's own address is verified (see sign-in-rules.ts).
-    const verifiedMatch = profile.email
+    // address finds an existing account only under the conditions in
+    // decideNewIdentity (sign-in-rules.ts).
+    const verifiedMatches = profile.email
       ? await db
-          .select({ id: platformAccounts.id, username: platformAccounts.username })
+          .select({ id: platformAccounts.id, username: platformAccounts.username, passwordHash: platformAccounts.passwordHash })
           .from(platformAccounts)
           .where(and(eq(platformAccounts.email, profile.email), eq(platformAccounts.emailVerified, 1)))
           .orderBy(asc(platformAccounts.id))
+          .limit(2)
+      : [];
+
+    // Does the one matching account already sign in with this provider,
+    // under another identity than the one at the door?
+    const targetProviderLinks = verifiedMatches.length === 1
+      ? await db
+          .select({ id: platformOauthLinks.id })
+          .from(platformOauthLinks)
+          .where(and(eq(platformOauthLinks.platformAccountId, verifiedMatches[0].id), eq(platformOauthLinks.provider, provider)))
           .limit(1)
       : [];
 
@@ -159,7 +186,14 @@ export async function GET(
       provider,
       email: profile.email,
       emailVerified: profile.emailVerified,
-      verifiedAccountId: verifiedMatch.length > 0 ? verifiedMatch[0].id : null,
+      ownsMailbox: providerOwnsMailbox(provider, profile.email, profile.hostedDomain),
+      verifiedAccountIds: verifiedMatches.map((a) => a.id),
+      targetHasProvider: targetProviderLinks.length > 0,
+      // A standby does not receive website passwords, so it cannot tell a
+      // password account from one without; there the answer counts as yes.
+      targetHasPassword: verifiedMatches.length === 1 && (await isPrimaryNode())
+        ? verifiedMatches[0].passwordHash !== null
+        : undefined,
     });
 
     if (decision.action === "refuse") {
@@ -167,17 +201,22 @@ export async function GET(
     }
 
     if (decision.action === "link") {
-      // Auto-link to the existing account with the same verified email
-      accountId = verifiedMatch[0].id;
-      accountName = verifiedMatch[0].username;
+      // The one existing account with the same verified email
+      accountId = decision.accountId;
+      accountName = verifiedMatches[0].username;
 
-      await db.insert(platformOauthLinks).values({
-        platformAccountId: accountId,
+      // The check above was made on what was read a moment ago. This one
+      // is made under a lock on the account, and it is the one that counts.
+      const attached = await attachProviderIdentity({
+        accountId,
         provider,
         providerUserId: profile.id,
         providerEmail: profile.email,
-        createdAt: new Date(),
       });
+      if (attached !== "linked") {
+        console.warn(`[oauth] ${provider} not auto-linked to account ${accountId}: ${attached}`);
+        return NextResponse.redirect(`${BASE_URL}/login?error=email_in_use`);
+      }
 
       console.log(`[oauth] Auto-linked ${provider} to existing account ${accountName} (email match: ${profile.email})`);
     } else {

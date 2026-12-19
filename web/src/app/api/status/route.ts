@@ -225,8 +225,12 @@ export async function GET() {
     const [config] = await db.select().from(platformConfig).where(eq(platformConfig.configKey, "status_page_public"));
     if (config && config.configValue === "false") {
       const { getSession } = await import("@/lib/session");
+      const { getCurrentAdminRole } = await import("@/lib/admin-auth");
       const session = await getSession();
-      if (!session.isLoggedIn || !session.isAdmin) {
+      // The role is read from the database, not from the cookie, which keeps
+      // the flag it was issued with for up to a week.
+      const role = session.isLoggedIn && session.accountId ? await getCurrentAdminRole(session.accountId).catch(() => null) : null;
+      if (!role) {
         return NextResponse.json({ error: "Status page is not publicly available" }, { status: 403 });
       }
     }
@@ -261,8 +265,10 @@ export async function GET() {
   // Admin-only: system metrics, DB stats
   try {
     const { getSession } = await import("@/lib/session");
+    const { getCurrentAdminRole } = await import("@/lib/admin-auth");
     const session = await getSession();
-    if (session.isLoggedIn && session.isAdmin) {
+    const role = session.isLoggedIn && session.accountId ? await getCurrentAdminRole(session.accountId) : null;
+    if (role) {
       (publicResponse.summary as Record<string, number>).totalPlayers = totalPlayers;
       const dbStats = await getDbStats();
       publicResponse.system = {

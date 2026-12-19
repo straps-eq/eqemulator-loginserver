@@ -25,9 +25,10 @@ RUN git submodule update --init --recursive
 
 # Apply the login_world_servers_repository.h patch (adds federation_source_node_id column support)
 COPY patches/login_world_servers_repository.h /build/source/common/repositories/login_world_servers_repository.h
+# A newly registered world gets the world server account it connected with as
+# its owner. The owner of a world that already exists is not written here: see
+# patches/world_owner.py further down.
 RUN sed -i '/w\.short_name.*=.*m_server_short_name;/a\\t\tw.login_server_admin_id     = c.admin_id;' \
-        /build/source/loginserver/world_server.cpp \
- && sed -i '/world\.last_ip_address.*=.*m_remote_ip_address;/a\\tworld.login_server_admin_id = c.admin_id;' \
         /build/source/loginserver/world_server.cpp \
  && echo "=== Verify patches ===" \
  && grep -n 'login_server_admin_id' /build/source/loginserver/world_server.cpp \
@@ -68,8 +69,9 @@ open(f,'w').write(s)" \
 #
 # This relocates the duplicate handling to after admin authentication (so
 # c.admin_id is populated) and only evicts when the new connection proves it is
-# the same server: valid admin credentials, or the same socket peer IP as the
-# existing same-named entry.
+# the same server: the world's own world server account (any valid account
+# while the world has no owner), or the same socket peer IP as the existing
+# same-named entry.
 COPY patches/duplicate_world_server_eviction.cpp /tmp/duplicate_world_server_eviction.cpp
 RUN python3 -c "\
 f='/build/source/loginserver/world_server.cpp'; \
@@ -115,7 +117,7 @@ s=s[:k]+p+s[k:]; \
 assert s.count('uv_tcp_keepalive')==1, 'keepalive not inserted exactly once'; \
 open(f,'w').write(s)" \
  && echo "=== Verify tcp keepalive patch ===" \
- && grep -n 'uv_tcp_keepalive' /build/source/common/net/tcp_server.cpp
+ && grep -n 'uv_tcp_keepalive\|TCP_KEEPCNT' /build/source/common/net/tcp_server.cpp
 
 # Patch: stop logging world server account passwords in plaintext.
 #
@@ -158,12 +160,48 @@ COPY patches/auto_register_id.py /tmp/auto_register_id.py
 RUN python3 /tmp/auto_register_id.py /build/source \
  && grep -n 'm_server_id                    = created.id;' /build/source/loginserver/world_server.cpp
 
+# Patch: a connection updates when and from where a world last connected and
+# nothing else. Its owner is set when it is registered, or when it has none
+# and the connection proves a world server account; an owner on record is
+# never cleared or replaced by a reconnect, and a connection that proves a
+# different account than the owner's is not listed. Details in the script.
+COPY patches/world_owner.py /tmp/world_owner.py
+RUN python3 /tmp/world_owner.py /build/source \
+ && ! grep -n 'LoginWorldServersRepository::UpdateOne' /build/source/loginserver/*.cpp \
+ && ! grep -n 'world.login_server_admin_id = c.admin_id' /build/source/loginserver/world_server.cpp \
+ && grep -c 'WHERE id = {} AND login_server_admin_id = 0' /build/source/loginserver/world_server.cpp | grep -qx 1 \
+ && grep -c 'refused, not listed' /build/source/loginserver/world_server.cpp | grep -qx 1 \
+ && grep -c 'IsAuthorizedToList' /build/source/loginserver/loginserver_webserver.cpp | grep -qx 1
+
+# Patch: a refused world connection is not listed, gives up the name it asked
+# for and is closed after 30 seconds, so the world reconnects by itself and is
+# let in once nothing stands in its way. Details in the script.
+COPY patches/refused_world_connections.py /tmp/refused_world_connections.py
+RUN python3 /tmp/refused_world_connections.py /build/source \
+ && grep -c 'RefuseConnection();' /build/source/loginserver/world_server.cpp | grep -qx 2 \
+ && grep -n 'void WorldServer::RefuseConnection()' /build/source/loginserver/world_server.cpp \
+ && grep -n 'ws->IsAuthorizedToList() && ws->GetServerShortName()' /build/source/loginserver/world_server_manager.cpp
+
 # Patch: the in-game server list shows population bands like the website
 # ("Ascendant (Medium)") and never sends the real player count. Off with
 # worldservers.population_bands: false. Details in the script.
 COPY patches/population_bands.py /tmp/population_bands.py
 RUN python3 /tmp/population_bands.py /build/source \
  && grep -n 'PopulationBands::' /build/source/loginserver/world_server.cpp /build/source/loginserver/world_server_manager.cpp /build/source/loginserver/client.cpp /build/source/loginserver/main.cpp
+
+# Patch: game logins made on the website ("eqdev") work with a plain name, a
+# password set on the website is never replaced from login.eqemulator.net, and
+# login.eqemulator.net is asked only while the switch in Admin > Loginserver is
+# on and it is answering. Details in the script.
+COPY patches/own_accounts.py /tmp/own_accounts.py
+RUN python3 /tmp/own_accounts.py /build/source \
+ && test -f /build/source/loginserver/own_accounts.h \
+ && grep -n 'OwnAccounts::\|UpstreamLogin::' /build/source/loginserver/client.cpp /build/source/loginserver/account_management.cpp /build/source/loginserver/world_server.cpp /build/source/loginserver/main.cpp /build/source/loginserver/loginserver_webserver.cpp \
+ && grep -n 'AND account_password = \|stored.account_password == a.account_password' /build/source/common/repositories/login_accounts_repository.h \
+ && ! grep -n 'LoginAccountsRepository::UpdateOne' /build/source/loginserver/*.cpp /build/source/common/repositories/login_accounts_repository.h \
+ && ! grep -n 'LoginAccountsRepository::UpdateAccountPassword' /build/source/loginserver/*.cpp \
+ && grep -n 'UpstreamLogin::Attempt attempt;' /build/source/loginserver/account_management.cpp \
+ && grep -c 'AccountManagement::UpdateLoginserverUserCredentials(c)' /build/source/loginserver/loginserver_webserver.cpp | grep -qx 1
 
 # Build loginserver only
 RUN mkdir build && cd build \

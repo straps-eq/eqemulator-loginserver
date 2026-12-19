@@ -6,6 +6,7 @@ import https from "https";
 import crypto from "crypto";
 import { signRequest } from "./crypto";
 import { getSelfNode, getActivePeers, auditLog } from "./node";
+import { passwordSyncRecipients } from "./sync-export";
 import { pool } from "@/lib/db";
 import { compareVersions } from "@/lib/version";
 
@@ -255,40 +256,98 @@ export async function broadcastSyncNotification(
 const STRONG_HASH_PREFIXES = ["$7$", "$argon2id$"];
 
 /**
- * Broadcast a password hash change to all active peers.
- * Called after a local password update on a synced table.
- * Uses the dedicated password_sync endpoint (Ed25519 authenticated).
+ * Sends a game login's new password hash to the nodes that hold password
+ * hashes at all: the official ones (see sync-export.ts). A mesh node never
+ * gets one, here or in sync_data.
+ * Uses the dedicated password_sync endpoint (Ed25519 authenticated), over the
+ * peer's pinned certificate. The login is named by id, name and source, and
+ * the receiver changes it only when all three match.
  * Refuses to broadcast weak hashes (md5, sha) — only scrypt/argon2 allowed.
  */
 export async function broadcastPasswordChange(
-  table: string,
-  rowId: number,
+  login: { id: number; accountName: string; source: string | null },
   passwordHash: string,
   /** The password was set on this site: peers mark the login as managed here too. */
-  managed = false
-): Promise<{ sent: number; errors: string[] }> {
+  managed = false,
+  /**
+   * The login's credential_rev after this change. A peer takes the password
+   * only when this is higher than the number it holds, so pushes that arrive
+   * out of order cannot put an older password back.
+   */
+  rev: number | null = null
+): Promise<{ sent: number; errors: string[]; notApplied: string[]; notSent: string[] }> {
   const self = await getSelfNode();
-  if (!self) return { sent: 0, errors: ["Not initialized"] };
+  if (!self) return { sent: 0, errors: ["Not initialized"], notApplied: [], notSent: [] };
+  const table = "login_accounts";
+  const rowId = login.id;
 
   // Refuse to broadcast weak hashes
   if (!STRONG_HASH_PREFIXES.some((p) => passwordHash.startsWith(p))) {
     await auditLog(self.id, "password_sync_blocked_weak_hash", { table, rowId });
-    return { sent: 0, errors: ["Hash algorithm too weak for federation sync (need scrypt or argon2)"] };
+    return { sent: 0, errors: ["Hash algorithm too weak for federation sync (need scrypt or argon2)"], notApplied: [], notSent: [] };
   }
+  // Passwords are set on the master only; no other node pushes them.
+  if (!self.isMaster) return { sent: 0, errors: [], notApplied: [], notSent: [] };
 
-  const peers = await getActivePeers();
+  // The push goes to the nodes that also get game logins in sync_data:
+  // official, and on a version that has reported in the last few minutes
+  // that it keeps the rules a password comes with. A node on an older
+  // version changes a password by id alone and knows nothing of
+  // credential_rev, so it is sent none (sync-export.ts).
+  const allPeers = await getActivePeers();
+  const reported = new Map<number, { protocol: number | null; age: number | null }>();
+  try {
+    const [rows] = await pool.execute(
+      `SELECT id, federation_protocol, TIMESTAMPDIFF(SECOND, last_status_at, NOW()) AS age FROM federation_nodes WHERE is_self = 0`
+    ) as unknown as [Array<{ id: number; federation_protocol: number | null; age: number | null }>];
+    for (const r of rows) {
+      reported.set(Number(r.id), {
+        protocol: r.federation_protocol === null ? null : Number(r.federation_protocol),
+        age: r.age === null ? null : Number(r.age),
+      });
+    }
+  } catch (err) {
+    console.error("[federation] reading what the nodes last reported failed, no password is pushed:", err);
+  }
+  const candidates = allPeers.map((p) => ({
+    ...p,
+    federationProtocol: reported.get(p.id)?.protocol ?? null,
+    reportedSecondsAgo: reported.get(p.id)?.age ?? null,
+  }));
+  const peers = passwordSyncRecipients(self.isMaster, candidates);
+  // Official nodes that were left out: they take the password with their
+  // sync once they are on this version and reporting.
+  const notSent = candidates
+    .filter((p) => p.nodeTier === "official" && !peers.some((q) => q.id === p.id))
+    .map((p) => p.name);
   let sent = 0;
   const errors: string[] = [];
+  // Peers that answered but changed nothing: they do not have the login yet
+  // (it arrives with their next sync, password included), already hold this
+  // change or a later one, or are too old to understand the push.
+  const notApplied: string[] = [];
 
   for (const peer of peers) {
     try {
       const res = await federationPost<{ applied: number }>(
         peer.endpointUrl,
         "/api/federation/password_sync",
-        { updates: [{ table, row_id: rowId, password_hash: passwordHash, ...(managed ? { managed: true } : {}) }] }
+        {
+          updates: [{
+            table,
+            row_id: rowId,
+            account_name: login.accountName,
+            source_loginserver: login.source || "local",
+            password_hash: passwordHash,
+            ...(managed ? { managed: true } : {}),
+            ...(rev !== null ? { rev } : {}),
+          }],
+        },
+        peer.tlsCertHash
       );
       if (res.ok) {
         sent++;
+        if (!(Number(res.data?.applied) > 0)) notApplied.push(peer.name);
       } else {
         errors.push(`${peer.name}: ${res.error}`);
       }
@@ -297,6 +356,6 @@ export async function broadcastPasswordChange(
     }
   }
 
-  await auditLog(self.id, "password_sync_broadcast", { table, rowId, peersSent: sent, errors });
-  return { sent, errors };
+  await auditLog(self.id, "password_sync_broadcast", { table, rowId, peersSent: sent, notApplied, notSent, errors });
+  return { sent, errors, notApplied, notSent };
 }

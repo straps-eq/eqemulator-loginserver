@@ -136,12 +136,23 @@ function compressPass(b: Buffer, offset: number): Buffer {
   return Buffer.concat([b.subarray(0, offset), Buffer.from([0xa5]), b.subarray(offset)]);
 }
 
+/**
+ * Limits on what a world can make the probe hold. A world that is being
+ * probed is not trusted: a small datagram can inflate to a lot, a fragment
+ * header can announce up to 4 GB and sequence numbers can run far ahead.
+ * Real character select answers are a few KB.
+ */
+export const MAX_INFLATED_BYTES = 64 * 1024;
+export const MAX_FRAGMENT_TOTAL = 1024 * 1024;
+export const MAX_QUEUED_PER_STREAM = 256;
+
 /** Incoming compression pass (Decompress): 0x5a = zlib, 0xa5 = stored. */
 export function decompressPass(b: Buffer, offset: number): Buffer {
   if (b.length - offset < 2) return b;
   const flag = b[offset];
   if (flag === 0x5a) {
-    const inflated = zlib.inflateSync(b.subarray(offset + 1));
+    // Throws past the limit; the caller drops the datagram.
+    const inflated = zlib.inflateSync(b.subarray(offset + 1), { maxOutputLength: MAX_INFLATED_BYTES });
     return Buffer.concat([b.subarray(0, offset), inflated]);
   }
   if (flag === 0xa5) {
@@ -343,8 +354,12 @@ export class ReliableReceiver {
 
   constructor(private readonly ev: ReceiverEvents) {}
 
+  /** Set once the peer announced more than the probe will hold; nothing more is taken. */
+  private poisoned = false;
+
   /** Process one decoded datagram, then drain any packets that are now in order. */
   handle(decoded: Buffer): void {
+    if (this.poisoned) return;
     this.process(decoded);
     this.drainQueues();
   }
@@ -412,6 +427,7 @@ export class ReliableReceiver {
         const seq = p.readUInt16BE(2);
         const order = compareSequence(s.sequenceIn, seq);
         if (order === "future") {
+          if (s.queue.size >= MAX_QUEUED_PER_STREAM && !s.queue.has(seq)) return; // not acked, so a real sender resends it
           this.ev.onSend(buildAck(streamId, seq, true));
           if (!s.queue.has(seq)) s.queue.set(seq, Buffer.from(p));
         } else if (order === "past") {
@@ -431,6 +447,7 @@ export class ReliableReceiver {
         const seq = p.readUInt16BE(2);
         const order = compareSequence(s.sequenceIn, seq);
         if (order === "future") {
+          if (s.queue.size >= MAX_QUEUED_PER_STREAM && !s.queue.has(seq)) return; // not acked, so a real sender resends it
           this.ev.onSend(buildAck(streamId, seq, true));
           if (!s.queue.has(seq)) s.queue.set(seq, Buffer.from(p));
         } else if (order === "past") {
@@ -441,7 +458,13 @@ export class ReliableReceiver {
           s.sequenceIn = (s.sequenceIn + 1) & 0xffff;
           if (s.fragmentTotal === 0) {
             if (p.length < 8) return;
-            s.fragmentTotal = p.readUInt32BE(4);
+            const total = p.readUInt32BE(4);
+            if (total === 0 || total > MAX_FRAGMENT_TOTAL) {
+              this.poisoned = true;
+              this.ev.onDisconnect?.();
+              return;
+            }
+            s.fragmentTotal = total;
             const part = Buffer.from(p.subarray(8));
             s.fragmentParts = [part];
             s.fragmentCurrent = part.length;

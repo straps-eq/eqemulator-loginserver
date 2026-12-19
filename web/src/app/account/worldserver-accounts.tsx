@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Plus, Server, Copy, Check, Eye, EyeOff, ChevronDown, ChevronUp, Save, KeyRound, ImagePlus, Trash2 } from "lucide-react";
@@ -31,6 +31,8 @@ interface AdminAccount {
   registrationDate: string;
   servers: WorldServer[];
   profile: ServerProfile | null;
+  /** The profile row the page shows; sent back with a save. */
+  profileId: number | null;
 }
 
 function AccountCard({
@@ -63,6 +65,29 @@ function AccountCard({
   const [bannerMsg, setBannerMsg] = useState("");
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [deleting, setDeleting] = useState(false);
+  // The profile row these fields belong to, sent back with every save. A
+  // save or banner upload that made the row sets it here, and the draft
+  // stays; a different row arriving from a refresh (another tab, or the
+  // sync) replaces the fields with that row's.
+  const [shownProfileId, setShownProfileId] = useState<number | null>(acct.profileId ?? null);
+  const shownRef = useRef<number | null>(acct.profileId ?? null);
+  useEffect(() => {
+    const incoming = acct.profileId ?? null;
+    if (incoming === shownRef.current) return;
+    shownRef.current = incoming;
+    setShownProfileId(incoming);
+    setDescription(acct.profile?.description || "");
+    setWebsiteUrl(acct.profile?.websiteUrl || "");
+    setDiscordUrl(acct.profile?.discordUrl || "");
+    setExpansionEra(acct.profile?.expansionEra || "");
+    setBannerUrl(acct.profile?.bannerImageUrl ? `${acct.profile.bannerImageUrl}?t=${Date.now()}` : "");
+  }, [acct.profileId, acct.profile]);
+  function adoptProfileId(id: unknown) {
+    if (typeof id === "number" && Number.isInteger(id) && id > 0) {
+      shownRef.current = id;
+      setShownProfileId(id);
+    }
+  }
 
   function copy(text: string, field: string) {
     navigator.clipboard.writeText(text);
@@ -102,6 +127,7 @@ function AccountCard({
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           action: "update_profile",
+          expectedProfileId: shownProfileId,
           description: description || "",
           websiteUrl: websiteUrl || "",
           discordUrl: discordUrl || "",
@@ -109,6 +135,8 @@ function AccountCard({
         }),
       });
       if (res.ok) {
+        const data = await res.json().catch(() => ({}));
+        adoptProfileId(data.profileId);
         setProfileMsg("Saved.");
         setTimeout(() => setProfileMsg(""), 3000);
         onRefresh();
@@ -149,15 +177,20 @@ function AccountCard({
     try {
       const form = new FormData();
       form.append("banner", file);
+      form.append("expectedProfileId", shownProfileId === null ? "null" : String(shownProfileId));
       const res = await fetch(`/api/account/worldserver-accounts/${acct.id}/banner`, {
         method: "POST",
         body: form,
       });
       if (res.ok) {
         const data = await res.json();
+        // The upload may have made the profile: the text being written
+        // stays, and the next save names the new row.
+        adoptProfileId(data.profileId);
         setBannerUrl(`${data.bannerUrl}?t=${Date.now()}`);
         setBannerMsg("Banner uploaded.");
-        setTimeout(() => { setBannerMsg(""); onRefresh(); }, 3000);
+        onRefresh();
+        setTimeout(() => setBannerMsg(""), 3000);
       } else {
         let errorMsg = `Upload failed (${res.status})`;
         try {
@@ -328,7 +361,7 @@ function AccountCard({
                     <label className="flex items-center gap-1.5 text-[10px] text-parchment-300 bg-[#202842]/80 border border-frost-400/10 rounded px-2 py-1 cursor-pointer hover:bg-[#202842] transition-colors">
                       <ImagePlus className="h-3 w-3" />
                       Replace
-                      <input type="file" accept="image/jpeg,image/png,image/webp,image/gif" onChange={handleBannerUpload} className="hidden" />
+                      <input type="file" accept="image/jpeg,image/png,image/webp,image/gif" onChange={handleBannerUpload} disabled={bannerUploading || profileSaving} className="hidden" />
                     </label>
                   </div>
                 </div>
@@ -336,7 +369,7 @@ function AccountCard({
                 <label className="flex flex-col items-center justify-center h-28 rounded border border-dashed border-frost-400/15 bg-[#202842]/40 cursor-pointer hover:border-frost-400/30 transition-colors">
                   <ImagePlus className="h-5 w-5 text-parchment-600 mb-1" />
                   <span className="text-[10px] text-parchment-600">Click to upload banner image</span>
-                  <input type="file" accept="image/jpeg,image/png,image/webp,image/gif" onChange={handleBannerUpload} className="hidden" />
+                  <input type="file" accept="image/jpeg,image/png,image/webp,image/gif" onChange={handleBannerUpload} disabled={bannerUploading || profileSaving} className="hidden" />
                 </label>
               )}
               {bannerUploading && <p className="text-xs text-parchment-500 mt-1">Uploading...</p>}
@@ -373,7 +406,7 @@ function AccountCard({
               <p className="text-[10px] text-parchment-700 mt-1">Basic HTML is allowed: <code className="text-parchment-600">&lt;b&gt;</code> <code className="text-parchment-600">&lt;i&gt;</code> <code className="text-parchment-600">&lt;a&gt;</code> <code className="text-parchment-600">&lt;br&gt;</code> <code className="text-parchment-600">&lt;ul&gt;</code> <code className="text-parchment-600">&lt;li&gt;</code> <code className="text-parchment-600">&lt;p&gt;</code></p>
             </div>
             <div className="flex items-center gap-3">
-              <Button onClick={handleSaveProfile} disabled={profileSaving} size="sm">
+              <Button onClick={handleSaveProfile} disabled={profileSaving || bannerUploading} size="sm">
                 <Save className="h-3 w-3 mr-1.5" />
                 {profileSaving ? "Saving..." : "Save Profile"}
               </Button>
@@ -418,13 +451,41 @@ export function WorldServerAccounts() {
   const [showPassword, setShowPassword] = useState(false);
   const [creating, setCreating] = useState(false);
   const [error, setError] = useState("");
+  const [needsEmail, setNeedsEmail] = useState(false);
+  const [emailNote, setEmailNote] = useState("");
+  const [sendingEmail, setSendingEmail] = useState(false);
 
+  async function sendConfirmation() {
+    setSendingEmail(true);
+    setEmailNote("");
+    try {
+      const res = await fetch("/api/account/confirm-email", { method: "POST" });
+      const data = await res.json();
+      if (!res.ok) {
+        setEmailNote(data.error || "The email could not be sent.");
+      } else if (data.alreadyVerified) {
+        setNeedsEmail(false);
+        setError("");
+      } else {
+        setEmailNote("Sent. Open the link in that email in this browser while you are signed in, then come back and create the account.");
+      }
+    } catch {
+      setEmailNote("An unexpected error occurred");
+    } finally {
+      setSendingEmail(false);
+    }
+  }
+
+  // Only the newest list is shown: an older request answering late must
+  // not put back a profile id the page has already moved past.
+  const fetchSeq = useRef(0);
   async function fetchAccounts() {
+    const seq = ++fetchSeq.current;
     try {
       const res = await fetch("/api/account/worldserver-accounts");
       if (res.ok) {
         const data = await res.json();
-        setAccounts(data.accounts || []);
+        if (seq === fetchSeq.current) setAccounts(data.accounts || []);
       }
     } catch {} finally {
       setLoading(false);
@@ -445,8 +506,10 @@ export function WorldServerAccounts() {
       const data = await res.json();
       if (!res.ok) {
         setError(data.error || "Failed to create account");
+        setNeedsEmail(data.code === "email_unconfirmed");
         return;
       }
+      setNeedsEmail(false);
       setAccountName("");
       setPassword("");
       setShowCreate(false);
@@ -467,11 +530,22 @@ export function WorldServerAccounts() {
       {error && (
         <div className="rounded bg-burgundy-600/10 border border-burgundy-600/20 px-4 py-3 text-sm text-burgundy-400">
           {error}
+          {needsEmail && (
+            <div className="mt-3 space-y-2">
+              <Button onClick={sendConfirmation} disabled={sendingEmail} size="sm">
+                {sendingEmail ? "Sending..." : "Send confirmation email"}
+              </Button>
+              {emailNote && <p className="text-parchment-200 text-sm">{emailNote}</p>}
+            </div>
+          )}
         </div>
       )}
 
       {/* Existing accounts */}
       {accounts.map((acct) => (
+        // Keyed by the profile too: when the profile a save goes to changes,
+        // the card starts again from that profile instead of keeping the
+        // text of the one it showed before.
         <AccountCard key={acct.id} acct={acct} onRefresh={fetchAccounts} />
       ))}
 

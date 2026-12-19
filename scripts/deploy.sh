@@ -86,6 +86,14 @@ UPDATER_HOME="${UPDATER_HOME:-$HOME/eqemu-updater}"
 STATUS_FILE="$STATE_DIR/updater-status.json"
 HIGHEST_FILE="$STATE_DIR/updater-highest-version"
 BLOCKED_FILE="$STATE_DIR/updater-blocked-version"
+# Written when an upgrade failed its checks and was deliberately not rolled
+# back; cleared by a successful run. While it exists the timer reports
+# needs_operator instead of "up to date".
+UNHEALTHY_FILE="$STATE_DIR/updater-unhealthy"
+# Written (and read back) before an install changes anything, removed only
+# when the run ends ok or the previous version is confirmed back. Left behind
+# by a run that was killed or kept a failed upgrade.
+INSTALLING_FILE="$STATE_DIR/updater-installing"
 VERSIONS_FILE="$EQEMU_DIR/versions.env"
 VERSIONS_PREV="$EQEMU_DIR/versions.env.previous"
 LOCK_FILE="$EQEMU_DIR/.upgrade.lock"
@@ -98,7 +106,7 @@ E_ROLLED_BACK=7; E_NEEDS_OPERATOR=8
 MODE=""; REQ_VERSION=""; OPT_NOW=0; OPT_DOWNGRADE=0; DRY_RUN=0; SKIP_PRECHECK=0; OPT_TEST_ROLLBACK=0
 TMP=""; STAGE=""; SNAP=""
 FINALIZED=0; CHANGED=0; ROLLING_BACK=0
-CONFIG_SWAPPED=0; NGINX_CHANGED=0; RESTARTED=0
+CONFIG_SWAPPED=0; NGINX_CHANGED=0; RESTARTED=0; ROLLBACK_REFUSED=0; UNSAFE_WHY=""; RUN_TARGET=""; RECOVERING=0
 CUR_VERSION=""; CUR_SOURCE=""; FIRST_RUN=0; PREV_COMMIT=""; PREV_HEAD_REF=""
 TAG_COMMIT=""; RESTART_SINCE=""
 ST_VERSION=""; ST_PREV_VERSION=""; ST_PENDING=""; ST_SCHEMA=""
@@ -214,7 +222,7 @@ running_image_ref() { # SERVICE -> repo@sha256 of the running container, best ef
   local c="eqemu-$1" ref id rd
   ref="$(docker inspect -f '{{.Config.Image}}' "$c" 2>/dev/null || true)"
   [ -n "$ref" ] || { echo ""; return 0; }
-  if [[ "$ref" == *@sha256:* ]]; then echo "${ref#*@sha256:}" | grep -qE '^[0-9a-f]{64}$' && { echo "$ref" | sed -E 's/:[^/@]+@/@/'; return 0; }; fi
+  if [[ "$ref" == *@sha256:* ]]; then grep -qE '^[0-9a-f]{64}$' <<<"${ref#*@sha256:}" && { echo "$ref" | sed -E 's/:[^/@]+@/@/'; return 0; }; fi
   id="$(docker inspect -f '{{.Image}}' "$c" 2>/dev/null || true)"
   rd="$(docker image inspect -f '{{range .RepoDigests}}{{println .}}{{end}}' "$id" 2>/dev/null | grep "^${IMAGE_PREFIX}$1@" | head -n 1 || true)"
   echo "${rd:-$ref}"
@@ -272,6 +280,17 @@ finish() {
   if [ "$code" = 0 ]; then log "$result${msg:+: $msg}"; else log "RESULT $result (exit $code)${msg:+: $msg}"; err="$msg"; fi
   # The timer repeats every 15 min: only notify when the outcome changes.
   if [ "$MODE" = auto ] && [ "$(status_get last_result)" = "$result" ] && [ "$(status_get last_error)" = "$err" ]; then same=1; fi
+  # A rollback puts back what was there before this run. For a recovery run
+  # that is the kept or unfinished upgrade the markers describe, so they stay
+  # (and the timer keeps saying needs_operator); only a run that finishes ok
+  # clears them then.
+  if [ "$DRY_RUN" = 0 ]; then
+    if [ "$result" = ok ] || { [ "$result" = rolled_back ] && [ "$RECOVERING" = 0 ]; }; then
+      rm -f "$UNHEALTHY_FILE" "$INSTALLING_FILE"
+    elif [ "$result" = rolled_back ]; then
+      log "the earlier upgrade problem is still there after this rollback; $UNHEALTHY_FILE / $INSTALLING_FILE stay until a run finishes ok"
+    fi
+  fi
   write_status "$result" "$err"
   if [ "$same" = 0 ] && [ "$DRY_RUN" = 0 ]; then
     case "$result" in
@@ -302,12 +321,14 @@ on_exit() {
     if [ "$CHANGED" = 1 ] && [ "$ROLLING_BACK" = 0 ]; then
       log "unexpected error (exit $rc) after changes started: rolling back"
       if rollback_changes "unexpected error (exit $rc)"; then
+        [ "$RECOVERING" = 0 ] && rm -f "$INSTALLING_FILE"
         write_status rolled_back "unexpected error (exit $rc); rolled back"
         notify "rolled_back: unexpected error (exit $rc)"
         rc=$E_ROLLED_BACK
       else
-        write_status needs_operator "unexpected error (exit $rc) and rollback failed"
-        notify "needs_operator: unexpected error (exit $rc) and rollback failed"
+        [ "$ROLLBACK_REFUSED" = 1 ] && record_refused_rollback "unexpected error (exit $rc)"
+        write_status needs_operator "unexpected error (exit $rc) and rollback failed${HEALTH_ERR:+: $HEALTH_ERR}"
+        notify "needs_operator: unexpected error (exit $rc) and rollback failed${HEALTH_ERR:+: $HEALTH_ERR}"
         rc=$E_NEEDS_OPERATOR
       fi
     elif [ "$rc" != "$E_LOCKED" ] && [ "$rc" != "$E_USAGE" ]; then
@@ -537,9 +558,18 @@ web_health() { # -> 0 when /api/health says ok (and schema matches if both sides
   container_running eqemu-web || { HEALTH_ERR="eqemu-web not running"; return 1; }
   local j st sv
   j="$(docker exec eqemu-web wget -qO- -T 5 http://127.0.0.1:3000/api/health 2>/dev/null || true)"
+  if [ -z "$j" ]; then
+    # wget prints nothing on a 503; read the body anyway so the reason shows.
+    j="$(docker exec eqemu-web node -e 'fetch("http://127.0.0.1:3000/api/health",{signal:AbortSignal.timeout(5000)}).then(r=>r.text()).then(t=>process.stdout.write(t)).catch(()=>{})' 2>/dev/null || true)"
+  fi
   [ -n "$j" ] || { HEALTH_ERR="web /api/health unreachable"; return 1; }
   st="$(printf '%s' "$j" | jqx -r '.status // empty' 2>/dev/null || true)"
-  [ "$st" = ok ] || { HEALTH_ERR="web /api/health status=${st:-?}"; return 1; }
+  if [ "$st" != ok ]; then
+    local why
+    why="$(printf '%s' "$j" | jqx -r '(.issues // []) | .[0:3] | join("; ")' 2>/dev/null || true)"
+    HEALTH_ERR="web /api/health status=${st:-?}${why:+ ($why)}"
+    return 1
+  fi
   if [ -n "${1:-}" ]; then
     sv="$(printf '%s' "$j" | jqx -r '.schema_version // empty' 2>/dev/null || true)"
     if [ -n "$sv" ] && [ "$sv" != "$1" ]; then HEALTH_ERR="web reports schema $sv, expected $1"; return 1; fi
@@ -583,7 +613,25 @@ loginserver_health() {
   return 0
 }
 
-node_health() { HEALTH_ERR=""; web_health "${1:-}" && loginserver_health; }
+# The loginserver reads the eqemulator.net switch from platform_config with its
+# own database user, which the website cannot check for it. Required once
+# migration 017 is recorded; a failed query is reported, not ignored.
+loginserver_grant_health() {
+  local n
+  n="$(db_query "SELECT COUNT(*) FROM information_schema.TABLES WHERE table_schema=DATABASE() AND table_name='schema_migrations'" 2>/dev/null)" \
+    || { HEALTH_ERR="cannot query information_schema for the loginserver grant check"; return 1; }
+  [ "$n" = 0 ] && return 0
+  n="$(db_query "SELECT COUNT(*) FROM schema_migrations WHERE filename='017_login_proof_and_upstream_switch.sql'" 2>/dev/null)" \
+    || { HEALTH_ERR="cannot read schema_migrations for the loginserver grant check"; return 1; }
+  [ "$n" = 0 ] && return 0
+  # A table grant on platform_config or a grant on the whole database, for the
+  # loginserver's user (eqemu_ls, as in migration 017), in this database.
+  n="$(db_query "SELECT (SELECT COUNT(*) FROM information_schema.TABLE_PRIVILEGES WHERE table_schema=DATABASE() AND table_name='platform_config' AND grantee = '''eqemu_ls''@''%''' AND privilege_type='SELECT') + (SELECT COUNT(*) FROM information_schema.SCHEMA_PRIVILEGES WHERE table_schema=DATABASE() AND grantee = '''eqemu_ls''@''%''' AND privilege_type='SELECT')" 2>/dev/null)" \
+    || { HEALTH_ERR="cannot read the loginserver's grants"; return 1; }
+  [ "$n" != 0 ] || { HEALTH_ERR="'eqemu_ls'@'%' has no SELECT on platform_config (migration 017 grant missing)"; return 1; }
+}
+
+node_health() { HEALTH_ERR=""; web_health "${1:-}" && loginserver_health && loginserver_grant_health; }
 
 wait_web() { # TIMEOUT EXPECTED_SCHEMA
   local end=$((SECONDS + $1))
@@ -604,8 +652,8 @@ heartbeat_check() { # web log since restart must show the heartbeat pattern and 
   fi
   while ((SECONDS < end)); do
     logs="$(docker logs --since "$RESTART_SINCE" eqemu-web 2>&1 || true)"
-    if printf '%s' "$logs" | grep -qE "$FORBIDDEN_LOG_RE"; then HEALTH_ERR="web log shows database access errors"; return 1; fi
-    printf '%s' "$logs" | grep -qE "$CF_HEARTBEAT_RE" && return 0
+    if grep -qE "$FORBIDDEN_LOG_RE" <<<"$logs"; then HEALTH_ERR="web log shows database access errors"; return 1; fi
+    grep -qE "$CF_HEARTBEAT_RE" <<<"$logs" && return 0
     sleep 5
   done
   HEALTH_ERR="web log never showed /$CF_HEARTBEAT_RE/ after the restart"
@@ -628,6 +676,8 @@ run_gates() { # SOAK_SECONDS EXPECTED_SCHEMA -> 0 ok; HEALTH_ERR on failure
   log "gate: loginserver running, UDP ports $(configured_udp_ports)bound"
   local end=$((SECONDS + 60))
   until loginserver_health; do ((SECONDS < end)) || return 1; sleep 5; done
+  log "gate: loginserver database grant"
+  loginserver_grant_health || return 1
   log "gate: heartbeat log line"
   heartbeat_check || return 1
   # --test-rollback: fail here, after the new version is up, to exercise the
@@ -846,6 +896,16 @@ backfill_env() {
 # ══════════════════════════════════════════════
 # Snapshot / config swap / nginx
 # ══════════════════════════════════════════════
+# A dump is whole when the file passes gzip's own check and its last line is
+# mariadb-dump's closing comment. Each step's own result counts: a damaged
+# file whose text still ends in that comment is not whole.
+dump_complete() { # FILE
+  local last
+  gzip -t "$1" 2>/dev/null || return 1
+  last="$(set -o pipefail; gunzip -c "$1" | tail -n 1)" || return 1
+  [[ "$last" == *"Dump completed"* ]]
+}
+
 take_snapshot() {
   local ts; ts="$(date -u +%Y%m%dT%H%M%SZ)"
   SNAP="$SNAP_ROOT/$ts-${CUR_VERSION}-to-${M_VERSION}"
@@ -861,7 +921,7 @@ take_snapshot() {
         # shellcheck disable=SC2016 # expanded inside the container
         docker exec eqemu-mariadb sh -c 'MYSQL_PWD="$MARIADB_ROOT_PASSWORD" exec mariadb-dump -uroot \
           --single-transaction --quick --routines --events --triggers --databases "$MARIADB_DATABASE"' | gzip >"$dump") \
-     || ! gunzip -c "$dump" | tail -n 1 | grep -q 'Dump completed'; then
+     || ! dump_complete "$dump"; then
     rm -f "$dump"
     finish failed "$E_FAIL" "pre-upgrade dump failed or is incomplete; nothing was changed"
   fi
@@ -999,7 +1059,7 @@ bootstrap_migrations() { # HAS_TABLE HAS_SUM; sets BOOT_APPLIED for --dry-run
 
   while read -r sum f; do
     [[ "$f" =~ ^[A-Za-z0-9._-]+\.sql$ && "$sum" =~ ^[0-9a-f]{64}$ ]] || continue
-    if [ -n "$existing" ] && printf '%s\n' "$existing" | grep -qxF -- "$f"; then continue; fi
+    if [ -n "$existing" ] && grep -qxF -- "$f" <<<"$existing"; then continue; fi
     ok=1 q=""
     while IFS= read -r q; do
       [ -n "$q" ] || continue
@@ -1118,6 +1178,74 @@ pull_and_verify_images() {
   fi
 }
 
+# A migration marked "-- no-automatic-web-rollback" changes data in a way the
+# website it replaced does not understand: that older website's housekeeping
+# would delete rows the new one keeps (profiles without a world id, copies of
+# a world a peer dropped). Once such a migration is recorded here and the
+# previous web image does not carry it, the updater must not start the old
+# website again by itself.
+web_rollback_unsafe() { # -> 0 (and UNSAFE_WHY) when the old website must not be restarted
+  UNSAFE_WHY=""
+  if [ -z "$STAGE" ] || [ ! -d "$STAGE/tree/web/migrations" ]; then
+    UNSAFE_WHY="the release's migrations are not at hand, so it is not known whether the previous website may run on this database"
+    return 0
+  fi
+  local f n rc img="" marked=""
+  for f in "${M_MIGRATIONS[@]}"; do
+    rc=0; grep -q '^-- no-automatic-web-rollback' "$STAGE/tree/web/migrations/$f" 2>/dev/null || rc=$?
+    if [ "$rc" = 1 ]; then continue; fi
+    if [ "$rc" != 0 ]; then
+      UNSAFE_WHY="migration $f could not be read to check whether the previous website may run on this database"
+      return 0
+    fi
+    n="$(db_query "SELECT COUNT(*) FROM schema_migrations WHERE filename='$f'" 2>/dev/null || true)"
+    # Not readable: assume it was applied.
+    [ "$n" = 0 ] && continue
+    marked="$marked $f"
+  done
+  [ -n "$marked" ] || return 1
+  [ -f "$SNAP/versions.env.previous" ] && img="$(kv_get "$SNAP/versions.env.previous" WEB_IMAGE)"
+  if [ -z "$img" ] || ! docker image inspect "$img" >/dev/null 2>&1; then img="${IMAGE_PREFIX}web:previous"; fi
+  for f in $marked; do
+    # Exit 0 only when the previous image ships the same migration; anything
+    # else (missing file, no image, docker error) counts as unsafe.
+    if ! docker run --rm --network none --entrypoint sh "$img" -c "test -f /app/migrations/$f" >/dev/null 2>&1; then
+      UNSAFE_WHY="migration $f is applied and the previous website ($img) predates it; its housekeeping would delete rows this version keeps"
+      return 0
+    fi
+  done
+  return 1
+}
+
+# The new version stays: record it as running, do not retry it by timer, and
+# keep reporting needs_operator until an operator's run by hand finishes ok.
+record_refused_rollback() { # WHY
+  [ -n "$RUN_TARGET" ] || return 0
+  ST_VERSION="$RUN_TARGET"; ST_PENDING=""; ST_PREV_VERSION="$CUR_VERSION"
+  echo "$RUN_TARGET" >"$BLOCKED_FILE" 2>/dev/null || true
+  if ! printf '%s\n' "$RUN_TARGET: $1 (some containers may still run the previous images)" 2>/dev/null >"$UNHEALTHY_FILE"; then
+    # The install marker written before the changes is still there, so the
+    # timer goes on refusing; say why this one is missing.
+    warn "could not write $UNHEALTHY_FILE; $INSTALLING_FILE stays and keeps the timer at needs_operator"
+  fi
+}
+
+# Before an install changes anything: write the install marker and read it
+# back. A run that cannot do that changes nothing.
+mark_installing() {
+  local line
+  line="$RUN_TARGET from $CUR_VERSION, started $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+  if [ "$RECOVERING" = 1 ]; then
+    # What an earlier run left is kept: this line goes under it.
+    printf '%s\n' "recovery run: $line" 2>/dev/null >>"$INSTALLING_FILE" || return 1
+    line="recovery run: $line"
+  else
+    printf '%s\n' "$line" 2>/dev/null >"$INSTALLING_FILE" || return 1
+  fi
+  # Read back: the marker has to say what was just written.
+  [ "$(tail -n 1 "$INSTALLING_FILE" 2>/dev/null)" = "$line" ]
+}
+
 # Restore versions.env.previous (falling back to :previous tags for any digest
 # no longer present locally), tracked files and nginx config.
 rollback_changes() { # REASON -> 0 if the node is back and healthy
@@ -1125,6 +1253,12 @@ rollback_changes() { # REASON -> 0 if the node is back and healthy
   set +e
   log "ROLLBACK: $1"
   if [ -z "$SNAP" ] || [ ! -d "$SNAP" ]; then log "rollback: no snapshot"; return 1; fi
+  if [ "$RESTARTED" = 1 ] && [ "$MODE" != rollback ] && web_rollback_unsafe; then
+    ROLLBACK_REFUSED=1
+    HEALTH_ERR="not rolled back automatically: $UNSAFE_WHY. The new version is still running; fix it in place, or read UPGRADING.md before 'scripts/deploy.sh --rollback'"
+    log "rollback: $HEALTH_ERR"
+    return 1
+  fi
   local prevv="$SNAP/versions.env.previous" k v s
   if [ -f "$prevv" ]; then
     cp -p "$prevv" "$SNAP/versions.env.rollback"
@@ -1227,6 +1361,24 @@ main() {
   if [ "$MODE" = rollback ]; then do_rollback_mode; fi
   [ -n "$CUR_VERSION" ] || finish needs_operator "$E_PREFLIGHT" "cannot determine the running version (no versions.env, no image label, no git tag)"
 
+  # After an upgrade that failed its checks and was kept (no automatic
+  # rollback), or a run that ended before it could finish, the timer reports
+  # needs_operator and changes nothing until an operator runs deploy.sh by
+  # hand and that run finishes ok. A quick health check here is not enough to
+  # clear it: some containers may still run the old images, and only a full
+  # run re-checks images, nginx, the loginserver and the heartbeat.
+  local was=""
+  [ -f "$UNHEALTHY_FILE" ] && was="kept upgrade: $(head -c 300 "$UNHEALTHY_FILE" 2>/dev/null || true)"
+  [ -z "$was" ] && [ -f "$INSTALLING_FILE" ] && was="install not finished: $(head -c 300 "$INSTALLING_FILE" 2>/dev/null || true)"
+  if [ -n "$was" ] && [ "$DRY_RUN" = 0 ]; then
+    if [ "$MODE" = auto ]; then
+      ST_VERSION="$CUR_VERSION"
+      finish needs_operator "$E_NEEDS_OPERATOR" "an earlier upgrade needs an operator ($was); run deploy.sh ${CUR_VERSION} by hand, which re-installs it and clears this once it finishes ok"
+    fi
+    RECOVERING=1
+    log "recovering from: $was (every gate runs again, and the website is recreated)"
+  fi
+
   # ── 1a. Decide the target from signed manifests ──
   local target
   if [ "$MODE" = auto ]; then
@@ -1265,6 +1417,8 @@ main() {
     ST_PENDING="$target"
     jump_allowed "$CUR_VERSION" "$target" || warn "$CUR_VERSION -> $target exceeds max_jump=$CF_MAX_JUMP (manual run: continuing)"
   fi
+
+  RUN_TARGET="$target"
 
   # ── 1b. Version policy ──
   local highest=""
@@ -1311,6 +1465,7 @@ main() {
   pull_and_verify_images
 
   # ── 4. Config migration ──
+  mark_installing || finish failed "$E_FAIL" "cannot write $INSTALLING_FILE; nothing was changed"
   CHANGED=1
   notify "upgrading $CUR_VERSION -> $target (loginserver restarts last)"
   swap_config
@@ -1337,6 +1492,11 @@ main() {
   RESTARTED=1
   log "restart: docker compose up -d --remove-orphans (loginserver last)"
   compose_up_ordered
+  if [ "$RECOVERING" = 1 ]; then
+    # So the heartbeat gate sees this website start, whatever it checked last time.
+    log "restart: recreating the website for the recovery run"
+    compose up -d --no-deps --force-recreate web
+  fi
 
   # ── 7. Health gates ──
   if run_gates "$CF_SOAK" "$M_SCHEMA_VERSION"; then
@@ -1353,6 +1513,10 @@ main() {
   if rollback_changes "gate failed: $why"; then
     ST_PENDING="$target"
     finish rolled_back "$E_ROLLED_BACK" "upgrade to $target failed ($why); rolled back to $CUR_VERSION"
+  fi
+  if [ "$ROLLBACK_REFUSED" = 1 ]; then
+    record_refused_rollback "health check failed ($why)"
+    finish needs_operator "$E_NEEDS_OPERATOR" "$target installed but a health check failed ($why); $HEALTH_ERR"
   fi
   finish needs_operator "$E_NEEDS_OPERATOR" "upgrade to $target failed ($why) and the rollback failed: $HEALTH_ERR"
 }

@@ -73,7 +73,7 @@ export default async function ServerDetailPage({ params }: { params: Promise<{ i
 
   const [profile, liveData, clientSupport, thresholds, exact] = await Promise.all([
     getProfile(server.id, adminId),
-    getLiveData(server.shortName, server.longName),
+    getLiveData(server.shortName, server.longName, server.id),
     getClientSupportSummary(server.id),
     getActivityThresholds(),
     canSeeExactCounts(server),

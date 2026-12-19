@@ -95,11 +95,13 @@ EQ Client          Loginserver (LSPX)        eqemulator.net          MariaDB
 ```
 
 **How it works:**
-1. Client sends login with `eqemu:username` prefix (default when `LSPX=1`)
-2. Loginserver checks local DB — if account exists, verify locally
-3. If not found, calls `CheckExternalLoginserverUserCredentials()` which connects to `login.eqemulator.net:5999` via TCP and validates credentials
+1. A plain name is first looked up in the game logins made on the website (`source_loginserver = 'eqdev'`). If that login's password matches, the player is in and nothing below runs
+2. Otherwise the name means `eqemu:username` (default when `LSPX=1`). Loginserver checks local DB — if account exists, verify locally
+3. If not found, calls `CheckExternalLoginserverUserCredentials()` which connects to `login.eqemulator.net:5999` and validates credentials
 4. On success, creates a local account with `source_loginserver = 'eqemu'` and the external `account_id`
-5. On subsequent logins with a password change upstream, the local hash is updated automatically
+5. On subsequent logins with a password change upstream, the local hash is updated automatically, unless the password was set on the website (`password_managed = 1`): then the website's password is the only one. The update is refused when upstream's account id is not the saved one
+
+Steps 3 and 5 are skipped while the upstream switch is off or login.eqemulator.net has stopped answering. See [docs/standalone.md](docs/standalone.md) and `loginserver/patches/own_accounts.py`.
 
 ### 3. Server List
 
@@ -265,14 +267,15 @@ Signature payload = timestamp + method + path + body
 
 | Method | Path | Auth | Purpose |
 |--------|------|------|---------|
-| GET | `/v1/servers/list` | Read token | List all connected world servers (JSON) |
+| GET | `/v1/servers/list` | Read token | List the connected world servers that are allowed to be listed (JSON). A refused connection is not in it. No worlds: `{"message":"There were no results found"}` |
 | POST | `/v1/account/create` | Write token | Create a local loginserver account |
 | POST | `/v1/account/create/external` | Write token | Create an LSPX account with external ID |
 | POST | `/v1/account/credentials/validate/local` | Read token | Validate local account credentials |
 | POST | `/v1/account/credentials/validate/external` | Read token | Validate credentials against eqemulator.net |
-| POST | `/v1/account/credentials/update/local` | Write token | Update local account password hash |
-| POST | `/v1/account/credentials/update/external` | Write token | Update LSPX account password hash |
+| POST | `/v1/account/credentials/update/local` | Write token | Update a `local` account's password hash. Refused for a password set on the website |
+| POST | `/v1/account/credentials/update/external` | Write token | Always refused (400). The password of a login from login.eqemulator.net is checked there, or set by its owner on the website |
 | POST | `/v1/federation/auth_client` | Write token | Queue a ClientAuth packet for a world server |
+| GET | `/v1/own_accounts` | Read token | Says whether this loginserver keeps passwords set on the website (`revision`, `own_source`, `managed_passwords`) |
 | GET | `/probes/healthcheck` | None | Health check (exits process if DB is unreachable) |
 
 **Authentication:** Bearer token in `Authorization` header, loaded from `login_api_tokens` table at startup.
@@ -323,7 +326,7 @@ docker compose build loginserver
 The Dockerfile:
 1. Clones `straps-eq/EQEmu` branch `federation-tob` at the commit pinned by `EQEMU_REF`
 2. Applies the `login_world_servers_repository.h` patch (adds `federation_source_node_id` column)
-3. Patches `world_server.cpp` to persist `login_server_admin_id` on world server registration
+3. Patches `world_server.cpp` to store `login_server_admin_id` when a world server registers for the first time. A world that connects again keeps its owner (`loginserver/patches/world_owner.py`, and "Who owns a world" in [docs/game-logins.md](docs/game-logins.md))
 4. Builds only the loginserver binary (`-DEQEMU_BUILD_LOGIN=ON`)
 5. Produces a minimal runtime image with the binary and opcode config files
 
@@ -351,4 +354,4 @@ All changes are in the `loginserver/` directory:
 | File | Patch |
 |------|-------|
 | `login_world_servers_repository.h` | Adds `federation_source_node_id` column to the ORM |
-| `world_server.cpp` | Persists `login_server_admin_id` from world server registration packet |
+| `world_server.cpp` | Stores `login_server_admin_id` from the registration packet of a new world. A reconnect updates the last connection time and address only; an owner on record is never cleared or replaced (`world_owner.py`) |

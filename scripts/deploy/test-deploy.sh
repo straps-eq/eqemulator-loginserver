@@ -155,5 +155,85 @@ else
   echo "skip: manifest tests (no jq)"
 fi
 
+# ── no automatic web rollback past a marked migration (docker and SQL faked) ──
+(
+  STAGE="$T/stage"; SNAP="$T/snap"; mkdir -p "$STAGE/tree/web/migrations" "$SNAP"
+  printf -- '-- additions\n' >"$STAGE/tree/web/migrations/016_a.sql"
+  printf -- '-- x\n-- no-automatic-web-rollback: reason\n' >"$STAGE/tree/web/migrations/017_b.sql"
+  M_MIGRATIONS=(016_a.sql 017_b.sql)
+  printf 'WEB_IMAGE=old-web@sha256:1\n' >"$SNAP/versions.env.previous"
+  APPLIED=1; OLD_HAS=0
+  # shellcheck disable=SC2329 # called by the sourced deploy.sh functions
+  db_query() { case "$1" in *017_b.sql*) echo "$APPLIED" ;; *) echo 1 ;; esac; }
+  # shellcheck disable=SC2329 # called by the sourced deploy.sh functions
+  docker() {
+    case "$1 $2" in
+      "image inspect") return 0 ;;
+      "run --rm") [ "$OLD_HAS" = 1 ] ;;
+      *) return 1 ;;
+    esac
+  }
+  yes web_rollback_unsafe
+  case "$UNSAFE_WHY" in *017_b.sql*old-web*) ok ;; *) bad "UNSAFE_WHY: $UNSAFE_WHY" ;; esac
+  OLD_HAS=1; no web_rollback_unsafe
+  OLD_HAS=0; APPLIED=0; no web_rollback_unsafe
+  APPLIED=""; yes web_rollback_unsafe   # unreadable counts as applied
+  APPLIED=1; RESTARTED=1; MODE=auto; ROLLBACK_REFUSED=0; HEALTH_ERR=""
+  no rollback_changes "gate failed: test" >/dev/null
+  eq "$ROLLBACK_REFUSED" 1 "rollback refused after a marked migration"
+  case "$HEALTH_ERR" in "not rolled back automatically:"*) ok ;; *) bad "HEALTH_ERR: $HEALTH_ERR" ;; esac
+  # Doubt counts as unsafe: no staged migrations, or a migration that cannot be read.
+  STAGE=""; yes web_rollback_unsafe
+  STAGE="$T/stage2"; mkdir -p "$STAGE/tree/web/migrations/017_b.sql"; yes web_rollback_unsafe
+  case "$UNSAFE_WHY" in *"could not be read"*) ok ;; *) bad "UNSAFE_WHY unreadable: $UNSAFE_WHY" ;; esac
+  # A kept upgrade is recorded as running, blocked for the timer and unhealthy.
+  BLOCKED_FILE="$T/blocked"; UNHEALTHY_FILE="$T/unhealthy"; RUN_TARGET=9.9.9; CUR_VERSION=9.9.8
+  record_refused_rollback "health check failed (x)"
+  eq "$ST_VERSION" 9.9.9 "kept upgrade recorded as running"
+  eq "$(cat "$BLOCKED_FILE")" 9.9.9 "kept upgrade blocked for the timer"
+  case "$(cat "$UNHEALTHY_FILE")" in "9.9.9: health check failed (x) (some containers may still run the previous images)") ok ;; *) bad "unhealthy file: $(cat "$UNHEALTHY_FILE")" ;; esac
+  # The install marker is written and read back before anything changes;
+  # a place it cannot be written makes the run stop first.
+  INSTALLING_FILE="$T/installing"
+  yes mark_installing
+  case "$(cat "$INSTALLING_FILE")" in "9.9.9 from 9.9.8, started "*) ok ;; *) bad "installing file: $(cat "$INSTALLING_FILE")" ;; esac
+  INSTALLING_FILE="$T/no-such-dir/installing"
+  no mark_installing
+  # A marker that cannot be written leaves the earlier one in place.
+  INSTALLING_FILE="$T/installing"; UNHEALTHY_FILE="$T/no-such-dir/unhealthy"
+  record_refused_rollback "health check failed (y)" 2>/dev/null
+  if [ -s "$INSTALLING_FILE" ]; then ok; else bad "install marker removed when the unhealthy marker could not be written"; fi
+  # A recovery run keeps what the earlier run wrote and adds its own line.
+  printf 'earlier run\n' >"$INSTALLING_FILE"; RECOVERING=1
+  yes mark_installing
+  eq "$(head -n 1 "$INSTALLING_FILE")" "earlier run" "recovery keeps the earlier install marker"
+  case "$(tail -n 1 "$INSTALLING_FILE")" in "recovery run: 9.9.9 from 9.9.8, started "*) ok ;; *) bad "recovery line: $(tail -n 1 "$INSTALLING_FILE")" ;; esac
+  # A recovery run that rolls back keeps both markers; one that ends ok, or
+  # an ordinary run that rolls back, clears them.
+  UNHEALTHY_FILE="$T/unhealthy"; printf 'kept\n' >"$UNHEALTHY_FILE"; DRY_RUN=0; MODE=manual
+  # shellcheck disable=SC2329 # called by the sourced deploy.sh functions
+  write_status() { :; }
+  # shellcheck disable=SC2329 # called by the sourced deploy.sh functions
+  notify() { :; }
+  (finish rolled_back 0 "test" >/dev/null 2>&1)
+  if [ -s "$UNHEALTHY_FILE" ] && [ -s "$INSTALLING_FILE" ]; then ok; else bad "markers cleared by a recovery run that rolled back"; fi
+  (RECOVERING=0; finish rolled_back 0 "test" >/dev/null 2>&1)
+  if [ ! -e "$UNHEALTHY_FILE" ] && [ ! -e "$INSTALLING_FILE" ]; then ok; else bad "markers kept by an ordinary run that rolled back"; fi
+  printf 'kept\n' >"$UNHEALTHY_FILE"; printf 'x\n' >"$INSTALLING_FILE"
+  (finish ok 0 "test" >/dev/null 2>&1)
+  if [ ! -e "$UNHEALTHY_FILE" ] && [ ! -e "$INSTALLING_FILE" ]; then ok; else bad "markers kept by a recovery run that ended ok"; fi
+  # A dump is whole only when gzip's check passes and it ends in the closing line.
+  printf 'CREATE TABLE x (a int);\n-- Dump completed on 2026-12-19\n' | gzip >"$T/dump-ok.sql.gz"
+  yes dump_complete "$T/dump-ok.sql.gz"
+  head -c -4 "$T/dump-ok.sql.gz" >"$T/dump-cut.sql.gz"   # trailer cut: the text still ends in the closing line
+  if grep -q 'Dump completed' <<<"$(gunzip -c "$T/dump-cut.sql.gz" 2>/dev/null || true)"; then ok; else bad "damaged dump test file lost its closing line"; fi
+  no dump_complete "$T/dump-cut.sql.gz"
+  printf 'CREATE TABLE x (a int);\n' | gzip >"$T/dump-short.sql.gz"
+  no dump_complete "$T/dump-short.sql.gz"
+  echo "PASS=$PASS FAIL=$FAIL" >"$T/sub.result"
+)
+# shellcheck disable=SC1091
+. "$T/sub.result" 2>/dev/null || bad "rollback guard subshell did not finish"
+
 echo "deploy.sh tests: $PASS passed, $FAIL failed"
 [ "$FAIL" = 0 ]

@@ -92,7 +92,11 @@ export function AdminDashboard() {
         body: body ? JSON.stringify(body) : undefined,
       });
       if (res.ok) {
+        const done = await res.json().catch(() => null);
         await fetchData();
+        if (body?.action === "delete_oauth_link" && done?.identitiesLeft === 0) {
+          alert("That was this account's last sign-in provider. It can now be signed in to with a password only, if it has one.");
+        }
       } else {
         const data = await res.json();
         alert(data.error || "Action failed");

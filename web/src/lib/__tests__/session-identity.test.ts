@@ -12,14 +12,26 @@ test("a cookie whose id now names another account no longer matches", async () =
   assert.equal(await check(100000, "localuser"), true);
 });
 
-test("missing row or DB error keeps the session", async () => {
+test("a deleted account's cookie no longer matches; a DB error keeps the session", async () => {
   const missing = createIdentityChecker(async () => null);
-  assert.equal(await missing(7, "anyone"), true);
+  assert.equal(await missing(7, "anyone"), false);
   const broken = createIdentityChecker(async () => { throw new Error("db down"); });
   assert.equal(await broken(7, "anyone"), true);
 });
 
-test("lookups are cached for the TTL, errors are not", async () => {
+test("by default every check reads the row, so a move or delete counts at once", async () => {
+  let calls = 0;
+  const users = new Map<number, string>([[5, "localuser"]]);
+  const check = createIdentityChecker(async (id) => { calls++; return users.get(id) ?? null; });
+  assert.equal(await check(5, "localuser"), true);
+  users.set(5, "masteruser"); // sync moved the local account away from id 5
+  assert.equal(await check(5, "localuser"), false);
+  users.delete(5);
+  assert.equal(await check(5, "masteruser"), false);
+  assert.equal(calls, 3);
+});
+
+test("with a TTL, lookups are cached for it, errors are not", async () => {
   let t = 0;
   let calls = 0;
   let name = "alice";

@@ -18,18 +18,30 @@ const PROVIDER_INFO: Record<string, { label: string; color: string }> = {
 
 const PROVIDER_ORDER = ["google", "discord", "microsoft", "yahoo"];
 
+function linkErrorMessage(provider: string, reason: string | null): string {
+  const label = PROVIDER_INFO[provider]?.label || "sign-in";
+  switch (reason) {
+    case "link_session_changed":
+      return `${label} was not connected, because a different account was logged in when you started. Press Connect again.`;
+    case "has_provider":
+      return `This account already has a ${label} account connected. Unlink that one first if you want to connect a different one.`;
+    case "already_signed_in":
+      return `${label} was not connected. To add it to this account, press Connect next to ${label} below.`;
+    default:
+      return `That ${label} account is already connected to a different EQEmulator.dev account. Sign out and sign in with it to reach that account.`;
+  }
+}
+
 export function ConnectedProviders() {
   const searchParams = useSearchParams();
   const linkError = searchParams.get("link_error");
+  const linkReason = searchParams.get("link_reason");
   const [providers, setProviders] = useState<ProviderLink[]>([]);
   const [available, setAvailable] = useState<string[]>([]);
   const [loading, setLoading] = useState(true);
   const [unlinking, setUnlinking] = useState<string | null>(null);
-  const [error, setError] = useState(
-    linkError
-      ? `That ${PROVIDER_INFO[linkError]?.label || "sign-in"} account is already connected to a different EQEmulator.dev account. Sign out and sign in with it to reach that account.`
-      : ""
-  );
+  const [connecting, setConnecting] = useState<string | null>(null);
+  const [error, setError] = useState(linkError ? linkErrorMessage(linkError, linkReason) : "");
 
   async function fetchProviders() {
     try {
@@ -66,6 +78,25 @@ export function ConnectedProviders() {
     } finally {
       setUnlinking(null);
     }
+  }
+
+  // Connecting is asked for here and nowhere else: the site answers with the
+  // provider's address only for the account that is signed in on this page.
+  async function handleConnect(provider: string) {
+    setError("");
+    setConnecting(provider);
+    try {
+      const res = await fetch(`/api/auth/${provider}`, { method: "POST" });
+      const data = await res.json().catch(() => ({}));
+      if (res.ok && typeof data.url === "string") {
+        window.location.assign(data.url);
+        return;
+      }
+      setError(data.error || "Could not start connecting. Try again.");
+    } catch {
+      setError("Network error");
+    }
+    setConnecting(null);
   }
 
   if (loading) {
@@ -116,12 +147,13 @@ export function ConnectedProviders() {
                   {unlinking === provider ? "Unlinking..." : "Unlink"}
                 </button>
               ) : (
-                <a
-                  href={`/api/auth/${provider}`}
-                  className="text-xs text-frost-300 hover:text-frost-200 transition-colors"
+                <button
+                  onClick={() => handleConnect(provider)}
+                  disabled={connecting !== null}
+                  className="text-xs text-frost-300 hover:text-frost-200 transition-colors disabled:opacity-50"
                 >
-                  Connect
-                </a>
+                  {connecting === provider ? "Connecting..." : "Connect"}
+                </button>
               )}
             </div>
           </div>
