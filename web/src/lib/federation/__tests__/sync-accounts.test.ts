@@ -138,21 +138,29 @@ test("a standby reports nothing newer, is ahead, has or has not taken a recovery
   // After a recovery that gave every login 40: a node still below it has not
   // applied a sync since; one at or above it has.
   assert.equal(passwordOrderOf(50, { maxRev: 39, heldBack: 0, ...fresh }, 180, 40), "recovery_pending");
-  assert.equal(passwordOrderOf(50, { maxRev: 40, heldBack: 0, ...fresh }, 180, 40), "recovery_taken");
-  assert.equal(passwordOrderOf(50, { maxRev: 47, heldBack: 0, ...fresh }, 180, 40), "recovery_taken");
+  assert.equal(passwordOrderOf(50, { maxRev: 40, heldBack: 0, ...fresh }, 180, 40), "recovery_reported");
+  assert.equal(passwordOrderOf(50, { maxRev: 47, heldBack: 0, ...fresh }, 180, 40), "recovery_reported");
+  // A node that does not say how many it kept back is not counted as done.
+  assert.equal(passwordOrderOf(50, { maxRev: 47, heldBack: null, ...fresh }, 180, 40), "recovery_pending");
   // Ahead and not known win over the recovery state.
   assert.equal(passwordOrderOf(50, { maxRev: 40, heldBack: 2, ...fresh }, 180, 40), "ahead");
   assert.equal(passwordOrderOf(50, { maxRev: 40, heldBack: 0, reportedSecondsAgo: 900 }, 180, 40), "unknown");
 });
 
 test("a recovery covers only the nodes that reported just now", () => {
-  assert.deepEqual(nodesNotCovered([
-    { name: "a", maxRev: 5, reportedSecondsAgo: 10 },
-    { name: "b", maxRev: null, reportedSecondsAgo: 10 },
-    { name: "c", maxRev: 5, reportedSecondsAgo: null },
-    { name: "d", maxRev: 5, reportedSecondsAgo: 181 },
-    { name: "e", maxRev: 0, reportedSecondsAgo: 180 },
-  ]), ["b", "c", "d"]);
+  const names = (list: Array<{ name: string }>) => list.map((p) => p.name);
+  assert.deepEqual(names(nodesNotCovered([
+    { name: "a", maxRev: 5, ownIdMax: 0, reportedSecondsAgo: 10 },
+    { name: "b", maxRev: null, ownIdMax: 0, reportedSecondsAgo: 10 },
+    { name: "c", maxRev: 5, ownIdMax: 0, reportedSecondsAgo: null },
+    { name: "d", maxRev: 5, ownIdMax: 0, reportedSecondsAgo: 181 },
+    { name: "e", maxRev: 0, ownIdMax: 100000004, reportedSecondsAgo: 180 },
+    // A report without the id mark, or with one outside the range, is not complete.
+    { name: "f", maxRev: 5, ownIdMax: null, reportedSecondsAgo: 10 },
+    { name: "g", maxRev: 5, ownIdMax: 12, reportedSecondsAgo: 10 },
+    // A number further ahead than a year is not believable.
+    { name: "h", maxRev: 1_000_000 + 400 * 86400, ownIdMax: 0, reportedSecondsAgo: 10 },
+  ], 180, 1_000_000)), ["b", "c", "d", "f", "g", "h"]);
   assert.deepEqual(nodesNotCovered([]), []);
 });
 

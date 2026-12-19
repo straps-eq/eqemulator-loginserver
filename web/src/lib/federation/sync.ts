@@ -160,6 +160,13 @@ const reclaimedServers = new Set<string>();
  * live on itself is not believed: the world is here.
  */
 const liveHereNow = new Set<string>();
+/** liveHereNow was read this cycle. When it could not be, no local world is handed to a peer. */
+let liveHereKnown = false;
+
+/** A peer's live list without the worlds connected here. */
+function withoutLiveHere(list: Array<Record<string, unknown>>): Array<Record<string, unknown>> {
+  return list.filter((ls) => !liveHereNow.has(ls.server_short_name as string));
+}
 
 /** How long a world's status from another node counts without being repeated. */
 const LIVE_STATUS_MAX_AGE_MINUTES = 10;
@@ -358,23 +365,32 @@ async function runSyncCycleOnce(): Promise<SyncCycleResult> {
   // so the loginserver and the play requests see them as connected here.
   reclaimedServers.clear();
   liveHereNow.clear();
+  liveHereKnown = false;
   try {
     const http = await import("http");
     const apiUrl = process.env.LOGINSERVER_API_URL || "http://loginserver:6000";
     const token = process.env.LOGINSERVER_API_TOKEN || "";
-    const localLive: Array<{ server_short_name: string }> = await new Promise((resolve) => {
+    // null: the list could not be read, which is not the same as no worlds.
+    // The loginserver answers an empty list with a bare null.
+    const localLiveRead: Array<{ server_short_name: string }> | null = await new Promise((resolve) => {
       const r = http.get(`${apiUrl}/v1/servers/list`, {
         headers: { Authorization: `Bearer ${token}` },
       }, (res: any) => {
         let d = "";
         res.on("data", (c: string) => d += c);
         res.on("end", () => {
-          try { resolve(JSON.parse(d)); } catch { resolve([]); }
+          if (res.statusCode !== 200) { resolve(null); return; }
+          try {
+            const parsed = JSON.parse(d);
+            resolve(Array.isArray(parsed) ? parsed : parsed === null ? [] : null);
+          } catch { resolve(null); }
         });
       });
-      r.on("error", () => resolve([]));
-      r.setTimeout(5000, () => { r.destroy(); resolve([]); });
+      r.on("error", () => resolve(null));
+      r.setTimeout(5000, () => { r.destroy(); resolve(null); });
     });
+    liveHereKnown = localLiveRead !== null;
+    const localLive = localLiveRead || [];
 
     if (localLive.length > 0) {
       const liveShortNames = localLive.map((s) => s.server_short_name);
@@ -699,8 +715,13 @@ async function runSyncCycleOnce(): Promise<SyncCycleResult> {
 
   // Self-healing: purge junk records that accumulate from sync bugs
   try {
+    // Only rows nothing points at: no world, link or profile.
     const [blankResult] = await pool.execute(
-      `DELETE FROM login_server_admins WHERE account_name = '' OR account_name IS NULL`
+      `DELETE a FROM login_server_admins a
+        WHERE (a.account_name = '' OR a.account_name IS NULL)
+          AND NOT EXISTS (SELECT 1 FROM login_world_servers w WHERE w.login_server_admin_id = a.id)
+          AND NOT EXISTS (SELECT 1 FROM world_server_admin_links l WHERE l.login_server_admin_id = a.id)
+          AND NOT EXISTS (SELECT 1 FROM server_profiles p WHERE p.login_server_admin_id = a.id)`
     ) as unknown as [{ affectedRows: number }];
     if (blankResult.affectedRows > 0) {
       console.log(`[housekeeping] purged ${blankResult.affectedRows} blank-name login_server_admins`);
@@ -901,6 +922,7 @@ async function applyFullDataSync(data: SyncDataResponse, sourceNodeId: number): 
     let badRevs = 0;
 
     const conflicts: Array<{ id: number; incoming: string; held: string }> = [];
+    const claimHeld: string[] = [];
     let disabledHere = 0;
     for (const acct of takesLogins ? data.accounts : []) {
       try {
@@ -953,6 +975,18 @@ async function applyFullDataSync(data: SyncDataResponse, sourceNodeId: number): 
         }
 
         if (plan === "remap" && localIdForIdentity !== null) {
+          // server_claims has a login_account_id column that no code reads
+          // or writes any more, and its old rows do not say whether it held
+          // a game login or a website account. A login that a claim names,
+          // under either id, keeps its id here and is reported.
+          const [claimRefs] = await conn.execute(
+            `SELECT id FROM server_claims WHERE login_account_id IN (?, ?) LIMIT 5`, [incomingId, localIdForIdentity]
+          ) as unknown as [Array<{ id: number }>];
+          if (claimRefs.length > 0) {
+            claimHeld.push(`${name} (login ${localIdForIdentity}, master id ${incomingId}, claim ${claimRefs.map((c) => c.id).join("/")})`);
+            skipped++;
+            continue;
+          }
           // The row takes the master's id, with its link, or not at all.
           await conn.query(`SAVEPOINT login_remap`);
           try {
@@ -1074,6 +1108,10 @@ async function applyFullDataSync(data: SyncDataResponse, sourceNodeId: number): 
         }
       }
     }
+    reportOnChange("login-claim-held", claimHeld, (items) =>
+      `[sync_data] ${items.length} login(s) kept their id here because a server claim names it: ${items.slice(0, 10).join("; ")}. `
+      + `Look at those server_claims rows before moving the login by hand.`
+    );
     if (disabledHere > 0) {
       // A login the master has switched off keeps no link here either.
       await conn.execute(
@@ -1104,7 +1142,20 @@ async function applyFullDataSync(data: SyncDataResponse, sourceNodeId: number): 
         ) as unknown as [Array<{ id: number }>];
 
         if (!takesLogins) {
-          if (existingAdm.length > 0) adminPairs.push({ sourceId: adm.id, localId: existingAdm[0].id });
+          if (existingAdm.length > 0) {
+            adminPairs.push({ sourceId: adm.id, localId: existingAdm[0].id });
+            continue;
+          }
+          // The sender may hold this node's own account as its copy (an
+          // account made here, used by a world that registered there).
+          // Matched by name for translating owners only; nothing is written.
+          const [ownAdm] = await conn.execute(
+            `SELECT id FROM login_server_admins
+              WHERE account_name = ? AND (federation_source_node_id IS NULL OR federation_source_node_id = 0)
+              ORDER BY id LIMIT 1`,
+            [adm.account_name] as string[]
+          ) as unknown as [Array<{ id: number }>];
+          if (ownAdm.length > 0) adminPairs.push({ sourceId: adm.id, localId: ownAdm[0].id });
           else adminsNotTaken.push(String(adm.account_name));
           continue;
         }
@@ -1315,11 +1366,23 @@ async function applyFullDataSync(data: SyncDataResponse, sourceNodeId: number): 
 
     // Upsert server profiles — match by short_name to find local server ID
     const profileCount = data.profiles?.length || 0;
+    // The sender's world ids that were taken above (one per short name). A
+    // profile that names another of the sender's rows with the same short
+    // name is not applied: it belongs to a world this node does not follow.
+    const winnerWorldIds = new Set(serverRows.map((r) => Number(r.id)).filter((n) => Number.isInteger(n) && n > 0));
+    const profilesOfOtherRows: string[] = [];
     if (data.profiles && data.profiles.length > 0) {
       for (const prof of data.profiles) {
         try {
           // Skip malformed profiles (e.g. from old export bug)
           if (!prof.short_name) continue;
+          // Older senders send no world_id; their profiles are matched by name as before.
+          const profWorldId = Number(prof.world_id);
+          if (prof.world_id !== undefined && prof.world_id !== null && !winnerWorldIds.has(profWorldId)) {
+            profilesOfOtherRows.push(`${prof.short_name} (world ${prof.world_id})`);
+            skipped++;
+            continue;
+          }
 
           // Find the local server by short_name (synced from this federation source)
           const [rows] = await conn.execute(
@@ -1382,6 +1445,10 @@ async function applyFullDataSync(data: SyncDataResponse, sourceNodeId: number): 
         }
       }
     }
+    reportOnChange(`profiles-other-rows:${sourceNodeId}`, profilesOfOtherRows, (items) =>
+      `[sync_data] node ${sourceNodeId} sent ${items.length} profile(s) of a world row it holds twice under one short name, not the row this node follows: `
+      + `${items.slice(0, 20).join(", ")}. They were not applied.`
+    );
 
     // Platform tables (platform_accounts, oauth_links, login_links, platform_admins)
     // flow one-way: master → peers. The master never imports these from peers.
@@ -1797,7 +1864,7 @@ async function applyFullDataSync(data: SyncDataResponse, sourceNodeId: number): 
     // Cache live server data for the servers API
     if (data.live_servers && data.live_servers.length > 0) {
       federatedLiveCache.set(sourceNodeId, {
-        data: data.live_servers,
+        data: withoutLiveHere(data.live_servers),
         expires: Date.now() + LIVE_CACHE_TTL_MS,
       });
 
@@ -1808,8 +1875,9 @@ async function applyFullDataSync(data: SyncDataResponse, sourceNodeId: number): 
         try {
           const shortName = ls.server_short_name as string;
           if (!shortName) continue;
-          // Skip servers reclaimed as local earlier in this sync cycle (A-5 race fix)
-          if (reclaimedServers.has(shortName)) continue;
+          // Skip servers reclaimed as local earlier in this sync cycle (A-5 race
+          // fix), and any world connected here: a peer's report for it is not used.
+          if (reclaimedServers.has(shortName) || liveHereNow.has(shortName)) continue;
 
           // First try: match by (short_name, federation_source_node_id)
           let [rows] = await conn.execute(
@@ -1943,6 +2011,15 @@ async function relocatePlatformAccount(conn: Conn, oldId: number, username: stri
         if (res.affectedRows > 0) console.log(`[sync_data] moved ${res.affectedRows} ${table} row(s) of "${username}" to platform account ${newId}`);
       }
       await conn.execute(`UPDATE platform_accounts SET id = ? WHERE id = ?`, [newId, oldId]);
+      // server_claims.login_account_id is not moved: no code uses it and its
+      // old rows do not say what kind of id they hold. Claims that name the
+      // old id are reported for an admin.
+      const [claims] = await conn.execute(
+        `SELECT id FROM server_claims WHERE login_account_id = ? LIMIT 10`, [oldId]
+      ) as unknown as [Array<{ id: number }>];
+      if (claims.length > 0) {
+        console.warn(`[sync_data] server claim(s) ${claims.map((c) => c.id).join(", ")} name id ${oldId}, which "${username}" had before moving to ${newId}; left as they are`);
+      }
     } finally {
       await conn.query(`SET FOREIGN_KEY_CHECKS = 1`);
     }
@@ -1993,6 +2070,12 @@ async function adoptLocalWorld(
   shortName: string,
   sourceNodeId: number
 ): Promise<boolean> {
+  if (!liveHereKnown) {
+    reportOnChange(`live-unknown:${sourceNodeId}`, [shortName], () =>
+      `[sync_data] node ${sourceNodeId} reports world "${shortName}" (id ${worldServerId}), registered here, as live on itself; this node's own world list could not be read, so it is not handed over this cycle`
+    );
+    return false;
+  }
   if (liveHereNow.has(shortName) || reclaimedServers.has(shortName)) {
     reportOnChange(`live-here:${sourceNodeId}:${shortName}`, [shortName], () =>
       `[sync_data] node ${sourceNodeId} reports world "${shortName}" (id ${worldServerId}) as live on itself, but it is connected here; the report is ignored`
@@ -2012,7 +2095,7 @@ async function adoptLocalWorld(
 async function applyLiveServers(liveServers: Array<Record<string, unknown>> | undefined, sourceNodeId: number): Promise<void> {
   if (liveServers && liveServers.length > 0) {
     federatedLiveCache.set(sourceNodeId, {
-      data: liveServers,
+      data: withoutLiveHere(liveServers),
       expires: Date.now() + LIVE_CACHE_TTL_MS,
     });
     const conn = await pool.getConnection();
@@ -2020,6 +2103,8 @@ async function applyLiveServers(liveServers: Array<Record<string, unknown>> | un
       for (const ls of liveServers) {
         const shortName = ls.server_short_name as string;
         if (!shortName) continue;
+        // A world connected here: a peer's report for it is not used.
+        if (reclaimedServers.has(shortName) || liveHereNow.has(shortName)) continue;
 
         let [rows] = await conn.execute(
           `SELECT id FROM login_world_servers WHERE short_name = ? AND federation_source_node_id = ? ORDER BY id LIMIT 1`,

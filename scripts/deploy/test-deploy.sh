@@ -155,5 +155,35 @@ else
   echo "skip: manifest tests (no jq)"
 fi
 
+# ── no automatic web rollback past a marked migration (docker and SQL faked) ──
+(
+  STAGE="$T/stage"; SNAP="$T/snap"; mkdir -p "$STAGE/tree/web/migrations" "$SNAP"
+  printf -- '-- additions\n' >"$STAGE/tree/web/migrations/016_a.sql"
+  printf -- '-- x\n-- no-automatic-web-rollback: reason\n' >"$STAGE/tree/web/migrations/017_b.sql"
+  M_MIGRATIONS=(016_a.sql 017_b.sql)
+  printf 'WEB_IMAGE=old-web@sha256:1\n' >"$SNAP/versions.env.previous"
+  APPLIED=1; OLD_HAS=0
+  db_query() { case "$1" in *017_b.sql*) echo "$APPLIED" ;; *) echo 1 ;; esac; }
+  docker() {
+    case "$1 $2" in
+      "image inspect") return 0 ;;
+      "run --rm") [ "$OLD_HAS" = 1 ] ;;
+      *) return 1 ;;
+    esac
+  }
+  yes web_rollback_unsafe
+  case "$UNSAFE_WHY" in *017_b.sql*old-web*) ok ;; *) bad "UNSAFE_WHY: $UNSAFE_WHY" ;; esac
+  OLD_HAS=1; no web_rollback_unsafe
+  OLD_HAS=0; APPLIED=0; no web_rollback_unsafe
+  APPLIED=""; yes web_rollback_unsafe   # unreadable counts as applied
+  APPLIED=1; RESTARTED=1; MODE=auto; ROLLBACK_REFUSED=0; HEALTH_ERR=""
+  no rollback_changes "gate failed: test" >/dev/null
+  eq "$ROLLBACK_REFUSED" 1 "rollback refused after a marked migration"
+  case "$HEALTH_ERR" in "not rolled back automatically:"*) ok ;; *) bad "HEALTH_ERR: $HEALTH_ERR" ;; esac
+  echo "PASS=$PASS FAIL=$FAIL" >"$T/sub.result"
+)
+# shellcheck disable=SC1091
+. "$T/sub.result" 2>/dev/null || bad "rollback guard subshell did not finish"
+
 echo "deploy.sh tests: $PASS passed, $FAIL failed"
 [ "$FAIL" = 0 ]

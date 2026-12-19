@@ -57,6 +57,15 @@ upgrade by hand. Set `auto=true` to let it install within the window.
 | `backup_dir` | `~/eqemu-backups/pre-upgrade` | Where pre-upgrade dumps go (`/opt/eqemu/backups` is often root-owned). |
 | `compose_file` | compose default | Set to `docker-compose.release.yml` if you run that file. |
 
+`docker-compose.release.yml` now keeps uploaded banners in `./uploads` on the
+host, as `docker-compose.yml` always did. A node that runs the release file
+held them inside the web container until now: copy them out once before the
+upgrade, or they are hidden by the new mount:
+
+```bash
+mkdir -p uploads && docker cp eqemu-web:/app/public/uploads/. uploads/ && sudo chown -R 1001:1001 uploads
+```
+
 ---
 
 ## 2. Manual upgrade
@@ -104,6 +113,13 @@ What it does, in order (stops at the first problem):
 8. **Rollback** if any gate fails: previous `versions.env`, previous images,
    previous tracked files and nginx config, restart, gates again. The
    database stays migrated (migrations are additive by policy).
+   Exception: a release whose migration carries the line
+   `-- no-automatic-web-rollback` (from `017_login_proof_and_upstream_switch.sql`
+   on) is not rolled back by itself once that migration is applied and the
+   previous website image does not have it. The older website's housekeeping
+   would delete rows the new one keeps (profiles without a world id, copies
+   of worlds a peer dropped). The new version stays running and the result is
+   `needs_operator` with the failed check: fix it in place.
 9. **Report** to `state/updater-status.json` (and Discord if configured).
 
 Exit codes: `0` ok / up to date / pending, `1` failed (nothing changed),
@@ -122,7 +138,12 @@ re-checks config, migrations and images and changes nothing if all match.
   will not retry it; a newer release or a manual run clears that.
 - **Undo the last upgrade:** `scripts/deploy.sh --rollback` (add `--dry-run`
   to see what it would restore). Works for the first managed upgrade too,
-  using the `:previous` images.
+  using the `:previous` images. After a release with
+  `-- no-automatic-web-rollback` in a migration, read
+  `docs/game-logins.md` ("World servers and their profiles on more than one
+  node") first: the older website deletes profiles and world copies the new
+  one keeps, so take a database dump before going back, and do it only if the
+  new version cannot be fixed.
 - **Test the automatic rollback:** `scripts/deploy.sh <version> --test-rollback`
   installs the release, then fails the health gates on purpose, so you can watch
   the automatic rollback put the previous version back. Manual runs only.

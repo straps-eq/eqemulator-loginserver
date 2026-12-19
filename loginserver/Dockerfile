@@ -117,7 +117,7 @@ s=s[:k]+p+s[k:]; \
 assert s.count('uv_tcp_keepalive')==1, 'keepalive not inserted exactly once'; \
 open(f,'w').write(s)" \
  && echo "=== Verify tcp keepalive patch ===" \
- && grep -n 'uv_tcp_keepalive' /build/source/common/net/tcp_server.cpp
+ && grep -n 'uv_tcp_keepalive\|TCP_KEEPCNT' /build/source/common/net/tcp_server.cpp
 
 # Patch: stop logging world server account passwords in plaintext.
 #
@@ -172,6 +172,15 @@ RUN python3 /tmp/world_owner.py /build/source \
  && grep -c 'WHERE id = {} AND login_server_admin_id = 0' /build/source/loginserver/world_server.cpp | grep -qx 1 \
  && grep -c 'refused, not listed' /build/source/loginserver/world_server.cpp | grep -qx 1 \
  && grep -c 'IsAuthorizedToList' /build/source/loginserver/loginserver_webserver.cpp | grep -qx 1
+
+# Patch: a refused world connection is not listed, gives up the name it asked
+# for and is closed after 30 seconds, so the world reconnects by itself and is
+# let in once nothing stands in its way. Details in the script.
+COPY patches/refused_world_connections.py /tmp/refused_world_connections.py
+RUN python3 /tmp/refused_world_connections.py /build/source \
+ && grep -c 'RefuseConnection();' /build/source/loginserver/world_server.cpp | grep -qx 2 \
+ && grep -n 'void WorldServer::RefuseConnection()' /build/source/loginserver/world_server.cpp \
+ && grep -n 'ws->IsAuthorizedToList() && ws->GetServerShortName()' /build/source/loginserver/world_server_manager.cpp
 
 # Patch: the in-game server list shows population bands like the website
 # ("Ascendant (Medium)") and never sends the real player count. Off with

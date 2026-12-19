@@ -494,12 +494,14 @@ async function handleSyncData(req: NextRequest) {
     .from(loginServerAdmins)
     .where(sql`account_name != '' AND account_name IS NOT NULL`);
 
-  // Export the profiles that belong to a world. A profile an operator wrote
+  // Export the profiles that belong to a world, with that world's id here, so
+  // a receiver can tell which of two rows with one short name it belongs to.
+  // A profile an operator wrote
   // before their world connected has no world yet; it is sent once it is
   // attached to one here (lib/server-profile-store.ts), never guessed from
   // the operator's account, which may run several worlds.
   const [profileRows] = await db.execute(
-    sql`SELECT lws.short_name, sp.description, sp.website_url, sp.discord_url,
+    sql`SELECT lws.id AS world_id, lws.short_name, sp.description, sp.website_url, sp.discord_url,
                sp.banner_image_url, sp.expansion_era, sp.custom_ruleset, sp.tags,
                sp.display_tier, sp.show_player_count
         FROM server_profiles sp

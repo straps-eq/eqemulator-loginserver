@@ -23,7 +23,8 @@ before.
 
 A world that has an owner is not listed for a connection that proved a
 different world server account: that is somebody else's server using the
-name. It is refused and logged with both account ids. A connection without
+name. It is refused (refused_world_connections.py: not listed, gives up
+the name, closed after a pause) and logged with both account ids. A connection without
 credentials is still listed, as it is today, so worlds that never set up a
 login keep working.
 
@@ -107,7 +108,7 @@ refuse = lookup + '''
 			m_connection->Handle()->RemoteIP(),
 			c.admin_id
 		);
-		m_is_server_authorized_to_list = false;
+		RefuseConnection();
 		return;
 	}
 '''

@@ -104,6 +104,8 @@ services:
     volumes:
       # Read-only view of the host updater state (updater-status.json).
       - ./state:/host-state:ro
+      # Banners operators upload; kept on the host, as in docker-compose.yml.
+      - ./uploads:/app/public/uploads
     networks:
       - internal
 
@@ -131,6 +133,7 @@ services:
       - ./nginx/conf.d:/etc/nginx/conf.d:ro
       - ./certbot/conf:/etc/letsencrypt:ro
       - ./certbot/www:/var/www/certbot:ro
+      - ./uploads:/var/www/uploads:ro
     # Reload every 6h so a renewed certificate is served without a restart.
     command: "/bin/sh -c 'while :; do sleep 6h & wait $${!}; nginx -s reload; done & exec nginx -g \"daemon off;\"'"
     networks:

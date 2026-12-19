@@ -21,6 +21,7 @@ import { attachProviderIdentity } from "@/lib/provider-links";
 import { eq, and, asc } from "drizzle-orm";
 import { rateLimit } from "@/lib/rate-limit";
 import { generateMfaCode, sendMfaCode } from "@/lib/email";
+import { isPrimaryNode } from "@/lib/game-login-store";
 import { cacheSet } from "@/lib/redis";
 
 const MFA_CODE_TTL_MS = 5 * 60 * 1000;
@@ -188,7 +189,11 @@ export async function GET(
       ownsMailbox: providerOwnsMailbox(provider, profile.email, profile.hostedDomain),
       verifiedAccountIds: verifiedMatches.map((a) => a.id),
       targetHasProvider: targetProviderLinks.length > 0,
-      targetHasPassword: verifiedMatches.length === 1 ? verifiedMatches[0].passwordHash !== null : undefined,
+      // A standby does not receive website passwords, so it cannot tell a
+      // password account from one without; there the answer counts as yes.
+      targetHasPassword: verifiedMatches.length === 1 && (await isPrimaryNode())
+        ? verifiedMatches[0].passwordHash !== null
+        : undefined,
     });
 
     if (decision.action === "refuse") {

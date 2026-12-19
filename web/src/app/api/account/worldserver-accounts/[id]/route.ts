@@ -10,6 +10,7 @@ import { eq, and } from "drizzle-orm";
 import { createScryptHash } from "@/lib/scrypt-verify";
 import { appendChangelog } from "@/lib/federation/changelog";
 import { encryptString } from "@/lib/federation/crypto";
+import { isPrimaryNode, WORLD_ACCOUNTS_ON_MASTER } from "@/lib/game-login-store";
 import { ProfileHeldByOther, profileRowForAdmin } from "@/lib/server-profile-store";
 
 // Verify the caller owns this admin account
@@ -52,6 +53,10 @@ export async function PUT(
 
     // Password reset
     if (body.action === "reset_password") {
+      // Changed here, the master's copy would put the old password back.
+      if (!(await isPrimaryNode())) {
+        return NextResponse.json({ error: WORLD_ACCOUNTS_ON_MASTER, code: "not_primary" }, { status: 409 });
+      }
       const { password } = body;
       if (!password || password.length < 8) {
         return NextResponse.json(
@@ -154,6 +159,11 @@ export async function DELETE(
     const link = await verifyOwnership(adminId, session.accountId);
     if (!link) {
       return NextResponse.json({ error: "Not authorized" }, { status: 403 });
+    }
+
+    // Deleted here, the account would come back with the master's next sync.
+    if (!(await isPrimaryNode())) {
+      return NextResponse.json({ error: WORLD_ACCOUNTS_ON_MASTER, code: "not_primary" }, { status: 409 });
     }
 
     // Delete profile, link, then admin account

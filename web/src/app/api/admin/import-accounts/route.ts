@@ -35,7 +35,7 @@ export async function POST(request: NextRequest) {
       return NextResponse.json({ error: `Too much at once: send at most ${MAX_BYTES / 1024} KB per import.` }, { status: 413 });
     }
     const raw = await request.text();
-    if (raw.length > MAX_BYTES) {
+    if (Buffer.byteLength(raw, "utf8") > MAX_BYTES) {
       return NextResponse.json({ error: `Too much at once: send at most ${MAX_BYTES / 1024} KB per import.` }, { status: 413 });
     }
     let data: unknown;
@@ -50,9 +50,6 @@ export async function POST(request: NextRequest) {
 
     // Parse TSV/CSV: expect lines with lsaccount_id and name
     const lines = data.trim().split("\n");
-    if (lines.length > MAX_ROWS + 1) {
-      return NextResponse.json({ error: `Too many lines: import at most ${MAX_ROWS} at a time.` }, { status: 413 });
-    }
     const rows: ParsedRow[] = [];
     const errors: string[] = [];
 
@@ -90,6 +87,9 @@ export async function POST(request: NextRequest) {
       }
 
       rows.push({ lsaccountId, name });
+      if (rows.length > MAX_ROWS) {
+        return NextResponse.json({ error: `Too many lines: import at most ${MAX_ROWS} at a time.` }, { status: 413 });
+      }
     }
 
     if (rows.length === 0) {

@@ -26,9 +26,9 @@
 	// socket rather than the self-reported remote_ip_address field, so it cannot
 	// be forged by the connecting party.
 	//
-	// If neither holds, the collision is treated as a name conflict and rejected
-	// exactly as before, so an unauthenticated host cannot disconnect somebody
-	// else's world server by claiming its name.
+	// If neither holds, the collision is treated as a name conflict and the new
+	// connection is refused: it is not listed, gives up the name and is closed
+	// after a pause, so the real world keeps its place.
 	if (server.server_manager->DoesServerExist(m_server_long_name, m_server_short_name, this)) {
 		const auto registered_world = LoginWorldServersRepository::GetFromWorldContext(database, c);
 		const bool is_authenticated =
@@ -74,6 +74,8 @@
 				registered_world.login_server_admin_id
 			);
 
+			// Not listed, gives up the name, closed after a pause (refused_world_connections.py).
+			RefuseConnection();
 			return;
 		}
 

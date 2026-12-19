@@ -132,14 +132,15 @@ export async function POST(request: NextRequest) {
         if (body?.confirm !== true) {
           return NextResponse.json({ error: "Confirm that this node's passwords are the ones to keep" }, { status: 400 });
         }
+        // Node ids, as this route named them when it refused.
         const goAheadWithout = Array.isArray(body?.goAheadWithout)
-          ? (body.goAheadWithout as unknown[]).filter((n): n is string => typeof n === "string")
+          ? (body.goAheadWithout as unknown[]).filter((n): n is number => typeof n === "number" && Number.isInteger(n))
           : [];
         const result = await recoverPasswordOrder({ goAheadWithout });
         if (!result.ok && result.error === "not_covered") {
           return NextResponse.json(
             {
-              error: `Not done: ${result.notCovered.join(", ")} has not reported in the last few minutes, so its newest passwords and login ids are not known. `
+              error: `Not done: ${result.notCovered.map((n) => n.name).join(", ")} has not sent a complete report in the last few minutes, so its newest passwords and login ids are not known. `
                 + "Wait until it reports, or go ahead without it. If you go ahead, a login id it holds may be given out again here; "
                 + "that shows up as an id conflict on that node and nothing is overwritten.",
               code: "nodes_not_reporting",
@@ -153,9 +154,11 @@ export async function POST(request: NextRequest) {
             {
               error: result.error === "busy"
                 ? "A game login is being created right now. Try again in a moment."
-                : "The password numbers are used up on this node. This needs a look at the database.",
+                : result.error === "reports_unavailable"
+                  ? "Not done: this database has no node reports yet (migration 018), so nothing is known about the other nodes."
+                  : "The password numbers are used up on this node. This needs a look at the database.",
             },
-            { status: result.error === "busy" ? 409 : 500 }
+            { status: result.error === "busy" || result.error === "reports_unavailable" ? 409 : 500 }
           );
         }
         await auditGameLogin("game_login_password_order_recovered", {
@@ -170,8 +173,8 @@ export async function POST(request: NextRequest) {
           success: true,
           message:
             `Done for ${result.logins} game logins. Each standby takes this node's copy at its next sync, within about a minute, `
-            + "and this page then shows it as having taken them."
-            + (result.notCovered.length > 0 ? ` Not covered: ${result.notCovered.join(", ")}. Press the button again once it reports.` : "")
+            + "and this page then shows what it reports."
+            + (result.notCovered.length > 0 ? ` Not covered: ${result.notCovered.map((n) => n.name).join(", ")}. Press the button again once it reports.` : "")
             + (result.ignored.length > 0 ? ` The numbers ${result.ignored.join(", ")} reported were not believable and were left out.` : ""),
         });
       }

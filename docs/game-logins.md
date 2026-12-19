@@ -286,9 +286,15 @@ was restored from a backup** there. It
   reported, and
 - writes `game_login_password_order_recovered` to the audit log.
 
-It is refused while an official node has not reported in the last few
-minutes: that node's newest passwords and login ids are not known, so the
-button could not put them behind the master. The tab then names the node.
+It is refused while an official node has not sent a complete report in the
+last few minutes (its highest number, how many it kept back and its highest
+site-made login id, all three): that node's newest passwords and login ids
+are not known, so the button could not put them behind the master. The tab
+then names the node. A report with a number more than a year ahead of the
+clock, or a site-made id outside the range the site gives out, does not count.
+The reports are read inside the same database transaction that gives out the
+numbers. If the master's database lacks the report columns (migration 018 not
+applied), the button is refused instead of treating the nodes as silent.
 Wait until it reports, or press **Go ahead without it**. If you go ahead,
 that node may hold a login id the master gives out again; when it comes
 back that shows as an id conflict on that node (nothing is overwritten),
@@ -296,9 +302,12 @@ and the tab may show it holding newer passwords, in which case press the
 button again.
 
 Each standby takes the master's copy of every login at its next sync, within
-about a minute. The tab says for each node whether it has taken the
-restored passwords yet: it has once it reports the number the button gave
-out. Nothing has to be cleared by hand: the new numbers change what the
+about a minute. The tab says for each node whether it reports the restore's
+number yet: it does once it reports the number the button gave out and
+nothing kept back at its last sync. A node with no such report shows as
+"has not reported the restore's number yet"; the tab checks again every 20
+seconds while any node is in that state. The nodes left out with **Go ahead
+without it** are listed under the result until the button is pressed again. Nothing has to be cleared by hand: the new numbers change what the
 master sends, so every standby applies it. The button changes no password
 on the master. It is for admins, on the main node only, and asks to be
 confirmed.
@@ -325,7 +334,10 @@ the backup:
   again, and so does every standby once the button is pressed.
 - Website accounts, their sign-in providers and the admin list as they were
   after the backup. The standbys take the master's, so a provider connected
-  since is gone and one removed since is back.
+  since is usually gone and one removed since may come back. This is not
+  exact: a standby keeps a row it cannot match to the master's, so check
+  `platform_oauth_links` and `platform_admins` on each standby after the
+  restore.
 
 If any of that matters, copy `login_accounts`, `account_login_links`,
 `platform_accounts`, `platform_oauth_links` and `platform_admins` out of a
@@ -391,6 +403,8 @@ updates the time and address of its last connection and nothing else:
   loginserver logs `refused, not listed` with both account ids. A connection
   without an account is still listed, so worlds that never set up a login
   keep working.
+- A refused connection drops the world's name at once (so it neither shows
+  up nor blocks the real world) and is closed 30 seconds later.
 - A world that has no owner gets one the first time it connects with a valid
   world server account.
 
@@ -432,6 +446,16 @@ owner). A valid account that belongs to someone else is refused, and the
 loginserver logs `did not prove the world's own world server account` with
 both account ids. Before this version any valid world server account could
 replace a connected world.
+
+The refused connection is handled as above: its name is dropped at once and
+it is closed after 30 seconds. An EQEmu world reconnects by itself, so a
+real world that came back from a new address before its old connection was
+gone is admitted on a later try. A connection whose network went away
+without closing (a pulled cable, a crashed host) is noticed by TCP
+keepalive: the first probe after 60 idle seconds, then every 10 seconds, so
+it is closed within about two minutes. Until then the old connection holds
+the name and the world's reconnect from a new address with its own world
+server account replaces it at once; without an account it has to wait.
 
 ### Worlds without an origin
 
@@ -489,6 +513,19 @@ origin_node_id = ... WHERE world_server_id = ...`), followed by Sync Now.
   link to a website account or a profile on this node points at it, also
   after the other node stops listing it. The web log names the ones kept for
   that reason (`no longer lists ... They are kept`).
+- World server accounts are made, have their password reset and are
+  deleted on the master only. On a standby the account page refuses those
+  three and points at the main site. Before the release, list the accounts
+  each standby made itself, which the master does not have:
+
+  ```sql
+  SELECT id, account_name, created_at FROM login_server_admins
+   WHERE COALESCE(federation_source_node_id, 0) = 0;
+  ```
+
+  Make each one that is still in use on the master under the same name, or
+  tell its owner to. The standby keeps its own row, and uses it to match the
+  master's copy by name.
 - World server accounts are made on the master, and a node writes only the
   master's. From any other node the copies already held are used to match
   the owners of that node's worlds, and nothing is added, changed or removed;
@@ -500,12 +537,29 @@ origin_node_id = ... WHERE world_server_id = ...`), followed by Sync Now.
   out of use, delete it on the master (it is then removed from the standbys
   by the sync, unless a world, link or profile there points at it) and
   delete the master's own copy of it by hand, or change its password.
+- An account with no name left (a copy from an older version) is removed
+  only when no world, link or profile points at it.
 - The links between website accounts and world server accounts follow the
   master. Which of them can be brought over is worked out before anything is
   written: a link whose world server account is linked here by a row that
   stays is left out and logged, with every link that depended on it. The
   rest are written together or not at all, so a link is never left pointing
   at no account.
+
+### Server claims
+
+`server_claims.login_account_id` is a column no part of the site reads or
+writes today, and nothing says whether it held a game login or a website
+account id. So no sync rewrites it. When the sync would move a game login to
+the master's id and a claim names the old or the new id, that login keeps
+its id here and the web log says so (`kept their id here because a server
+claim names it`). When a website account moves to a new id, a claim naming
+the old one is logged and left as it is. Before the release, see whether
+any node has such rows at all:
+
+```sql
+SELECT COUNT(*) FROM server_claims;
+```
 
 ## Sign-in providers
 

@@ -4,7 +4,16 @@ import { sql } from "drizzle-orm";
 
 export const dynamic = "force-dynamic";
 
-export async function GET() {
+/**
+ * Readiness for deploy.sh and the upgrade agent: every column, table, type
+ * and grant this version needs. Answers 503 when anything is missing, so a
+ * check that only looks at the HTTP status sees it too.
+ * `?live=1` only says the process answers (the agent's liveness probe).
+ */
+export async function GET(request: Request) {
+  if (new URL(request.url).searchParams.get("live") === "1") {
+    return NextResponse.json({ status: "live" });
+  }
   const issues: string[] = [];
   const passed: string[] = [];
 
@@ -15,6 +24,8 @@ export async function GET() {
       { table: "login_server_admins", column: "federation_source_node_id" },
       { table: "server_profiles", column: "display_tier" },
       { table: "server_profiles", column: "show_player_count" },
+      // Migration 016
+      { table: "login_accounts", column: "password_managed" },
       // Migration 017
       { table: "account_login_links", column: "proven_at" },
       { table: "account_login_links", column: "received_from_node_id" },
@@ -23,6 +34,8 @@ export async function GET() {
       { table: "federation_nodes", column: "credential_max_rev" },
       { table: "federation_nodes", column: "credentials_held_back" },
       { table: "federation_nodes", column: "own_login_id_max" },
+      { table: "world_server_origins", column: "world_server_id" },
+      { table: "world_server_origins", column: "origin_node_id" },
     ];
     for (const { table, column } of cols) {
       const [rows]: any = await db.execute(sql.raw(
@@ -40,6 +53,7 @@ export async function GET() {
     const requiredTables = [
       "platform_accounts", "platform_config", "server_profiles",
       "federation_nodes", "federation_config", "world_server_origins",
+      "game_login_invites", "game_login_access",
     ];
     const [tableRows]: any = await db.execute(sql.raw(
       `SELECT TABLE_NAME FROM information_schema.TABLES WHERE TABLE_SCHEMA=DATABASE()`
@@ -53,15 +67,43 @@ export async function GET() {
       }
     }
 
-    // Check write grants on loginserver tables
-    const grantTables = ["login_accounts", "login_world_servers", "login_server_admins"];
-    for (const t of grantTables) {
+    // Column types: providers added in 016, and profiles that wait for a
+    // world (017) have no world id.
+    const typeChecks = [
+      {
+        name: "platform_oauth_links.provider has microsoft and yahoo",
+        query: `SELECT COUNT(*) AS cnt FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='platform_oauth_links' AND COLUMN_NAME='provider' AND COLUMN_TYPE LIKE '%microsoft%' AND COLUMN_TYPE LIKE '%yahoo%'`,
+      },
+      {
+        name: "server_profiles.world_server_id accepts NULL",
+        query: `SELECT COUNT(*) AS cnt FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='server_profiles' AND COLUMN_NAME='world_server_id' AND IS_NULLABLE='YES'`,
+      },
+    ];
+    for (const { name, query } of typeChecks) {
+      const [rows]: any = await db.execute(sql.raw(query));
+      const cnt = Number(Array.isArray(rows) ? rows[0]?.cnt : rows?.cnt ?? 0);
+      if (cnt === 0) issues.push(`Not ready: ${name}`);
+      else passed.push(name);
+    }
+
+    // Write grants. Each statement changes no row.
+    const grantChecks = [
+      ...["login_accounts", "login_world_servers", "login_server_admins"].map((t) => ({
+        what: `DELETE on ${t}`, query: `DELETE FROM \`${t}\` WHERE 1=0`,
+      })),
+      ...["world_server_origins", "game_login_invites", "game_login_access"].map((t) => ({
+        what: `INSERT on ${t}`, query: `INSERT INTO \`${t}\` SELECT * FROM \`${t}\` WHERE 1=0`,
+      })),
+    ];
+    for (const { what, query } of grantChecks) {
       try {
-        await db.execute(sql.raw(`DELETE FROM \`${t}\` WHERE 1=0`));
-        passed.push(`grant:DELETE:${t}`);
+        await db.execute(sql.raw(query));
+        passed.push(`grant:${what}`);
       } catch (e: any) {
         if (e?.message?.includes("command denied")) {
-          issues.push(`Missing DELETE grant on ${t}`);
+          issues.push(`Missing grant: ${what}`);
+        } else if (existing.has(what.split(" on ")[1])) {
+          issues.push(`Grant check failed: ${what}: ${e?.message || e}`);
         }
       }
     }
@@ -70,7 +112,7 @@ export async function GET() {
       status: issues.length === 0 ? "ok" : "issues",
       passed: passed.length,
       issues,
-    });
+    }, { status: issues.length === 0 ? 200 : 503 });
   } catch (e) {
     return NextResponse.json({
       status: "error",

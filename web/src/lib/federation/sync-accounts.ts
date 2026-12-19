@@ -181,11 +181,14 @@ export function recoveryFloor(input: {
  * - "recovery_pending": after "This node was restored from a backup", the
  *   node has not yet reported the number that gave every login. It has not
  *   applied a sync since, or not reported since.
- * - "recovery_taken": it reports that number or higher, and kept nothing back:
- *   it has applied a sync from the master since the recovery.
+ * - "recovery_reported": it reports that number or higher and that it kept
+ *   nothing back at its last sync. That is what the node says about itself
+ *   in a summary (its highest number and a count); it is not a check of
+ *   every login. A node that does not say how many it kept back stays
+ *   "recovery_pending".
  * - "unknown": no report, or none in the last few minutes.
  */
-export type PasswordOrder = "no_newer" | "ahead" | "recovery_pending" | "recovery_taken" | "unknown";
+export type PasswordOrder = "no_newer" | "ahead" | "recovery_pending" | "recovery_reported" | "unknown";
 
 export function passwordOrderOf(
   masterMaxRev: number,
@@ -198,26 +201,34 @@ export function passwordOrderOf(
   if (peer.maxRev === null || age === null || !Number.isFinite(age) || age < -60 || age > maxAgeSeconds) return "unknown";
   if ((peer.heldBack ?? 0) > 0 || peer.maxRev > masterMaxRev) return "ahead";
   if (recoveryRev !== null && recoveryRev > 0) {
-    return peer.maxRev >= recoveryRev ? "recovery_taken" : "recovery_pending";
+    return peer.maxRev >= recoveryRev && peer.heldBack !== null ? "recovery_reported" : "recovery_pending";
   }
   return "no_newer";
 }
 
 /**
- * The official nodes a recovery would not cover: no report about their
- * passwords, or none in the last few minutes. Their numbers and their
- * highest login id are not known, so neither can be put behind the master.
+ * The official nodes a recovery would not cover. A node is covered only by a
+ * complete, believable report made in the last few minutes: its highest
+ * password number (no further ahead than a year from now) and its highest
+ * website-made login id (0, or inside the range those ids are given out
+ * from). Anything less, and its numbers or its ids would not be put behind
+ * the master.
  */
-export function nodesNotCovered(
-  peers: Array<{ name: string; maxRev: number | null; reportedSecondsAgo: number | null }>,
-  maxAgeSeconds = 180
-): string[] {
-  return peers
-    .filter((p) => {
-      const age = p.reportedSecondsAgo;
-      return p.maxRev === null || age === null || !Number.isFinite(age) || age < -60 || age > maxAgeSeconds;
-    })
-    .map((p) => p.name);
+export function nodesNotCovered<T extends { maxRev: number | null; ownIdMax?: number | null; reportedSecondsAgo: number | null }>(
+  peers: T[],
+  maxAgeSeconds = 180,
+  nowSeconds: number | null = null,
+  ownIdRange: { start: number; span: number } = { start: 100_000_000, span: 100_000_000 }
+): T[] {
+  return peers.filter((p) => {
+    const age = p.reportedSecondsAgo;
+    if (p.maxRev === null || age === null || !Number.isFinite(age) || age < -60 || age > maxAgeSeconds) return true;
+    if (nowSeconds !== null && p.maxRev > nowSeconds + 366 * 86400) return true;
+    const idMax = p.ownIdMax;
+    if (idMax === null || idMax === undefined) return true;
+    if (idMax !== 0 && (idMax < ownIdRange.start || idMax >= ownIdRange.start + ownIdRange.span)) return true;
+    return false;
+  });
 }
 
 /** Reads the flag as sent in a sync payload (0/1, boolean, or missing). */

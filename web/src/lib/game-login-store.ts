@@ -95,6 +95,10 @@ export async function isPrimaryNode(): Promise<boolean> {
   }
 }
 
+/** What a standby answers when asked to make, change or delete a world server account. */
+export const WORLD_ACCOUNTS_ON_MASTER =
+  "World server accounts are made and changed on the main EQEmulator.dev site. This node copies them from there.";
+
 export async function hasInviteAccess(platformAccountId: number, conn?: PoolConnection): Promise<boolean> {
   const rows = await query(
     `SELECT platform_account_id FROM game_login_access WHERE platform_account_id = ? LIMIT 1`,
@@ -509,6 +513,7 @@ export async function redeemInvite(platformAccountId: number, code: string): Pro
 
 /** What each official node last reported about the passwords it holds. */
 interface ReportedCredentials {
+  id: number;
   name: string;
   maxRev: number | null;
   heldBack: number | null;
@@ -516,19 +521,23 @@ interface ReportedCredentials {
   reportedSecondsAgo: number | null;
 }
 
-async function reportedCredentials(conn?: PoolConnection): Promise<ReportedCredentials[]> {
+/** The report columns are missing (migration 018 has not run): nothing can be known. */
+export class ReportsUnavailable extends Error {}
+
+async function reportedCredentials(conn?: PoolConnection, options: { strict?: boolean; lock?: boolean } = {}): Promise<ReportedCredentials[]> {
   try {
-    const rows = await query<{ name: string; max_rev: number | null; held_back: number | null; own_id_max: number | null; age: number | null }>(
-      `SELECT name, credential_max_rev AS max_rev, credentials_held_back AS held_back, own_login_id_max AS own_id_max,
+    const rows = await query<{ id: number; name: string; max_rev: number | null; held_back: number | null; own_id_max: number | null; age: number | null }>(
+      `SELECT id, name, credential_max_rev AS max_rev, credentials_held_back AS held_back, own_login_id_max AS own_id_max,
               TIMESTAMPDIFF(SECOND, last_status_at, NOW()) AS age
          FROM federation_nodes
         WHERE is_self = 0 AND status = 'active' AND is_approved = 1 AND node_tier = 'official'
-        ORDER BY id`,
+        ORDER BY id${options.lock ? " FOR UPDATE" : ""}`,
       [],
       conn
     );
     const num = (v: unknown): number | null => (v === null || v === undefined ? null : Number(v));
     return rows.map((r) => ({
+      id: Number(r.id),
       name: r.name,
       maxRev: num(r.max_rev),
       heldBack: num(r.held_back),
@@ -536,8 +545,12 @@ async function reportedCredentials(conn?: PoolConnection): Promise<ReportedCrede
       reportedSecondsAgo: num(r.age),
     }));
   } catch (err) {
-    // The columns come with migration 017. Without them nothing is known.
-    if ((err as { errno?: number })?.errno === 1054) return [];
+    // The columns come with migration 018. Without them nothing is known:
+    // the page shows no nodes, and a recovery is refused.
+    if ((err as { errno?: number })?.errno === 1054) {
+      if (options.strict) throw new ReportsUnavailable("node password reports are not in this database (migration 018)");
+      return [];
+    }
     throw err;
   }
 }
@@ -563,11 +576,15 @@ export interface PasswordOrderView {
   ownMaxRev: number;
   /** The number the last recovery gave every login, null when there has been none. */
   recoveryRev: number | null;
-  nodes: Array<{ name: string; order: PasswordOrder; heldBack: number | null }>;
+  nodes: Array<{ id: number; name: string; order: PasswordOrder; heldBack: number | null }>;
+  /** The nodes the last recovery went ahead without. */
+  leftOut: Array<{ id: number; name: string }>;
 }
 
 /** The number the last "restored from a backup" gave every login. */
 export const SETTING_RECOVERY_REV = "game_login_recovery_rev";
+/** The nodes the last recovery went ahead without, as JSON [{id, name}]. */
+export const SETTING_RECOVERY_LEFT_OUT = "game_login_recovery_left_out";
 
 async function lastRecoveryRev(conn?: PoolConnection): Promise<number | null> {
   const rows = await query<{ v: string | null }>(
@@ -586,18 +603,35 @@ export async function getPasswordOrder(): Promise<PasswordOrderView> {
   const own = await ownCredentialMarks();
   const peers = await reportedCredentials();
   const recoveryRev = await lastRecoveryRev();
+  let leftOut: Array<{ id: number; name: string }> = [];
+  if (recoveryRev !== null) {
+    try {
+      const rows = await query<{ v: string | null }>(
+        `SELECT config_value AS v FROM platform_config WHERE config_key = ?`, [SETTING_RECOVERY_LEFT_OUT]
+      );
+      const parsed = JSON.parse(rows[0]?.v || "[]");
+      if (Array.isArray(parsed)) {
+        leftOut = parsed
+          .filter((n) => n && Number.isInteger(n.id) && typeof n.name === "string")
+          .map((n) => ({ id: n.id, name: n.name }));
+      }
+    } catch {}
+  }
   return {
     ownMaxRev: own.maxRev,
     recoveryRev,
-    nodes: peers.map((p) => ({ name: p.name, order: passwordOrderOf(own.maxRev, p, 180, recoveryRev), heldBack: p.heldBack })),
+    nodes: peers.map((p) => ({ id: p.id, name: p.name, order: passwordOrderOf(own.maxRev, p, 180, recoveryRev), heldBack: p.heldBack })),
+    leftOut,
   };
 }
 
+export interface NodeRef { id: number; name: string }
+
 export type RecoverResult =
-  | { ok: true; floor: number; logins: number; idMark: number; ignored: string[]; notCovered: string[] }
-  | { ok: false; error: "busy" | "out_of_numbers" }
-  /** Official nodes without a recent report; nothing was changed. */
-  | { ok: false; error: "not_covered"; notCovered: string[] };
+  | { ok: true; floor: number; logins: number; idMark: number; ignored: string[]; notCovered: NodeRef[] }
+  | { ok: false; error: "busy" | "out_of_numbers" | "reports_unavailable" }
+  /** Official nodes without a recent, complete report; nothing was changed. */
+  | { ok: false; error: "not_covered"; notCovered: NodeRef[] };
 
 /** Website-made login ids a node may report and be believed: the range they are given out from. */
 const OWN_ID_PLAUSIBLE_SPAN = 100_000_000;
@@ -617,7 +651,7 @@ const OWN_ID_PLAUSIBLE_SPAN = 100_000_000;
  * Nothing is deleted anywhere. Whether every node followed is shown by
  * getPasswordOrder once they have synced and reported.
  */
-export async function recoverPasswordOrder(options: { goAheadWithout?: string[] } = {}): Promise<RecoverResult> {
+export async function recoverPasswordOrder(options: { goAheadWithout?: number[] } = {}): Promise<RecoverResult> {
   const conn = await pool.getConnection();
   let locked = false;
   try {
@@ -626,17 +660,35 @@ export async function recoverPasswordOrder(options: { goAheadWithout?: string[] 
     if (Number(lock[0]?.got) !== 1) return { ok: false, error: "busy" };
     locked = true;
 
-    const peers = await reportedCredentials(conn);
-    // A node that has not reported lately: its numbers and its highest login
-    // id are not known, so this would not put them behind the master. Refused
-    // unless the admin named exactly those nodes when going ahead anyway.
-    const notCovered = nodesNotCovered(peers);
-    const allowed = new Set(options.goAheadWithout ?? []);
-    if (notCovered.some((n) => !allowed.has(n))) return { ok: false, error: "not_covered", notCovered };
     await conn.beginTransaction();
     try {
       const own = await ownCredentialMarks(conn);
-      const { floor, ignored } = recoveryFloor({ ownMaxRev: own.maxRev, nowSeconds: own.now, peers });
+      // Read inside the transaction, with the node rows locked, so the
+      // reports the decision is made on are the ones the numbers are set
+      // from. A node without a recent, complete report: its numbers or its
+      // highest login id are not known, so this would not put them behind
+      // the master. Refused unless the admin named exactly those nodes (by
+      // id) when going ahead anyway.
+      let peers: ReportedCredentials[];
+      try {
+        peers = await reportedCredentials(conn, { strict: true, lock: true });
+      } catch (err) {
+        if (err instanceof ReportsUnavailable) {
+          await conn.rollback();
+          return { ok: false, error: "reports_unavailable" };
+        }
+        throw err;
+      }
+      const notCovered = nodesNotCovered(peers, 180, own.now, { start: OWN_ID_START, span: OWN_ID_PLAUSIBLE_SPAN })
+        .map((p) => ({ id: p.id, name: p.name }));
+      const allowed = new Set(options.goAheadWithout ?? []);
+      if (notCovered.some((n) => !allowed.has(n.id))) {
+        await conn.rollback();
+        return { ok: false, error: "not_covered", notCovered };
+      }
+      const notCoveredIds = new Set(notCovered.map((n) => n.id));
+      const coveredPeers = peers.filter((p) => !notCoveredIds.has(p.id));
+      const { floor, ignored } = recoveryFloor({ ownMaxRev: own.maxRev, nowSeconds: own.now, peers: coveredPeers });
       if (floor > MAX_REV) {
         await conn.rollback();
         return { ok: false, error: "out_of_numbers" };
@@ -651,12 +703,18 @@ export async function recoverPasswordOrder(options: { goAheadWithout?: string[] 
          ON DUPLICATE KEY UPDATE config_value = VALUES(config_value), updated_at = NOW()`,
         [SETTING_RECOVERY_REV, String(floor)]
       );
+      // What this recovery left out, kept with it for the admin page.
+      await conn.execute(
+        `INSERT INTO platform_config (config_key, config_value, updated_at) VALUES (?, ?, NOW())
+         ON DUPLICATE KEY UPDATE config_value = VALUES(config_value), updated_at = NOW()`,
+        [SETTING_RECOVERY_LEFT_OUT, JSON.stringify(notCovered)]
+      );
 
       const mark = await query<{ last: string | null }>(
         `SELECT config_value AS last FROM platform_config WHERE config_key = ? FOR UPDATE`, [SETTING_LAST_ID], conn
       );
       let idMark = Math.max(Number(mark[0]?.last ?? 0) || 0, own.ownIdMax);
-      for (const p of peers) {
+      for (const p of coveredPeers) {
         if (p.ownIdMax === null || p.ownIdMax === 0) continue;
         if (p.ownIdMax < OWN_ID_START || p.ownIdMax >= OWN_ID_START + OWN_ID_PLAUSIBLE_SPAN) {
           if (!ignored.includes(p.name)) ignored.push(p.name);

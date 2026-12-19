@@ -878,7 +878,7 @@ function waitForWebHealth(timeoutMs = 30000) {
         if (status === "running") {
           try {
             execSync(
-              'wget -q -O /dev/null --timeout=3 http://eqemu-web:3000/api/status 2>/dev/null',
+              'wget -q -O /dev/null --timeout=3 http://eqemu-web:3000/api/health 2>/dev/null',
               { encoding: "utf8", timeout: 8000 }
             );
             resolve({ healthy: true, waitedMs: Date.now() - start });
@@ -976,7 +976,7 @@ function checkWebHealth() {
       // Container is running — try HTTP health check
       try {
         execSync(
-          'wget -q -O /dev/null --timeout=5 http://eqemu-web:3000/api/status 2>/dev/null',
+          'wget -q -O /dev/null --timeout=5 "http://eqemu-web:3000/api/health?live=1" 2>/dev/null',
           { encoding: "utf8", timeout: 10000 }
         );
         if (webFailCount > 0) {
@@ -1226,7 +1226,7 @@ function getHealth(res) {
   if (services.web.healthy) {
     try {
       execSync(
-        'wget -q -O /dev/null --timeout=3 http://eqemu-web:3000/api/status 2>/dev/null',
+        'wget -q -O /dev/null --timeout=3 "http://eqemu-web:3000/api/health?live=1" 2>/dev/null',
         { encoding: "utf8", timeout: 8000 }
       );
       services.web.http_ok = true;

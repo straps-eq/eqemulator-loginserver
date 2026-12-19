@@ -28,7 +28,8 @@ interface PanelData {
   passwordOrder?: {
     ownMaxRev: number;
     recoveryRev?: number | null;
-    nodes: Array<{ name: string; order: "no_newer" | "ahead" | "recovery_pending" | "recovery_taken" | "unknown"; heldBack: number | null }>;
+    nodes: Array<{ id: number; name: string; order: "no_newer" | "ahead" | "recovery_pending" | "recovery_reported" | "unknown"; heldBack: number | null }>;
+    leftOut?: Array<{ id: number; name: string }>;
   };
   isPrimaryNode: boolean;
   maxLimit: number;
@@ -66,7 +67,7 @@ export function GameLoginAdminPanel() {
   const [expiresInDays, setExpiresInDays] = useState("30");
   const [confirmUpstream, setConfirmUpstream] = useState(false);
   const [confirmRecover, setConfirmRecover] = useState(false);
-  const [notReporting, setNotReporting] = useState<string[]>([]);
+  const [notReporting, setNotReporting] = useState<Array<{ id: number; name: string }>>([]);
 
   const load = useCallback(async () => {
     try {
@@ -85,6 +86,15 @@ export function GameLoginAdminPanel() {
   useEffect(() => {
     load();
   }, [load]);
+
+  // While a standby has not reported a restore's number yet, look again
+  // every 20 seconds so the page shows when it does.
+  const waitingOnRestore = !!data?.passwordOrder?.nodes.some((n) => n.order === "recovery_pending");
+  useEffect(() => {
+    if (!waitingOnRestore) return;
+    const t = setInterval(() => { load(); }, 20_000);
+    return () => clearInterval(t);
+  }, [waitingOnRestore, load]);
 
   async function act(body: Record<string, unknown>) {
     setBusy(true);
@@ -289,11 +299,13 @@ export function GameLoginAdminPanel() {
           </h3>
           <ul className="text-sm text-parchment-300 space-y-1">
             {data.passwordOrder.nodes.map((n) => (
-              <li key={n.name}>
+              <li key={n.id}>
                 {n.name}:{" "}
                 {n.order === "no_newer" && <span className="text-emerald-400">no newer passwords than this node reported</span>}
-                {n.order === "recovery_taken" && <span className="text-emerald-400">has taken this node&apos;s passwords since the restore</span>}
-                {n.order === "recovery_pending" && <span className="text-amber-300">has not taken this node&apos;s passwords since the restore yet</span>}
+                {n.order === "recovery_reported" && (
+                  <span className="text-emerald-400">reports the restore&apos;s number and nothing kept back at its last sync</span>
+                )}
+                {n.order === "recovery_pending" && <span className="text-amber-300">has not reported the restore&apos;s number yet</span>}
                 {n.order === "ahead" && (
                   <span className="text-amber-300">
                     holds newer passwords than this node
@@ -304,6 +316,11 @@ export function GameLoginAdminPanel() {
               </li>
             ))}
           </ul>
+          {data.passwordOrder.leftOut && data.passwordOrder.leftOut.length > 0 && (
+            <p className="text-sm text-amber-300" role="status">
+              The last restore went ahead without {data.passwordOrder.leftOut.map((n) => n.name).join(", ")}.
+            </p>
+          )}
           {data.passwordOrder.nodes.some((n) => n.order === "ahead") && (
             <p className="text-sm text-amber-300" role="status">
               A standby that holds newer passwords than this node usually means this node&apos;s database was restored
@@ -319,11 +336,11 @@ export function GameLoginAdminPanel() {
           </p>
           {notReporting.length > 0 && (
             <div className="flex flex-wrap items-center gap-3">
-              <span className="text-sm text-amber-300">Not reporting: {notReporting.join(", ")}.</span>
+              <span className="text-sm text-amber-300">Not reporting: {notReporting.map((n) => n.name).join(", ")}.</span>
               <button
                 type="button"
                 disabled={busy}
-                onClick={() => act({ action: "recover_passwords", confirm: true, goAheadWithout: notReporting })}
+                onClick={() => act({ action: "recover_passwords", confirm: true, goAheadWithout: notReporting.map((n) => n.id) })}
                 className={buttonClass}
               >
                 Go ahead without {notReporting.length === 1 ? "it" : "them"}

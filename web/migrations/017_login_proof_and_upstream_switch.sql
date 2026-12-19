@@ -1,6 +1,9 @@
 -- Additions on top of 016: three nullable or defaulted columns, one new
 -- table, two grants, and one column that may now be empty. No value in any
 -- existing row is changed and nothing is deleted.
+-- no-automatic-web-rollback: the website before this version deletes profiles
+--   without a world id and copies of worlds a peer dropped, which this version
+--   keeps. scripts/deploy.sh will not restart that older website by itself.
 -- verify: SELECT COUNT(*)=1 FROM information_schema.COLUMNS WHERE table_schema=DATABASE() AND table_name='account_login_links' AND column_name='proven_at'
 -- verify: SELECT COUNT(*)>0 FROM information_schema.TABLE_PRIVILEGES WHERE table_schema=DATABASE() AND table_name='platform_config' AND grantee LIKE '%eqemu_ls%' AND privilege_type='SELECT'
 -- verify: SELECT COUNT(*)=1 FROM information_schema.COLUMNS WHERE table_schema=DATABASE() AND table_name='server_profiles' AND column_name='world_server_id' AND is_nullable='YES'

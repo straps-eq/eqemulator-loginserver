@@ -8,6 +8,7 @@ import { createScryptHash } from "@/lib/scrypt-verify";
 import { rateLimit } from "@/lib/rate-limit";
 import { appendChangelog } from "@/lib/federation/changelog";
 import { encryptString, decryptString } from "@/lib/federation/crypto";
+import { isPrimaryNode, WORLD_ACCOUNTS_ON_MASTER } from "@/lib/game-login-store";
 
 // GET — list the current user's world server admin accounts + any connected servers
 export async function GET() {
@@ -96,6 +97,12 @@ export async function POST(request: NextRequest) {
     const session = await getSession();
     if (!session.isLoggedIn || !session.accountId) {
       return NextResponse.json({ error: "Not authenticated" }, { status: 401 });
+    }
+
+    // The master is the only node that takes world server accounts from
+    // another (sync.ts), so one made here would never reach it.
+    if (!(await isPrimaryNode())) {
+      return NextResponse.json({ error: WORLD_ACCOUNTS_ON_MASTER, code: "not_primary" }, { status: 409 });
     }
 
     const ip = getClientIp(request);

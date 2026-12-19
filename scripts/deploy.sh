@@ -98,7 +98,7 @@ E_ROLLED_BACK=7; E_NEEDS_OPERATOR=8
 MODE=""; REQ_VERSION=""; OPT_NOW=0; OPT_DOWNGRADE=0; DRY_RUN=0; SKIP_PRECHECK=0; OPT_TEST_ROLLBACK=0
 TMP=""; STAGE=""; SNAP=""
 FINALIZED=0; CHANGED=0; ROLLING_BACK=0
-CONFIG_SWAPPED=0; NGINX_CHANGED=0; RESTARTED=0
+CONFIG_SWAPPED=0; NGINX_CHANGED=0; RESTARTED=0; ROLLBACK_REFUSED=0; UNSAFE_WHY=""
 CUR_VERSION=""; CUR_SOURCE=""; FIRST_RUN=0; PREV_COMMIT=""; PREV_HEAD_REF=""
 TAG_COMMIT=""; RESTART_SINCE=""
 ST_VERSION=""; ST_PREV_VERSION=""; ST_PENDING=""; ST_SCHEMA=""
@@ -306,8 +306,8 @@ on_exit() {
         notify "rolled_back: unexpected error (exit $rc)"
         rc=$E_ROLLED_BACK
       else
-        write_status needs_operator "unexpected error (exit $rc) and rollback failed"
-        notify "needs_operator: unexpected error (exit $rc) and rollback failed"
+        write_status needs_operator "unexpected error (exit $rc) and rollback failed${HEALTH_ERR:+: $HEALTH_ERR}"
+        notify "needs_operator: unexpected error (exit $rc) and rollback failed${HEALTH_ERR:+: $HEALTH_ERR}"
         rc=$E_NEEDS_OPERATOR
       fi
     elif [ "$rc" != "$E_LOCKED" ] && [ "$rc" != "$E_USAGE" ]; then
@@ -537,9 +537,18 @@ web_health() { # -> 0 when /api/health says ok (and schema matches if both sides
   container_running eqemu-web || { HEALTH_ERR="eqemu-web not running"; return 1; }
   local j st sv
   j="$(docker exec eqemu-web wget -qO- -T 5 http://127.0.0.1:3000/api/health 2>/dev/null || true)"
+  if [ -z "$j" ]; then
+    # wget prints nothing on a 503; read the body anyway so the reason shows.
+    j="$(docker exec eqemu-web node -e 'fetch("http://127.0.0.1:3000/api/health",{signal:AbortSignal.timeout(5000)}).then(r=>r.text()).then(t=>process.stdout.write(t)).catch(()=>{})' 2>/dev/null || true)"
+  fi
   [ -n "$j" ] || { HEALTH_ERR="web /api/health unreachable"; return 1; }
   st="$(printf '%s' "$j" | jqx -r '.status // empty' 2>/dev/null || true)"
-  [ "$st" = ok ] || { HEALTH_ERR="web /api/health status=${st:-?}"; return 1; }
+  if [ "$st" != ok ]; then
+    local why
+    why="$(printf '%s' "$j" | jqx -r '(.issues // []) | .[0:3] | join("; ")' 2>/dev/null || true)"
+    HEALTH_ERR="web /api/health status=${st:-?}${why:+ ($why)}"
+    return 1
+  fi
   if [ -n "${1:-}" ]; then
     sv="$(printf '%s' "$j" | jqx -r '.schema_version // empty' 2>/dev/null || true)"
     if [ -n "$sv" ] && [ "$sv" != "$1" ]; then HEALTH_ERR="web reports schema $sv, expected $1"; return 1; fi
@@ -1118,6 +1127,37 @@ pull_and_verify_images() {
   fi
 }
 
+# A migration marked "-- no-automatic-web-rollback" changes data in a way the
+# website it replaced does not understand: that older website's housekeeping
+# would delete rows the new one keeps (profiles without a world id, copies of
+# a world a peer dropped). Once such a migration is recorded here and the
+# previous web image does not carry it, the updater must not start the old
+# website again by itself.
+web_rollback_unsafe() { # -> 0 (and UNSAFE_WHY) when the old website must not be restarted
+  UNSAFE_WHY=""
+  [ -n "$STAGE" ] && [ -d "$STAGE/tree/web/migrations" ] || return 1
+  local f n img="" marked=""
+  for f in "${M_MIGRATIONS[@]}"; do
+    grep -q '^-- no-automatic-web-rollback' "$STAGE/tree/web/migrations/$f" 2>/dev/null || continue
+    n="$(db_query "SELECT COUNT(*) FROM schema_migrations WHERE filename='$f'" 2>/dev/null || true)"
+    # Not readable: assume it was applied.
+    [ "$n" = 0 ] && continue
+    marked="$marked $f"
+  done
+  [ -n "$marked" ] || return 1
+  [ -f "$SNAP/versions.env.previous" ] && img="$(kv_get "$SNAP/versions.env.previous" WEB_IMAGE)"
+  if [ -z "$img" ] || ! docker image inspect "$img" >/dev/null 2>&1; then img="${IMAGE_PREFIX}web:previous"; fi
+  for f in $marked; do
+    # Exit 0 only when the previous image ships the same migration; anything
+    # else (missing file, no image, docker error) counts as unsafe.
+    if ! docker run --rm --network none --entrypoint sh "$img" -c "test -f /app/migrations/$f" >/dev/null 2>&1; then
+      UNSAFE_WHY="migration $f is applied and the previous website ($img) predates it; its housekeeping would delete rows this version keeps"
+      return 0
+    fi
+  done
+  return 1
+}
+
 # Restore versions.env.previous (falling back to :previous tags for any digest
 # no longer present locally), tracked files and nginx config.
 rollback_changes() { # REASON -> 0 if the node is back and healthy
@@ -1125,6 +1165,12 @@ rollback_changes() { # REASON -> 0 if the node is back and healthy
   set +e
   log "ROLLBACK: $1"
   if [ -z "$SNAP" ] || [ ! -d "$SNAP" ]; then log "rollback: no snapshot"; return 1; fi
+  if [ "$RESTARTED" = 1 ] && [ "$MODE" != rollback ] && web_rollback_unsafe; then
+    ROLLBACK_REFUSED=1
+    HEALTH_ERR="not rolled back automatically: $UNSAFE_WHY. The new version is still running; fix it in place, or read UPGRADING.md before 'scripts/deploy.sh --rollback'"
+    log "rollback: $HEALTH_ERR"
+    return 1
+  fi
   local prevv="$SNAP/versions.env.previous" k v s
   if [ -f "$prevv" ]; then
     cp -p "$prevv" "$SNAP/versions.env.rollback"
@@ -1353,6 +1399,10 @@ main() {
   if rollback_changes "gate failed: $why"; then
     ST_PENDING="$target"
     finish rolled_back "$E_ROLLED_BACK" "upgrade to $target failed ($why); rolled back to $CUR_VERSION"
+  fi
+  if [ "$ROLLBACK_REFUSED" = 1 ]; then
+    ST_VERSION="$target"; ST_PENDING=""; ST_PREV_VERSION="$CUR_VERSION"
+    finish needs_operator "$E_NEEDS_OPERATOR" "$target installed but a health check failed ($why); $HEALTH_ERR"
   fi
   finish needs_operator "$E_NEEDS_OPERATOR" "upgrade to $target failed ($why) and the rollback failed: $HEALTH_ERR"
 }
