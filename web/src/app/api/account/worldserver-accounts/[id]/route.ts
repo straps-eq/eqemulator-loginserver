@@ -195,6 +195,18 @@ export async function DELETE(
     // Refused while any world row names this account as its owner, on
     // whichever node the world was registered (lib/account-deletion.ts).
     const result = await deleteWorldServerAccount(adminId);
+    if (!result.ok && result.reason === "holds_profiles") {
+      const list = result.profiles.map((n) => `"${n}"`).join(", ");
+      return NextResponse.json(
+        {
+          error: `This account still holds the profile of ${result.count === 1 ? "a world" : `${result.count} worlds`} (${list}${result.count > result.profiles.length ? ", ..." : ""}), `
+            + `so it was not deleted: the profile would go with it. You can reset this account's password instead, `
+            + `or ask an admin to move the profile to the world's current account first.`,
+          code: "holds_profiles",
+        },
+        { status: 409 }
+      );
+    }
     if (!result.ok) {
       const list = result.worlds.map((n) => `"${n}"`).join(", ");
       return NextResponse.json(

@@ -8,6 +8,12 @@
  * - a world server account that any world row still names as its owner is
  *   never deleted, whichever node the world was registered on: the world
  *   would be refused to every account after that;
+ * - nor one that a world's profile names as its operator (a profile with a
+ *   world, or one parked by migration 019 with its old world number): the
+ *   profile would go with it. A world given to another account by hand
+ *   keeps its profile under the old one until the profile is moved too
+ *   (docs/game-logins.md, "Deleting accounts"). A profile still waiting
+ *   for its first world is the account's own and goes with it;
  * - a website account that still manages a world server account (a row in
  *   world_server_admin_links) is not deleted either: that link is how the
  *   operator reaches the account and its worlds on the site, and only one
@@ -21,7 +27,8 @@ import { pool } from "@/lib/db";
 
 export type WorldAccountDeletion =
   | { ok: true; profileIds: number[] }
-  | { ok: false; reason: "owns_worlds"; worlds: string[]; count: number };
+  | { ok: false; reason: "owns_worlds"; worlds: string[]; count: number }
+  | { ok: false; reason: "holds_profiles"; profiles: string[]; count: number };
 
 /** Deletes a world server account, its profiles and its website link, unless a world names it. */
 export async function deleteWorldServerAccount(adminId: number): Promise<WorldAccountDeletion> {
@@ -29,7 +36,7 @@ export async function deleteWorldServerAccount(adminId: number): Promise<WorldAc
   try {
     await conn.beginTransaction();
     await conn.execute(`SELECT id FROM login_server_admins WHERE id = ? FOR UPDATE`, [adminId]);
-    const refused = await worldsNaming(conn, adminId);
+    const refused = (await worldsNaming(conn, adminId)) ?? (await worldProfilesNaming(conn, adminId));
     if (refused) {
       await conn.rollback();
       return refused;
@@ -39,17 +46,28 @@ export async function deleteWorldServerAccount(adminId: number): Promise<WorldAc
     ) as unknown as [Array<{ id: number }>];
     const [gone] = await conn.execute(
       `DELETE a FROM login_server_admins a
-        WHERE a.id = ? AND NOT EXISTS (SELECT 1 FROM login_world_servers w WHERE w.login_server_admin_id = a.id)`,
+        WHERE a.id = ?
+          AND NOT EXISTS (SELECT 1 FROM login_world_servers w WHERE w.login_server_admin_id = a.id)
+          AND NOT EXISTS (SELECT 1 FROM server_profiles p
+                           WHERE p.login_server_admin_id = a.id
+                             AND (p.world_server_id > 0 OR p.orphaned_world_server_id IS NOT NULL))`,
       [adminId]
     ) as unknown as [{ affectedRows: number }];
     if (gone.affectedRows === 0) {
-      // A world took this account as its owner a moment ago.
-      const now = await worldsNaming(conn, adminId);
+      // A world took this account as its owner a moment ago, or a profile
+      // was attached.
+      const now = (await worldsNaming(conn, adminId)) ?? (await worldProfilesNaming(conn, adminId));
       await conn.rollback();
       if (now) return now;
       return { ok: true, profileIds: [] };
     }
-    await conn.execute(`DELETE FROM server_profiles WHERE login_server_admin_id = ?`, [adminId]);
+    // Only waiting profiles are left under it by now.
+    await conn.execute(
+      `DELETE FROM server_profiles
+        WHERE login_server_admin_id = ?
+          AND (world_server_id IS NULL OR world_server_id = 0) AND orphaned_world_server_id IS NULL`,
+      [adminId]
+    );
     await conn.execute(`DELETE FROM world_server_admin_links WHERE login_server_admin_id = ?`, [adminId]);
     await conn.commit();
     return { ok: true, profileIds: profiles.map((p) => Number(p.id)) };
@@ -70,6 +88,20 @@ async function worldsNaming(conn: PoolConnection, adminId: number): Promise<{ ok
   ) as unknown as [Array<{ short_name: string }>];
   if (rows.length === 0) return null;
   return { ok: false, reason: "owns_worlds", worlds: rows.slice(0, 5).map((r) => r.short_name), count: rows.length };
+}
+
+async function worldProfilesNaming(conn: PoolConnection, adminId: number): Promise<{ ok: false; reason: "holds_profiles"; profiles: string[]; count: number } | null> {
+  const [rows] = await conn.execute(
+    `SELECT p.id, COALESCE(w.short_name, CONCAT('world #', COALESCE(p.world_server_id, p.orphaned_world_server_id))) AS label
+       FROM server_profiles p
+       LEFT JOIN login_world_servers w ON w.id = p.world_server_id
+      WHERE p.login_server_admin_id = ?
+        AND (p.world_server_id > 0 OR p.orphaned_world_server_id IS NOT NULL)
+      ORDER BY p.id`,
+    [adminId]
+  ) as unknown as [Array<{ id: number; label: string }>];
+  if (rows.length === 0) return null;
+  return { ok: false, reason: "holds_profiles", profiles: rows.slice(0, 5).map((r) => String(r.label)), count: rows.length };
 }
 
 export type WebsiteAccountDeletion =

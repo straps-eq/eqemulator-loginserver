@@ -762,7 +762,10 @@ export async function recoverPasswordOrder(options: { goAheadWithout?: number[] 
         }
         throw err;
       }
-      const notCovered = nodesNotCovered(peers, 180, own.now, { start: OWN_ID_START, span: OWN_ID_PLAUSIBLE_SPAN })
+      // Its own check: the highest number and the highest id, fresh and
+      // believable, from every official node. Not the held-back count, which
+      // a standby whose sync is paused for the restore cannot have.
+      const notCovered = nodesNotCovered(peers, 180, own.now, { start: OWN_ID_START, span: OWN_ID_PLAUSIBLE_SPAN }, { requireHeldBack: false })
         .map((p) => ({ id: p.id, name: p.name }));
       const allowed = new Set(options.goAheadWithout ?? []);
       if (notCovered.some((n) => !allowed.has(n.id))) {
@@ -808,8 +811,10 @@ export async function recoverPasswordOrder(options: { goAheadWithout?: number[] 
       // A login made on the master after the backup that reached no node
       // yet is in no report. The mark is raised a further RECOVERY_ID_GAP
       // ids, so such an id is not given out again either (ids are never
-      // reused; skipping some costs nothing).
-      if (idMark >= OWN_ID_START) idMark = Math.min(idMark + RECOVERY_ID_GAP, OWN_ID_MAX - 1);
+      // reused; skipping some costs nothing). Also when nothing in the
+      // range is known yet: the backup may predate the first login made
+      // here, and that login may have been given 100000000.
+      idMark = Math.max(idMark, Math.min(Math.max(idMark, OWN_ID_START - 1) + RECOVERY_ID_GAP, OWN_ID_MAX - 1));
       if (idMark >= OWN_ID_START) {
         await conn.execute(
           `INSERT INTO platform_config (config_key, config_value, updated_at) VALUES (?, ?, NOW())

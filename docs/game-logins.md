@@ -458,7 +458,8 @@ Restoring the master's database, in this order:
 5. Restore the database and start the website. After a start the site also
    makes no game login until every official node has reported again (for
    up to 10 minutes), and it never gives out an id any node has reported
-   holding.
+   holding. Both are extra protection; the pause from step 2 is what holds
+   creation through the restore.
 6. If the number from step 3 is higher than the restored mark, put it back
    (`UPDATE platform_config SET config_value = '<number>' WHERE config_key =
    'game_login_last_id';`, or insert the row if it is missing).
@@ -467,9 +468,15 @@ Restoring the master's database, in this order:
    origins, banners in `uploads/banners`).
 8. Press the button described below and check the result: the id mark it
    reports is above every id a node holds (it adds 10,000 more for logins
-   made after the backup that reached no node).
-9. Turn the standbys' sync back on, master first as in a release, and check
-   the Loginserver tab.
+   made after the backup that reached no node, also when the backup held
+   none). The button needs, from every official node, a report from the
+   last few minutes with its highest number and its highest site-made id;
+   a standby with its sync paused still sends both. It does not need the
+   count kept back, which a paused standby cannot have, so the Loginserver
+   tab shows such a node as not reported until step 9. To see the reports:
+   `SELECT id, name, last_status_at, credential_max_rev, own_login_id_max FROM federation_nodes WHERE is_self = 0;`
+9. Turn the standbys' sync back on and check the Loginserver tab: each
+   node should report the restore's number within a few minutes.
 10. Only then remove `GAME_LOGIN_CREATION_PAUSED` (or set it empty) and
     recreate the website again.
 
@@ -1025,18 +1032,52 @@ has an owner is refused to every other world server account. So:
 - A world server account that any world row names as its owner, on this
   node or as the copy of another node's world, is not deleted from the
   account page. The page names the worlds and offers a password reset
-  instead. To retire such an account, first give its worlds to the
-  operator's other world server account by hand ("Who owns a world").
+  instead.
+- Nor one that a world's profile names as its operator: a profile of a
+  world, or one parked by migration 019 (`orphaned_world_server_id`). The
+  profile would go with it. A profile still waiting for its first world
+  is the account's own and is deleted with it.
 - A website account that still manages a world server account is not
   deleted from the admin page: that link is the only way its operator
   reaches the account and its worlds on the site, and one world server
-  account has one link. Move the link first, to the operator's other
-  website account, on the master:
+  account has one link. Deleting a website account never deletes its world
+  server accounts.
 
-  ```sql
-  UPDATE world_server_admin_links SET platform_account_id = <new website account id>
-   WHERE login_server_admin_id = <world server account id> AND platform_account_id = <old website account id>;
-  ```
+To retire a world server account (A) whose operator has another one (B),
+give each world to B together with its profile, in one transaction, on the
+node the world was registered on (its origin; the other node follows at its
+next sync). The profile keeps its id, text, banner and any claim:
 
-  The standby takes the change at its next sync. Deleting a website account
-  never deletes its world server accounts.
+```sql
+START TRANSACTION;
+UPDATE login_world_servers SET login_server_admin_id = <B> WHERE id = <world id> AND login_server_admin_id = <A>;
+UPDATE server_profiles SET login_server_admin_id = <B> WHERE world_server_id = <world id> AND login_server_admin_id = <A>;
+-- The first must say 1 row, the second 1 row (0 if the world has no
+-- profile). Anything else: ROLLBACK and look again.
+COMMIT;
+```
+
+Then A can be deleted on the account page.
+
+To move a link to an operator's other website account, do it on every node
+that has the link, with that node's own ids: the sync keeps a link whose
+website account differs from the master's as it is (`left as they are`), so
+it does not carry such a change over by itself.
+
+1. Pause the sync on both nodes ("While nodes are on different versions").
+2. On each node, find the world server account by `account_name` and both
+   website accounts by `username` and email fingerprint (list 4 shows
+   them), and check they are the same people on both nodes.
+3. On each node, with its ids:
+
+   ```sql
+   UPDATE world_server_admin_links SET platform_account_id = <new website account id>
+    WHERE login_server_admin_id = <world server account id> AND platform_account_id = <old website account id>;
+   ```
+
+   It must say 1 row.
+4. Take list 4 on both nodes and compare; then turn the sync back on,
+   master first, and check the operator's account page on both sites shows
+   the world server account.
+
+Only then delete the old website account.

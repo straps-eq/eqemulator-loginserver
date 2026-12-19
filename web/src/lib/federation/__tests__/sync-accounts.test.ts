@@ -165,6 +165,14 @@ test("a recovery covers only the nodes that reported just now", () => {
     { name: "i", maxRev: 5, heldBack: null, ownIdMax: 0, reportedSecondsAgo: 10 },
   ], 180, 1_000_000)), ["b", "c", "d", "f", "g", "h", "i"]);
   assert.deepEqual(nodesNotCovered([]), []);
+  // The recovery itself: a node whose sync is paused has no held-back count
+  // but still reports its highest number and id, and counts.
+  const range = { start: 100_000_000, span: 4_294_967_296 - 100_000_000 };
+  assert.deepEqual(names(nodesNotCovered([
+    { name: "paused", maxRev: 5, heldBack: null, ownIdMax: 100000045, reportedSecondsAgo: 10 },
+    { name: "stale", maxRev: 5, heldBack: null, ownIdMax: 100000045, reportedSecondsAgo: 500 },
+    { name: "noid", maxRev: 5, heldBack: null, ownIdMax: null, reportedSecondsAgo: 10 },
+  ], 180, 1_000_000, range, { requireHeldBack: false })), ["stale", "noid"]);
 });
 
 test("the loginserver's empty server list is no worlds, not unknown", () => {

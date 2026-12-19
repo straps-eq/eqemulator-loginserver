@@ -113,7 +113,9 @@ export async function POST(request: NextRequest) {
     if (passwordError) return NextResponse.json({ error: passwordError }, { status: 400 });
 
     if (status.block) {
-      return NextResponse.json({ error: BLOCK_MESSAGE[status.block], block: status.block }, { status: 403 });
+      // A hold is temporary (503); the others are about this account (403).
+      const held = status.block === "paused" || status.block === "starting";
+      return NextResponse.json({ error: BLOCK_MESSAGE[status.block], block: status.block }, { status: held ? 503 : 403 });
     }
 
     const hash = await createScryptHash(password as string);

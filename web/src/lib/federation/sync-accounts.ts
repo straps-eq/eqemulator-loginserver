@@ -218,14 +218,22 @@ export function nodesNotCovered<T extends { maxRev: number | null; heldBack: num
   peers: T[],
   maxAgeSeconds = 180,
   nowSeconds: number | null = null,
-  ownIdRange: { start: number; span: number } = { start: 100_000_000, span: 4_294_967_296 - 100_000_000 }
+  ownIdRange: { start: number; span: number } = { start: 100_000_000, span: 4_294_967_296 - 100_000_000 },
+  /**
+   * The held-back count is required where the page says whether a node is
+   * in step (the default). The recovery itself uses only the highest number
+   * and the highest id, which a node with its sync paused still reports, so
+   * it passes false.
+   */
+  options: { requireHeldBack?: boolean } = {}
 ): T[] {
+  const requireHeldBack = options.requireHeldBack !== false;
   return peers.filter((p) => {
     const age = p.reportedSecondsAgo;
     if (p.maxRev === null || age === null || !Number.isFinite(age) || age < -60 || age > maxAgeSeconds) return true;
     if (nowSeconds !== null && p.maxRev > nowSeconds + 366 * 86400) return true;
     // All three numbers, so "complete" means what the page says it means.
-    if (p.heldBack === null || p.heldBack === undefined || !Number.isInteger(p.heldBack) || p.heldBack < 0) return true;
+    if (requireHeldBack && (p.heldBack === null || p.heldBack === undefined || !Number.isInteger(p.heldBack) || p.heldBack < 0)) return true;
     const idMax = p.ownIdMax;
     if (idMax === null || idMax === undefined) return true;
     if (idMax !== 0 && (idMax < ownIdRange.start || idMax >= ownIdRange.start + ownIdRange.span)) return true;

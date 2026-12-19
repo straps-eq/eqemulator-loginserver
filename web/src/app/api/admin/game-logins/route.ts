@@ -174,6 +174,7 @@ export async function POST(request: NextRequest) {
           message:
             `Done for ${result.logins} game logins. Each standby should take this node's copy at its next sync, usually within a minute; `
             + "this page shows what each one reports, and a login it cannot take (an id conflict) is named in its own log."
+            + ` New game logins made on this site now start above id ${result.idMark}.`
             + (result.notCovered.length > 0 ? ` Not covered: ${result.notCovered.map((n) => `${n.name} (node ${n.id})`).join(", ")}. Press the button again once it reports.` : "")
             + (result.ignored.length > 0 ? ` The numbers ${result.ignored.join(", ")} reported were not believable and were left out.` : ""),
         });
