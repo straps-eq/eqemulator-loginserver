@@ -23,6 +23,8 @@ const BLOCK_MESSAGE: Record<CreateBlock, string> = {
   not_primary: "Game logins are created on the main site. Sign in at eqemulator.dev to make one.",
   invite_required: "Creating a game login needs an invite code for now.",
   limit_reached: "You have reached the number of game logins one account can hold.",
+  paused: "New game logins are paused for maintenance. Try again later.",
+  starting: "New game logins open again in a minute or two, once the site has heard from the other login servers.",
 };
 
 /** The game logins linked to this website account, and whether it may create another. */
@@ -128,6 +130,9 @@ export async function POST(request: NextRequest) {
       }
       if (result.error === "limit_reached") {
         return NextResponse.json({ error: BLOCK_MESSAGE.limit_reached, block: "limit_reached" }, { status: 403 });
+      }
+      if (result.error === "paused" || result.error === "starting") {
+        return NextResponse.json({ error: BLOCK_MESSAGE[result.error], block: result.error }, { status: 503 });
       }
       if (result.error === "out_of_ids") {
         return NextResponse.json({ error: "New game logins cannot be made right now. The problem has been logged for the site admin." }, { status: 503 });

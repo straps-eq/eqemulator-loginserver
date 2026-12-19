@@ -474,6 +474,7 @@ async function runSyncCycleOnce(): Promise<SyncCycleResult> {
 
       if (!hb.ok || !hb.data) {
         errors.push(`${peer.name}: heartbeat failed — ${hb.error}`);
+        await forgetHeldBackAfterFailure(peer.id);
         continue;
       }
 
@@ -740,6 +741,9 @@ async function runSyncCycleOnce(): Promise<SyncCycleResult> {
       await updatePeerSyncSeq(peer.id, peer.lastSyncSeq || 0);
     } catch (err) {
       errors.push(`${peer.name}: ${err instanceof Error ? err.message : String(err)}`);
+      // A cycle with the master that failed before or around its data pull:
+      // the last comparison may no longer hold.
+      await forgetHeldBackAfterFailure(peer.id);
     }
   }
 

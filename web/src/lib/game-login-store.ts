@@ -9,7 +9,12 @@ import {
   DISABLED_PASSWORD,
   OWN_ID_START,
   OWN_SOURCE,
+  OWN_ID_MAX,
+  RECOVERY_ID_GAP,
   CreateBlock,
+  creationPausedByEnv,
+  highestReportedOwnId,
+  waitsForReports,
   SignupMode,
   UpstreamLogin,
   createBlock,
@@ -126,14 +131,60 @@ export interface CreateStatus {
   block: CreateBlock | null;
 }
 
+/**
+ * Whether new game logins are held on this node, for everyone:
+ *   "paused": GAME_LOGIN_CREATION_PAUSED is set in .env. It lives outside the
+ *     database, so it stays set through a restore of the database from a
+ *     backup (docs/game-logins.md, "After the main node was restored from a
+ *     backup").
+ *   "starting": the website started less than 10 minutes ago and an official
+ *     node has not reported since. Each report carries the highest site-made
+ *     login id the node holds, which createGameLogin stays above; right
+ *     after a restore the database holds only older reports.
+ */
+export async function creationHold(conn?: PoolConnection): Promise<"paused" | "starting" | null> {
+  if (creationPausedByEnv(process.env.GAME_LOGIN_CREATION_PAUSED)) return "paused";
+  const startedAtMs = Date.now() - process.uptime() * 1000;
+  if (Date.now() - startedAtMs >= 10 * 60 * 1000) return null;
+  const rows = await query<{ at: number | string | null }>(
+    `SELECT UNIX_TIMESTAMP(last_status_at) AS at
+       FROM federation_nodes
+      WHERE is_self = 0 AND status = 'active' AND is_approved = 1 AND node_tier = 'official'`,
+    [],
+    conn
+  );
+  const reportedAtMs = rows.map((r) => (r.at === null || r.at === undefined ? null : Number(r.at) * 1000));
+  return waitsForReports({ startedAtMs, nowMs: Date.now(), reportedAtMs }) ? "starting" : null;
+}
+
+/**
+ * The highest site-made login id any other node has reported, however old
+ * the report: an id a node once held is never given out again here.
+ */
+async function reportedOwnIdFloor(conn: PoolConnection): Promise<number> {
+  try {
+    const rows = await query<{ v: number | string | null }>(
+      `SELECT own_login_id_max AS v FROM federation_nodes WHERE is_self = 0 AND own_login_id_max IS NOT NULL`,
+      [],
+      conn
+    );
+    return highestReportedOwnId(rows.map((r) => (r.v === null ? null : Number(r.v))));
+  } catch (err) {
+    // The column comes with migration 018 (the health check requires it).
+    if ((err as { errno?: number })?.errno === 1054) return 0;
+    throw err;
+  }
+}
+
 /** Everything that decides whether this website account may create a game login. */
 export async function getCreateStatus(platformAccountId: number): Promise<CreateStatus> {
-  const [settings, primary, role, access, loginCount] = await Promise.all([
+  const [settings, primary, role, access, loginCount, hold] = await Promise.all([
     getGameLoginSettings(),
     isPrimaryNode(),
     getCurrentAdminRole(platformAccountId),
     hasInviteAccess(platformAccountId),
     countLinkedLogins(platformAccountId),
+    creationHold(),
   ]);
   const isAdmin = role !== null;
   return {
@@ -149,6 +200,7 @@ export async function getCreateStatus(platformAccountId: number): Promise<Create
       hasInviteAccess: access,
       loginCount,
       limit: settings.limit,
+      hold,
     }),
   };
 }
@@ -177,7 +229,7 @@ const NAME_KEYS = ["source_loginserver_account_name", "uq_name_source"];
 
 export type CreateResult =
   | { ok: true; id: number }
-  | { ok: false; error: "name_taken" | "limit_reached" | "busy" | "out_of_ids" };
+  | { ok: false; error: "name_taken" | "limit_reached" | "busy" | "out_of_ids" | "paused" | "starting" };
 
 /**
  * Creates a game login under our own source name with the next id of our
@@ -197,6 +249,10 @@ export async function createGameLogin(input: {
     if (Number(lock[0]?.got) !== 1) return { ok: false, error: "busy" };
     locked = true;
 
+    // Checked again under the lock.
+    const hold = await creationHold(conn);
+    if (hold) return { ok: false, error: hold };
+
     if ((await countLinkedLogins(input.platformAccountId, conn)) >= input.limit) {
       return { ok: false, error: "limit_reached" };
     }
@@ -209,7 +265,8 @@ export async function createGameLogin(input: {
     const taken = await query(`SELECT id FROM login_accounts WHERE account_name = ? LIMIT 1`, [input.name], conn);
     if (taken.length > 0) return { ok: false, error: "name_taken" };
 
-    let floor = 0;
+    // Above every id another node has reported holding, too.
+    let floor = await reportedOwnIdFloor(conn);
     for (let attempt = 0; attempt < 5; attempt++) {
       const top = await query<{ top: number | null; last: string | null }>(
         `SELECT (SELECT MAX(id) FROM login_accounts WHERE id >= ?) AS top,
@@ -748,6 +805,11 @@ export async function recoverPasswordOrder(options: { goAheadWithout?: number[] 
         }
         idMark = Math.max(idMark, p.ownIdMax);
       }
+      // A login made on the master after the backup that reached no node
+      // yet is in no report. The mark is raised a further RECOVERY_ID_GAP
+      // ids, so such an id is not given out again either (ids are never
+      // reused; skipping some costs nothing).
+      if (idMark >= OWN_ID_START) idMark = Math.min(idMark + RECOVERY_ID_GAP, OWN_ID_MAX - 1);
       if (idMark >= OWN_ID_START) {
         await conn.execute(
           `INSERT INTO platform_config (config_key, config_value, updated_at) VALUES (?, ?, NOW())

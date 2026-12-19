@@ -5,7 +5,12 @@ import {
   DEFAULT_LOGIN_LIMIT,
   MAX_LOGIN_LIMIT,
   OWN_ID_START,
+  OWN_ID_MAX,
+  STARTUP_REPORT_WAIT_MS,
   createBlock,
+  creationPausedByEnv,
+  highestReportedOwnId,
+  waitsForReports,
   isOwnSource,
   mayAskUpstream,
   READINESS_MAX_AGE_SECONDS,
@@ -209,4 +214,38 @@ test("our own source is recognised however it is written", () => {
   for (const other of ["eqemu", "local", "", null, undefined, "eqdev2"]) {
     assert.equal(isOwnSource(other), false);
   }
+});
+
+test("creation held: paused by .env, or waiting for reports after a start", () => {
+  const base = {
+    signupMode: "open" as const, isPrimaryNode: true, isAdmin: true,
+    hasInviteAccess: true, loginCount: 0, limit: 20,
+  };
+  assert.equal(createBlock({ ...base, hold: "paused" }), "paused");
+  assert.equal(createBlock({ ...base, hold: "starting" }), "starting");
+  assert.equal(createBlock({ ...base, hold: null }), null);
+  assert.equal(createBlock({ ...base, isPrimaryNode: false, hold: "paused" }), "not_primary");
+
+  for (const v of ["1", "true", "YES", " on "]) assert.equal(creationPausedByEnv(v), true);
+  for (const v of [undefined, null, "", "0", "false", "no", "paused"]) assert.equal(creationPausedByEnv(v), false);
+
+  const start = 1_000_000;
+  // A node that has not reported since the start: wait.
+  assert.equal(waitsForReports({ startedAtMs: start, nowMs: start + 5_000, reportedAtMs: [start - 1, start + 1_000] }), true);
+  assert.equal(waitsForReports({ startedAtMs: start, nowMs: start + 5_000, reportedAtMs: [null] }), true);
+  // Everyone reported since: go.
+  assert.equal(waitsForReports({ startedAtMs: start, nowMs: start + 5_000, reportedAtMs: [start + 1, start + 2] }), false);
+  // No official nodes: go.
+  assert.equal(waitsForReports({ startedAtMs: start, nowMs: start + 5_000, reportedAtMs: [] }), false);
+  // A silent node holds creation for at most the wait.
+  assert.equal(waitsForReports({ startedAtMs: start, nowMs: start + STARTUP_REPORT_WAIT_MS, reportedAtMs: [null] }), false);
+});
+
+test("highest site-made id among node reports", () => {
+  assert.equal(highestReportedOwnId([]), 0);
+  assert.equal(highestReportedOwnId([null, undefined, 0]), 0);
+  assert.equal(highestReportedOwnId([OWN_ID_START + 45, OWN_ID_START + 40]), OWN_ID_START + 45);
+  // Outside the range: not an id this site gave out.
+  assert.equal(highestReportedOwnId([5, OWN_ID_MAX + 1, OWN_ID_START + 3]), OWN_ID_START + 3);
+  assert.equal(nextOwnId(Math.max(OWN_ID_START + 40, highestReportedOwnId([OWN_ID_START + 45]))), OWN_ID_START + 46);
 });

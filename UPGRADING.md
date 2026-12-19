@@ -193,7 +193,10 @@ re-checks config, migrations and images and changes nothing if all match.
   The timer will not move you back up to the version you left until a newer
   release appears or you upgrade by hand.
 - **Database:** rollbacks never touch the database. If a migration must be
-  undone, restore the pre-upgrade dump by hand:
+  undone, restore the pre-upgrade dump by hand. On the federation master,
+  follow the order in `docs/game-logins.md` ("After the main node was
+  restored from a backup") instead of running only this: game logins made
+  after the dump must not have their ids given out again.
 
   ```bash
   gunzip -c ~/eqemu-backups/pre-upgrade/pre-upgrade-<from>-to-<to>-<ts>.sql.gz \

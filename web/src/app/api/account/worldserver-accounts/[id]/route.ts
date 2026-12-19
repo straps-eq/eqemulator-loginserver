@@ -1,17 +1,17 @@
 import { NextRequest, NextResponse } from "next/server";
 import { getSession } from "@/lib/session";
-import { db, pool } from "@/lib/db";
+import { db } from "@/lib/db";
 import {
   loginServerAdmins,
   worldServerAdminLinks,
-  serverProfiles,
 } from "@/db/schema";
 import { eq, and } from "drizzle-orm";
 import { createScryptHash } from "@/lib/scrypt-verify";
 import { appendChangelog } from "@/lib/federation/changelog";
 import { encryptString } from "@/lib/federation/crypto";
 import { isPrimaryNode, WORLD_ACCOUNTS_ON_MASTER } from "@/lib/game-login-store";
-import { PROFILE_CHANGED_MESSAGE, ProfileHeldByOther, ProfileKeptElsewhere, ProfileNotAsShown, ownWorldIdsForAdmin, readExpectedProfileId, writeProfileForAdmin } from "@/lib/server-profile-store";
+import { PROFILE_CHANGED_MESSAGE, ProfileHeldByOther, ProfileKeptElsewhere, ProfileNotAsShown, readExpectedProfileId, writeProfileForAdmin } from "@/lib/server-profile-store";
+import { deleteWorldServerAccount } from "@/lib/account-deletion";
 import { profileKeptElsewhereMessage } from "@/lib/world-origin";
 
 // Verify the caller owns this admin account
@@ -192,21 +192,14 @@ export async function DELETE(
       return NextResponse.json({ error: WORLD_ACCOUNTS_ON_MASTER, code: "not_primary" }, { status: 409 });
     }
 
-    // A world keeps its owner when it reconnects (loginserver patch
-    // world_owner.py), and a world with an owner is refused to any other
-    // world server account. Deleting the account a world belongs to would
-    // leave that world refused to every account, so an account that still
-    // owns a world registered here is kept; an admin moves the world first.
-    const owned = await ownWorldIdsForAdmin(adminId);
-    if (owned.length > 0) {
-      const [names] = await pool.execute(
-        `SELECT short_name FROM login_world_servers WHERE id IN (${owned.map(() => "?").join(",")}) ORDER BY short_name LIMIT 5`,
-        owned
-      ) as unknown as [Array<{ short_name: string }>];
-      const list = names.map((n) => `"${n.short_name}"`).join(", ");
+    // Refused while any world row names this account as its owner, on
+    // whichever node the world was registered (lib/account-deletion.ts).
+    const result = await deleteWorldServerAccount(adminId);
+    if (!result.ok) {
+      const list = result.worlds.map((n) => `"${n}"`).join(", ");
       return NextResponse.json(
         {
-          error: `This account still owns ${owned.length === 1 ? "a world" : `${owned.length} worlds`} (${list}${owned.length > names.length ? ", ..." : ""}), `
+          error: `This account still owns ${result.count === 1 ? "a world" : `${result.count} worlds`} (${list}${result.count > result.worlds.length ? ", ..." : ""}), `
             + `so it was not deleted. A world keeps the account it was registered with. You can reset this account's password instead, `
             + `or ask an admin to move the world to another account first.`,
           code: "owns_worlds",
@@ -214,12 +207,7 @@ export async function DELETE(
         { status: 409 }
       );
     }
-
-    // Delete profile, link, then admin account
-    const profiles = await db.select({ id: serverProfiles.id }).from(serverProfiles).where(eq(serverProfiles.loginServerAdminId, adminId));
-    await db.delete(serverProfiles).where(eq(serverProfiles.loginServerAdminId, adminId));
-    await db.delete(worldServerAdminLinks).where(eq(worldServerAdminLinks.loginServerAdminId, adminId));
-    await db.delete(loginServerAdmins).where(eq(loginServerAdmins.id, adminId));
+    const profiles = result.profileIds.map((id) => ({ id }));
 
     // Changelog: local deletes only (not propagated per origin authority)
     for (const p of profiles) {

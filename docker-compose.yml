@@ -87,6 +87,8 @@ services:
       - RESEND_API_KEY=${RESEND_API_KEY:-}
       - RESEND_FROM_EMAIL=${RESEND_FROM_EMAIL:-}
       - FEDERATION_SYNC_SECRET=${FEDERATION_SYNC_SECRET:-}
+      # Set to 1 to stop new game logins being made (docs/game-logins.md, restore from a backup)
+      - GAME_LOGIN_CREATION_PAUSED=${GAME_LOGIN_CREATION_PAUSED:-}
       - FEDERATION_KEY_ENCRYPTION_SECRET=${FEDERATION_KEY_ENCRYPTION_SECRET:-}
       - METRICS_BEARER_TOKEN=${METRICS_BEARER_TOKEN:-}
       - PROMETHEUS_URL=http://prometheus:9090

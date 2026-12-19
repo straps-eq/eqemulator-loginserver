@@ -243,14 +243,18 @@ export interface CreateAccessInput {
   /** Game logins already linked to the website account, created or claimed. */
   loginCount: number;
   limit: number;
+  /** Creation is held on this node (creationHold in game-login-store.ts). */
+  hold?: "paused" | "starting" | null;
 }
 
-export type CreateBlock = "not_primary" | "invite_required" | "limit_reached";
+export type CreateBlock = "not_primary" | "paused" | "starting" | "invite_required" | "limit_reached";
 
 /** Why this website account cannot create a game login now, or null. */
 export function createBlock(input: CreateAccessInput): CreateBlock | null {
   // Only one node hands out ids, so two nodes can never issue the same one.
   if (!input.isPrimaryNode) return "not_primary";
+  // Held for everyone, admins and invite holders too.
+  if (input.hold) return input.hold;
   if (input.signupMode !== "open" && !input.isAdmin && !input.hasInviteAccess) return "invite_required";
   if (input.loginCount >= input.limit) return "limit_reached";
   return null;
@@ -258,6 +262,38 @@ export function createBlock(input: CreateAccessInput): CreateBlock | null {
 
 /** The largest id login_accounts.id can hold (INT UNSIGNED). */
 export const OWN_ID_MAX = 4_294_967_295;
+
+/** GAME_LOGIN_CREATION_PAUSED: "1", "true", "yes" or "on" (any case) pauses creation. */
+export function creationPausedByEnv(value: string | undefined | null): boolean {
+  return /^(1|true|yes|on)$/i.test(String(value ?? "").trim());
+}
+
+/** How long after the website starts it waits for every official node's report before creating logins. */
+export const STARTUP_REPORT_WAIT_MS = 10 * 60 * 1000;
+
+/**
+ * Whether creation still waits after a start: until every official node has
+ * reported since this website process started, for at most
+ * STARTUP_REPORT_WAIT_MS. The reports carry the highest site-made id each
+ * node holds; a database restored from a backup holds only older ones.
+ */
+export function waitsForReports(input: { startedAtMs: number; nowMs: number; reportedAtMs: Array<number | null> }): boolean {
+  if (input.nowMs - input.startedAtMs >= STARTUP_REPORT_WAIT_MS) return false;
+  return input.reportedAtMs.some((t) => t === null || t < input.startedAtMs);
+}
+
+/** The highest site-made id among node reports, ignoring values outside the range. */
+export function highestReportedOwnId(values: Array<number | null | undefined>): number {
+  let top = 0;
+  for (const v of values) {
+    const n = Number(v ?? 0);
+    if (Number.isInteger(n) && n >= OWN_ID_START && n <= OWN_ID_MAX && n > top) top = n;
+  }
+  return top;
+}
+
+/** Ids skipped above every known one when the main node is declared restored from a backup. */
+export const RECOVERY_ID_GAP = 10_000;
 
 /**
  * The next free id in our range, given the highest id already in it, or

@@ -5,13 +5,10 @@ import { db } from "@/lib/db";
 import {
   platformAccounts,
   platformAdmins,
-  accountLoginLinks,
-  worldServerAdminLinks,
-  serverProfiles,
-  loginServerAdmins,
 } from "@/db/schema";
 import { eq } from "drizzle-orm";
 import { removeIdentityAsAdmin } from "@/lib/provider-links";
+import { deleteWebsiteAccount } from "@/lib/account-deletion";
 
 // PUT — admin actions on an account
 export async function PUT(
@@ -159,15 +156,23 @@ export async function DELETE(
       return NextResponse.json({ error: "Only admins can delete an admin's account" }, { status: 403 });
     }
 
-    // Delete related data
-    await db.delete(platformAdmins).where(eq(platformAdmins.loginAccountId, accountId));
-    await db.delete(accountLoginLinks).where(eq(accountLoginLinks.platformAccountId, accountId));
-
-    // Delete worldserver admin links (but not the admin accounts themselves)
-    await db.delete(worldServerAdminLinks).where(eq(worldServerAdminLinks.platformAccountId, accountId));
-
-    // Delete platform account
-    await db.delete(platformAccounts).where(eq(platformAccounts.id, accountId));
+    // Its admin role and game login links go with it. Refused while it
+    // still manages a world server account: that link is the operator's
+    // only way to reach the account and its worlds on the site
+    // (lib/account-deletion.ts). The world server accounts are never
+    // deleted here.
+    const result = await deleteWebsiteAccount(accountId);
+    if (!result.ok) {
+      const names = result.accounts.length > 0 ? ` (${result.accounts.join(", ")}${result.count > result.accounts.length ? ", ..." : ""})` : "";
+      return NextResponse.json(
+        {
+          error: `This account manages ${result.count === 1 ? "a world server account" : `${result.count} world server accounts`}${names}, so it was not deleted. `
+            + `Move that link to the operator's other website account first (docs/game-logins.md, "Deleting accounts").`,
+          code: "manages_world_accounts",
+        },
+        { status: 409 }
+      );
+    }
 
     return NextResponse.json({ success: true });
   } catch (error) {

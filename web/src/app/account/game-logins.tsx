@@ -20,7 +20,7 @@ interface GameLogin {
 
 interface CreateInfo {
   allowed: boolean;
-  block: "not_primary" | "invite_required" | "limit_reached" | null;
+  block: "not_primary" | "paused" | "starting" | "invite_required" | "limit_reached" | null;
   message: string | null;
   count: number;
   limit: number;

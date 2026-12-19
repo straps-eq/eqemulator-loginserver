@@ -316,10 +316,10 @@ prove. The time moves after a failed pull too, so also check that those
 cycles went through:
 
 ```bash
-docker compose logs --since 3m web | grep -E "sync_data failed|sync_data error|row error|auto-sync: .*\\[" || echo "no sync errors"
+if logs="$(docker compose logs --since 3m web)"; then grep -E "sync_data failed|sync_data error|row error|auto-sync: .*\\[" <<<"$logs" || echo "no sync errors"; else echo "LOG NOT READ"; fi
 ```
 
-It must print `no sync errors`. A line it prints is looked at, and the
+It must print `no sync errors` (`LOG NOT READ` means the check did not run). A line it prints is looked at, and the
 check repeated after the next cycle, before the next step. Do the same check again after the websites are recreated for the
 sign-in keys. Then `rm -f ~/env-before-release` on both: it holds every
 secret in `.env`. Take a backup of both databases before the window in any
@@ -348,7 +348,7 @@ around.
 --    "LEFT JOIN world_server_origins o ON o.world_server_id = w.id".
 SELECT w.id, w.short_name, w.long_name, w.federation_source_node_id AS routed_through, NULL AS origin_node_id,
        w.is_server_trusted AS trusted, w.login_server_list_type_id AS list_type,
-       LEFT(SHA2(JSON_ARRAY(w.long_name, w.tag_description, w.login_server_list_type_id,
+       LEFT(SHA2(JSON_ARRAY(w.long_name, w.tag_description,
             w.is_server_trusted, w.note), 256), 12) AS world_fingerprint,
        w.login_server_admin_id AS owner_id, a.account_name AS owner,
        LEFT(SHA2(a.account_password, 256), 12) AS owner_fingerprint,
@@ -415,8 +415,8 @@ profile; otherwise it waits and is decided by hand.
 
 On the standby, also note the copies of the master's world server accounts
 (list 3, `source` = the master's node id there) whose name is not in the
-master's list 3. The sync keeps such a copy and reports it (`has not seen
-that node list them since this version started`); one is removed only after
+master's list 3. The sync keeps such a copy and reports it (`were not matched to one of its accounts since this version
+started`); one is removed only after
 the master has listed it at least once since the upgrade, the sync matched
 it to that account (exactly one copy under the name, nothing ambiguous),
 and the master then stopped listing it. Copies under a name held by two or
@@ -439,6 +439,39 @@ fingerprint) or link that is new, gone or different. Each of those is
 explained before the sync is turned back on.
 
 ### After the main node was restored from a backup
+
+Restoring the master's database, in this order:
+
+1. Pause the sync on the standbys (blank `FEDERATION_SYNC_SECRET`, as in
+   "While nodes are on different versions") so none of them takes the old
+   data from the master before it is reviewed. The master keeps hearing
+   their status reports, which the recovery needs.
+2. On the master, set `GAME_LOGIN_CREATION_PAUSED=1` in `.env` and recreate
+   the website (`docker compose up -d --no-deps web`). No game login can
+   then be made, not by admins or invite holders either, and the setting is
+   outside the database, so the restore does not undo it.
+3. If the master's current database can still be read, write down its
+   highest site-made id first:
+   `SELECT GREATEST(COALESCE(MAX(id), 0), (SELECT COALESCE(MAX(config_value + 0), 0) FROM platform_config WHERE config_key = 'game_login_last_id')) FROM login_accounts WHERE id >= 100000000;`
+4. Take the five lists ("Lists to keep for a release") on every standby and
+   copy out the tables named at the end of this section.
+5. Restore the database and start the website. After a start the site also
+   makes no game login until every official node has reported again (for
+   up to 10 minutes), and it never gives out an id any node has reported
+   holding.
+6. If the number from step 3 is higher than the restored mark, put it back
+   (`UPDATE platform_config SET config_value = '<number>' WHERE config_key =
+   'game_login_last_id';`, or insert the row if it is missing).
+7. Take the lists on the master, compare them with the standbys' and put
+   back by hand what should stay (worlds, owners, profiles, links, claims,
+   origins, banners in `uploads/banners`).
+8. Press the button described below and check the result: the id mark it
+   reports is above every id a node holds (it adds 10,000 more for logins
+   made after the backup that reached no node).
+9. Turn the standbys' sync back on, master first as in a release, and check
+   the Loginserver tab.
+10. Only then remove `GAME_LOGIN_CREATION_PAUSED` (or set it empty) and
+    recreate the website again.
 
 A backup is older than the standbys. After a restore the master holds, for
 some logins, the password from before the backup, and the standbys hold the
@@ -640,8 +673,9 @@ world server account that connects under its name, as it is today. That is
 how an operator attaches a world they set up before making an account.
 
 Because a world keeps its owner, the world server account it belongs to
-cannot be deleted on the account page while it owns a world registered on
-this node (the page says which, and offers a password reset instead).
+cannot be deleted on the account page while any world row names it as
+owner, wherever the world was registered (the page says which, and offers a
+password reset instead; see "Deleting accounts").
 Deleted, it would leave the world refused to every other account. Earlier
 versions allowed it, so before the release list the worlds whose owner names
 no account at all:
@@ -655,7 +689,9 @@ SELECT w.id, w.short_name, w.login_server_admin_id AS missing_account
 ```
 
 Each of them would be refused to every world server account that connects
-under its name. Give it to the operator's current account with the
+under its name. Run it once more without the last line to see copies of
+other nodes' worlds whose owner number names no account here; those are
+looked at, not changed blindly (the number may be the other node's). Give it to the operator's current account with the
 `UPDATE` above (with `login_server_admin_id = <missing_account>` in place of
 `= 0`), or set it to 0 so the operator's next connection with a valid
 account claims it.
@@ -719,8 +755,9 @@ the list has to pass five checks first.
    different people. Leave such a world out of the list: its record on the
    standby stays as it is, and its operator goes on managing it there.
 4. **Its world details are the same on both nodes, and it is one world on
-   each.** The same `world_fingerprint` in list 1 (long name, tag, list
-   type, trust, note): once its origin is recorded the master's details are
+   each.** The same `world_fingerprint` in list 1 (long name, tag, trust,
+   note; the list type is left out because each node sets it from the
+   world's population every minute): once its origin is recorded the master's details are
    written over the standby's. And its short name is on exactly one row on
    each node (the database compares names without case and trailing
    spaces): a name held by two rows on either side is left out until it is
@@ -979,3 +1016,27 @@ Server owners, admins and moderators get a code by email every time they sign
 in. An account whose email is not confirmed (one made with Microsoft) is asked
 to confirm it before it can add a world server account or be given a role.
 The confirmation link works only while that same account is signed in.
+
+### Deleting accounts
+
+A world keeps the world server account it registered with, and a world that
+has an owner is refused to every other world server account. So:
+
+- A world server account that any world row names as its owner, on this
+  node or as the copy of another node's world, is not deleted from the
+  account page. The page names the worlds and offers a password reset
+  instead. To retire such an account, first give its worlds to the
+  operator's other world server account by hand ("Who owns a world").
+- A website account that still manages a world server account is not
+  deleted from the admin page: that link is the only way its operator
+  reaches the account and its worlds on the site, and one world server
+  account has one link. Move the link first, to the operator's other
+  website account, on the master:
+
+  ```sql
+  UPDATE world_server_admin_links SET platform_account_id = <new website account id>
+   WHERE login_server_admin_id = <world server account id> AND platform_account_id = <old website account id>;
+  ```
+
+  The standby takes the change at its next sync. Deleting a website account
+  never deletes its world server accounts.
