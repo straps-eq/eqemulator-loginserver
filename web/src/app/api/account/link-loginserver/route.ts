@@ -60,9 +60,9 @@ export async function POST(request: NextRequest) {
           .from(loginAccounts)
           .where(eq(loginAccounts.accountName, username));
 
-        if (lsAccounts.length > 0) {
-          matched = lsAccounts[0];
-        }
+        // The API checked the "local" account of this name, so that is the
+        // one to link, not another source's login with the same name.
+        matched = lsAccounts.find((a) => a.sourceLoginserver === "local") ?? null;
       }
     }
 
@@ -100,7 +100,13 @@ export async function POST(request: NextRequest) {
           .where(eq(loginAccounts.id, upstreamId))
           .limit(1);
 
-        if (cached.length > 0) {
+        // Only the upstream login that was just verified: if the id is held
+        // by a different login here, there is nothing safe to link.
+        if (
+          cached.length > 0 &&
+          cached[0].sourceLoginserver === "eqemu" &&
+          cached[0].accountName.toLowerCase() === String(username).toLowerCase()
+        ) {
           matched = cached[0];
         }
       }
