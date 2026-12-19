@@ -21,6 +21,12 @@ world to another account is done on the website by an admin.
 A world registered on this connection gets its owner in the INSERT, as
 before.
 
+A world that has an owner is not listed for a connection that proved a
+different world server account: that is somebody else's server using the
+name. It is refused and logged with both account ids. A connection without
+credentials is still listed, as it is today, so worlds that never set up a
+login keep working.
+
 Usage: world_owner.py <EQEmu source root>
 """
 import sys
@@ -54,6 +60,7 @@ new = '''	// Update the last login date and IP address, and nothing else. The ro
 	// in one case only: the world has no owner and this connection proved a
 	// world server account. The statement checks that itself, so an owner on
 	// record is never cleared and never replaced from here.
+	// (A different owner was refused above.)
 	if (c.admin_id != 0 && world.login_server_admin_id != c.admin_id) {
 		if (world.login_server_admin_id == 0) {
 			auto owner_result = database.QueryDatabase(
@@ -80,19 +87,50 @@ new = '''	// Update the last login date and IP address, and nothing else. The ro
 				);
 			}
 		}
-		else {
-			LogWarning(
-				"World [{}] id [{}] connected with world server account id [{}] but belongs to account id [{}] | owner not changed",
-				world.short_name,
-				world.id,
-				c.admin_id,
-				world.login_server_admin_id
-			);
-		}
 	}
 '''
 assert s.count(old) == 1, "last-login update not found exactly once"
 s = s.replace(old, new)
+
+lookup = "	auto world = LoginWorldServersRepository::GetFromWorldContext(database, c);\n"
+refuse = lookup + '''
+	// A world that has an owner is not listed for a connection that proved a
+	// different world server account. A connection without credentials is
+	// still listed, as before.
+	if (world.id && world.login_server_admin_id != 0 && c.admin_id != 0 &&
+		world.login_server_admin_id != c.admin_id) {
+		LogError(
+			"World [{}] id [{}] belongs to world server account id [{}] and a connection from [{}] signed in with account id [{}] | refused, not listed",
+			world.short_name,
+			world.id,
+			world.login_server_admin_id,
+			m_connection->Handle()->RemoteIP(),
+			c.admin_id
+		);
+		m_is_server_authorized_to_list = false;
+		return;
+	}
+'''
+assert s.count(lookup) == 1, "world lookup not found exactly once"
+s = s.replace(lookup, refuse)
 assert "LoginWorldServersRepository::UpdateOne" not in s, "a whole-row write of a world is left"
 open(path, "w").write(s)
+
+# The API's server list (read by the website and passed to the other nodes)
+# shows the same worlds as the in-game list: a connection that was refused,
+# here or by the duplicate-name check, is not one of them.
+api_path = f"{root}/loginserver/loginserver_webserver.cpp"
+a = open(api_path).read()
+api_old = """				for (const auto &s: server.server_manager->GetWorldServers()) {
+					Json::Value row;
+					row["server_long_name"]    = s->GetServerLongName();"""
+api_new = """				for (const auto &s: server.server_manager->GetWorldServers()) {
+					if (!s->IsAuthorizedToList()) {
+						continue;
+					}
+					Json::Value row;
+					row["server_long_name"]    = s->GetServerLongName();"""
+assert a.count(api_old) == 1, "API server list loop not found exactly once"
+a = a.replace(api_old, api_new)
+open(api_path, "w").write(a)
 print("world owner patch applied")

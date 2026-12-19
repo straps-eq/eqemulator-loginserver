@@ -163,12 +163,15 @@ RUN python3 /tmp/auto_register_id.py /build/source \
 # Patch: a connection updates when and from where a world last connected and
 # nothing else. Its owner is set when it is registered, or when it has none
 # and the connection proves a world server account; an owner on record is
-# never cleared or replaced by a reconnect. Details in the script.
+# never cleared or replaced by a reconnect, and a connection that proves a
+# different account than the owner's is not listed. Details in the script.
 COPY patches/world_owner.py /tmp/world_owner.py
 RUN python3 /tmp/world_owner.py /build/source \
  && ! grep -n 'LoginWorldServersRepository::UpdateOne' /build/source/loginserver/*.cpp \
  && ! grep -n 'world.login_server_admin_id = c.admin_id' /build/source/loginserver/world_server.cpp \
- && grep -c 'WHERE id = {} AND login_server_admin_id = 0' /build/source/loginserver/world_server.cpp | grep -qx 1
+ && grep -c 'WHERE id = {} AND login_server_admin_id = 0' /build/source/loginserver/world_server.cpp | grep -qx 1 \
+ && grep -c 'refused, not listed' /build/source/loginserver/world_server.cpp | grep -qx 1 \
+ && grep -c 'IsAuthorizedToList' /build/source/loginserver/loginserver_webserver.cpp | grep -qx 1
 
 # Patch: the in-game server list shows population bands like the website
 # ("Ascendant (Medium)") and never sends the real player count. Off with

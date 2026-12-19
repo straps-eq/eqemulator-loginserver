@@ -386,8 +386,11 @@ updates the time and address of its last connection and nothing else:
 
 - A world that connects without an account, or with a wrong password, keeps
   its owner.
-- A world that connects with a different world server account keeps its
-  owner, and the loginserver logs a warning (`owner not changed`).
+- A world that connects with a different, valid world server account is
+  refused and not listed: that is someone else's server using the name. The
+  loginserver logs `refused, not listed` with both account ids. A connection
+  without an account is still listed, so worlds that never set up a login
+  keep working.
 - A world that has no owner gets one the first time it connects with a valid
   world server account.
 
