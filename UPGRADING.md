@@ -119,7 +119,13 @@ What it does, in order (stops at the first problem):
    previous website image does not have it. The older website's housekeeping
    would delete rows the new one keeps (profiles without a world id, copies
    of worlds a peer dropped). The new version stays running and the result is
-   `needs_operator` with the failed check: fix it in place.
+   `needs_operator` with the failed check: fix it in place. Until a later run
+   finds the node healthy, the timer keeps reporting `needs_operator` instead
+   of "up to date". These rules are in the new `deploy.sh`; the run that
+   installs a release is done by the `deploy.sh` already on the node, so the
+   first upgrade to a release with such a migration is run with that
+   release's own `deploy.sh` (see "Releasing" in the pull request that adds
+   the migration, and below).
 9. **Report** to `state/updater-status.json` (and Discord if configured).
 
 Exit codes: `0` ok / up to date / pending, `1` failed (nothing changed),
@@ -136,6 +142,19 @@ re-checks config, migrations and images and changes nothing if all match.
 
 - **Automatic:** see step 8. The failed version is remembered and the timer
   will not retry it; a newer release or a manual run clears that.
+- **Run a release with its own `deploy.sh`:** the timer runs the copy on the
+  node, which is replaced only during the upgrade. To have a new release's
+  rules (for example its rollback guard) apply to its own installation, turn
+  the timer off (`auto=false` in `updater.conf`), then:
+
+  ```bash
+  curl -fsSL https://raw.githubusercontent.com/straps-eq/eqemulator-loginserver/vX.Y.Z/scripts/deploy.sh -o ~/deploy-X.Y.Z.sh
+  EQEMU_DIR=/opt/eqemu bash ~/deploy-X.Y.Z.sh X.Y.Z --dry-run
+  EQEMU_DIR=/opt/eqemu bash ~/deploy-X.Y.Z.sh X.Y.Z
+  ```
+
+  It still checks the release's signature and digests itself. Afterwards the
+  node's own `scripts/deploy.sh` is the new one.
 - **Undo the last upgrade:** `scripts/deploy.sh --rollback` (add `--dry-run`
   to see what it would restore). Works for the first managed upgrade too,
   using the `:previous` images. After a release with
@@ -147,6 +166,10 @@ re-checks config, migrations and images and changes nothing if all match.
 - **Test the automatic rollback:** `scripts/deploy.sh <version> --test-rollback`
   installs the release, then fails the health gates on purpose, so you can watch
   the automatic rollback put the previous version back. Manual runs only.
+  For a release whose migration is marked `-- no-automatic-web-rollback`,
+  the forced failure ends in `needs_operator` with the new version still
+  running, not in a rollback; run that test only before such a release, on a
+  copy.
 - **Go to an older signed release:** `scripts/deploy.sh 1.7.0 --allow-downgrade`.
   The timer will not move you back up to the version you left until a newer
   release appears or you upgrade by hand.

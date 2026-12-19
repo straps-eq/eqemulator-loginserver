@@ -525,26 +525,27 @@ async function handleSyncData(req: NextRequest) {
   const { dedupeLiveServers } = await import("@/lib/loginserver-api");
   const apiUrl = process.env.LOGINSERVER_API_URL || "http://loginserver:6000";
   const token = process.env.LOGINSERVER_API_TOKEN || "";
-  const liveServers: Record<string, unknown>[] = await new Promise((resolve) => {
+  const { parseServerList } = await import("@/lib/federation/sync-accounts");
+  // null: this node's loginserver list could not be read (sent as
+  // live_servers_known: false, so the receiver keeps what it had).
+  const liveRead: Record<string, unknown>[] | null = await new Promise((resolve) => {
     const r = http.get(`${apiUrl}/v1/servers/list`, {
       headers: { Authorization: `Bearer ${token}` },
     }, (res) => {
       let data = "";
       res.on("data", (chunk: string) => data += chunk);
       res.on("end", () => {
-        try {
-          const json = JSON.parse(data);
-          // Strip local_ip (private LAN) but keep remote_ip (public, needed for client server list)
-          const safe = (Array.isArray(json) ? json : []).map(
-            ({ local_ip, ...rest }: Record<string, unknown>) => rest
-          );
-          resolve(dedupeLiveServers(safe));
-        } catch { resolve([]); }
+        const list = parseServerList(res.statusCode, data);
+        if (list === null) { resolve(null); return; }
+        // Strip local_ip (private LAN) but keep remote_ip (public, needed for client server list)
+        resolve(dedupeLiveServers(list.map(({ local_ip, ...rest }) => rest)));
       });
     });
-    r.on("error", () => resolve([]));
-    r.setTimeout(5000, () => { r.destroy(); resolve([]); });
+    r.on("error", () => resolve(null));
+    r.setTimeout(5000, () => { r.destroy(); resolve(null); });
   });
+  const liveServers: Record<string, unknown>[] = liveRead ?? [];
+  const liveKnown = liveRead !== null;
 
   // Export platform accounts (identity anchors)
   const platAccounts = !wants("platform_accounts") ? [] : await db
@@ -635,6 +636,7 @@ async function handleSyncData(req: NextRequest) {
       stable_hash: stableHash,
       volatile_hash: volatileHash,
       live_servers: liveServers,
+      live_servers_known: liveKnown,
       timestamp: Date.now(),
     };
     const signature = await signMessage(
@@ -665,6 +667,7 @@ async function handleSyncData(req: NextRequest) {
     // Said only when the links were really sent.
     complete: givesGameLogins ? ["login_links"] : [],
     live_servers: liveServers,
+    live_servers_known: liveKnown,
     timestamp: Date.now(),
   });
 }

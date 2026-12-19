@@ -86,6 +86,10 @@ UPDATER_HOME="${UPDATER_HOME:-$HOME/eqemu-updater}"
 STATUS_FILE="$STATE_DIR/updater-status.json"
 HIGHEST_FILE="$STATE_DIR/updater-highest-version"
 BLOCKED_FILE="$STATE_DIR/updater-blocked-version"
+# Written when an upgrade failed its checks and was deliberately not rolled
+# back; cleared by a successful run. While it exists the timer reports
+# needs_operator instead of "up to date".
+UNHEALTHY_FILE="$STATE_DIR/updater-unhealthy"
 VERSIONS_FILE="$EQEMU_DIR/versions.env"
 VERSIONS_PREV="$EQEMU_DIR/versions.env.previous"
 LOCK_FILE="$EQEMU_DIR/.upgrade.lock"
@@ -98,7 +102,7 @@ E_ROLLED_BACK=7; E_NEEDS_OPERATOR=8
 MODE=""; REQ_VERSION=""; OPT_NOW=0; OPT_DOWNGRADE=0; DRY_RUN=0; SKIP_PRECHECK=0; OPT_TEST_ROLLBACK=0
 TMP=""; STAGE=""; SNAP=""
 FINALIZED=0; CHANGED=0; ROLLING_BACK=0
-CONFIG_SWAPPED=0; NGINX_CHANGED=0; RESTARTED=0; ROLLBACK_REFUSED=0; UNSAFE_WHY=""
+CONFIG_SWAPPED=0; NGINX_CHANGED=0; RESTARTED=0; ROLLBACK_REFUSED=0; UNSAFE_WHY=""; RUN_TARGET=""
 CUR_VERSION=""; CUR_SOURCE=""; FIRST_RUN=0; PREV_COMMIT=""; PREV_HEAD_REF=""
 TAG_COMMIT=""; RESTART_SINCE=""
 ST_VERSION=""; ST_PREV_VERSION=""; ST_PENDING=""; ST_SCHEMA=""
@@ -272,6 +276,7 @@ finish() {
   if [ "$code" = 0 ]; then log "$result${msg:+: $msg}"; else log "RESULT $result (exit $code)${msg:+: $msg}"; err="$msg"; fi
   # The timer repeats every 15 min: only notify when the outcome changes.
   if [ "$MODE" = auto ] && [ "$(status_get last_result)" = "$result" ] && [ "$(status_get last_error)" = "$err" ]; then same=1; fi
+  if [ "$result" = ok ] && [ "$DRY_RUN" = 0 ]; then rm -f "$UNHEALTHY_FILE"; fi
   write_status "$result" "$err"
   if [ "$same" = 0 ] && [ "$DRY_RUN" = 0 ]; then
     case "$result" in
@@ -306,6 +311,7 @@ on_exit() {
         notify "rolled_back: unexpected error (exit $rc)"
         rc=$E_ROLLED_BACK
       else
+        [ "$ROLLBACK_REFUSED" = 1 ] && record_refused_rollback "unexpected error (exit $rc)"
         write_status needs_operator "unexpected error (exit $rc) and rollback failed${HEALTH_ERR:+: $HEALTH_ERR}"
         notify "needs_operator: unexpected error (exit $rc) and rollback failed${HEALTH_ERR:+: $HEALTH_ERR}"
         rc=$E_NEEDS_OPERATOR
@@ -592,7 +598,23 @@ loginserver_health() {
   return 0
 }
 
-node_health() { HEALTH_ERR=""; web_health "${1:-}" && loginserver_health; }
+# The loginserver reads the eqemulator.net switch from platform_config with its
+# own database user, which the website cannot check for it. Required once
+# migration 017 is recorded; a failed query is reported, not ignored.
+loginserver_grant_health() {
+  local n
+  n="$(db_query "SELECT COUNT(*) FROM information_schema.TABLES WHERE table_schema=DATABASE() AND table_name='schema_migrations'" 2>/dev/null)" \
+    || { HEALTH_ERR="cannot query information_schema for the loginserver grant check"; return 1; }
+  [ "$n" = 0 ] && return 0
+  n="$(db_query "SELECT COUNT(*) FROM schema_migrations WHERE filename='017_login_proof_and_upstream_switch.sql'" 2>/dev/null)" \
+    || { HEALTH_ERR="cannot read schema_migrations for the loginserver grant check"; return 1; }
+  [ "$n" = 0 ] && return 0
+  n="$(db_query "SELECT COUNT(*) FROM information_schema.TABLE_PRIVILEGES WHERE table_name='platform_config' AND grantee LIKE '%eqemu_ls%' AND privilege_type='SELECT'" 2>/dev/null)" \
+    || { HEALTH_ERR="cannot read the loginserver's grants"; return 1; }
+  [ "$n" != 0 ] || { HEALTH_ERR="eqemu_ls has no SELECT on platform_config (migration 017 grant missing)"; return 1; }
+}
+
+node_health() { HEALTH_ERR=""; web_health "${1:-}" && loginserver_health && loginserver_grant_health; }
 
 wait_web() { # TIMEOUT EXPECTED_SCHEMA
   local end=$((SECONDS + $1))
@@ -1135,10 +1157,18 @@ pull_and_verify_images() {
 # website again by itself.
 web_rollback_unsafe() { # -> 0 (and UNSAFE_WHY) when the old website must not be restarted
   UNSAFE_WHY=""
-  [ -n "$STAGE" ] && [ -d "$STAGE/tree/web/migrations" ] || return 1
-  local f n img="" marked=""
+  if [ -z "$STAGE" ] || [ ! -d "$STAGE/tree/web/migrations" ]; then
+    UNSAFE_WHY="the release's migrations are not at hand, so it is not known whether the previous website may run on this database"
+    return 0
+  fi
+  local f n rc img="" marked=""
   for f in "${M_MIGRATIONS[@]}"; do
-    grep -q '^-- no-automatic-web-rollback' "$STAGE/tree/web/migrations/$f" 2>/dev/null || continue
+    rc=0; grep -q '^-- no-automatic-web-rollback' "$STAGE/tree/web/migrations/$f" 2>/dev/null || rc=$?
+    if [ "$rc" = 1 ]; then continue; fi
+    if [ "$rc" != 0 ]; then
+      UNSAFE_WHY="migration $f could not be read to check whether the previous website may run on this database"
+      return 0
+    fi
     n="$(db_query "SELECT COUNT(*) FROM schema_migrations WHERE filename='$f'" 2>/dev/null || true)"
     # Not readable: assume it was applied.
     [ "$n" = 0 ] && continue
@@ -1156,6 +1186,15 @@ web_rollback_unsafe() { # -> 0 (and UNSAFE_WHY) when the old website must not be
     fi
   done
   return 1
+}
+
+# The new version stays: record it as running, do not retry it by timer, and
+# keep reporting needs_operator until a run sees the node healthy.
+record_refused_rollback() { # WHY
+  [ -n "$RUN_TARGET" ] || return 0
+  ST_VERSION="$RUN_TARGET"; ST_PENDING=""; ST_PREV_VERSION="$CUR_VERSION"
+  echo "$RUN_TARGET" >"$BLOCKED_FILE" 2>/dev/null || true
+  printf '%s\n' "$RUN_TARGET: $1" >"$UNHEALTHY_FILE" 2>/dev/null || true
 }
 
 # Restore versions.env.previous (falling back to :previous tags for any digest
@@ -1273,6 +1312,20 @@ main() {
   if [ "$MODE" = rollback ]; then do_rollback_mode; fi
   [ -n "$CUR_VERSION" ] || finish needs_operator "$E_PREFLIGHT" "cannot determine the running version (no versions.env, no image label, no git tag)"
 
+  # After an upgrade that failed its checks and was kept (no automatic
+  # rollback), the timer says so until the node is healthy again.
+  if [ "$MODE" = auto ] && [ -f "$UNHEALTHY_FILE" ] && [ "$DRY_RUN" = 0 ]; then
+    local was
+    was="$(head -c 500 "$UNHEALTHY_FILE" 2>/dev/null || true)"
+    if node_health ""; then
+      rm -f "$UNHEALTHY_FILE"
+      log "node is healthy again after: $was"
+    else
+      ST_VERSION="$CUR_VERSION"
+      finish needs_operator "$E_NEEDS_OPERATOR" "still not healthy after a kept upgrade ($was): $HEALTH_ERR"
+    fi
+  fi
+
   # ── 1a. Decide the target from signed manifests ──
   local target
   if [ "$MODE" = auto ]; then
@@ -1311,6 +1364,8 @@ main() {
     ST_PENDING="$target"
     jump_allowed "$CUR_VERSION" "$target" || warn "$CUR_VERSION -> $target exceeds max_jump=$CF_MAX_JUMP (manual run: continuing)"
   fi
+
+  RUN_TARGET="$target"
 
   # ── 1b. Version policy ──
   local highest=""
@@ -1401,7 +1456,7 @@ main() {
     finish rolled_back "$E_ROLLED_BACK" "upgrade to $target failed ($why); rolled back to $CUR_VERSION"
   fi
   if [ "$ROLLBACK_REFUSED" = 1 ]; then
-    ST_VERSION="$target"; ST_PENDING=""; ST_PREV_VERSION="$CUR_VERSION"
+    record_refused_rollback "health check failed ($why)"
     finish needs_operator "$E_NEEDS_OPERATOR" "$target installed but a health check failed ($why); $HEALTH_ERR"
   fi
   finish needs_operator "$E_NEEDS_OPERATOR" "upgrade to $target failed ($why) and the rollback failed: $HEALTH_ERR"

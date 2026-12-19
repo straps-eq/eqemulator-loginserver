@@ -158,12 +158,36 @@ export async function storeNodeStatus(
   // must not stop the rest of the report from being stored. A node that
   // sends none (an older version) has its last numbers cleared.
   const credentials = parseCredentialReport(report.credentials);
+  const credentialValues = [credentials?.maxRev ?? null, credentials?.heldBack ?? null, credentials?.ownIdMax ?? null];
+
+  // Everything in one statement where the columns exist, so the numbers and
+  // last_status_at always describe the same report.
+  if (!statusColumnsMissing()) {
+    try {
+      await pool.execute(
+        `UPDATE federation_nodes
+            SET credential_max_rev = ?, credentials_held_back = ?, own_login_id_max = ?,
+                software_version = COALESCE(?, software_version),
+                federation_protocol = ?,
+                updater_status = ?,
+                last_status_at = NOW()
+          WHERE id = ?`,
+        [...credentialValues, version, protocol, updater ? JSON.stringify(updater) : null, nodeId]
+      );
+      statusColumnsMissingAt = 0;
+      return;
+    } catch (err) {
+      if (!isUnknownColumn(err)) throw err;
+      // A column is missing: store what can be stored, piece by piece.
+    }
+  }
+
   try {
     await pool.execute(
       `UPDATE federation_nodes
           SET credential_max_rev = ?, credentials_held_back = ?, own_login_id_max = ?
         WHERE id = ?`,
-      [credentials?.maxRev ?? null, credentials?.heldBack ?? null, credentials?.ownIdMax ?? null, nodeId]
+      [...credentialValues, nodeId]
     );
   } catch (err) {
     if (!isUnknownColumn(err)) throw err;

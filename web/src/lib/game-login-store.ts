@@ -579,6 +579,8 @@ export interface PasswordOrderView {
   nodes: Array<{ id: number; name: string; order: PasswordOrder; heldBack: number | null }>;
   /** The nodes the last recovery went ahead without. */
   leftOut: Array<{ id: number; name: string }>;
+  /** The stored list of nodes left out could not be read; the page says so. */
+  leftOutUnreadable: boolean;
 }
 
 /** The number the last "restored from a backup" gave every login. */
@@ -604,24 +606,29 @@ export async function getPasswordOrder(): Promise<PasswordOrderView> {
   const peers = await reportedCredentials();
   const recoveryRev = await lastRecoveryRev();
   let leftOut: Array<{ id: number; name: string }> = [];
+  let leftOutUnreadable = false;
   if (recoveryRev !== null) {
     try {
       const rows = await query<{ v: string | null }>(
         `SELECT config_value AS v FROM platform_config WHERE config_key = ?`, [SETTING_RECOVERY_LEFT_OUT]
       );
       const parsed = JSON.parse(rows[0]?.v || "[]");
-      if (Array.isArray(parsed)) {
-        leftOut = parsed
-          .filter((n) => n && Number.isInteger(n.id) && typeof n.name === "string")
-          .map((n) => ({ id: n.id, name: n.name }));
-      }
-    } catch {}
+      if (!Array.isArray(parsed)) throw new Error("not a list");
+      leftOut = parsed
+        .filter((n) => n && Number.isInteger(n.id) && typeof n.name === "string")
+        .map((n) => ({ id: n.id, name: n.name }));
+      if (leftOut.length !== parsed.length) leftOutUnreadable = true;
+    } catch (err) {
+      leftOutUnreadable = true;
+      console.warn(`[game-logins] the list of nodes the last restore went without could not be read:`, err);
+    }
   }
   return {
     ownMaxRev: own.maxRev,
     recoveryRev,
     nodes: peers.map((p) => ({ id: p.id, name: p.name, order: passwordOrderOf(own.maxRev, p, 180, recoveryRev), heldBack: p.heldBack })),
     leftOut,
+    leftOutUnreadable,
   };
 }
 

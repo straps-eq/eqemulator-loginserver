@@ -267,7 +267,7 @@ Signature payload = timestamp + method + path + body
 
 | Method | Path | Auth | Purpose |
 |--------|------|------|---------|
-| GET | `/v1/servers/list` | Read token | List all connected world servers (JSON) |
+| GET | `/v1/servers/list` | Read token | List the connected world servers that are allowed to be listed (JSON). A refused connection is not in it. No worlds: `{"message":"There were no results found"}` |
 | POST | `/v1/account/create` | Write token | Create a local loginserver account |
 | POST | `/v1/account/create/external` | Write token | Create an LSPX account with external ID |
 | POST | `/v1/account/credentials/validate/local` | Read token | Validate local account credentials |

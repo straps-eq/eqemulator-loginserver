@@ -9,8 +9,11 @@ import { cacheGet, cacheSet } from "@/lib/redis";
 import { OWN_ID_START } from "@/lib/game-login";
 
 const HELD_BACK_KEY = "fed:credentials_held_back";
-// As long as the sync remembers that it has applied the master's data.
-const HELD_BACK_TTL_SECONDS = 7 * 24 * 3600;
+// A little longer than the sync remembers that it has applied the master's
+// data (SYNC_HASH_TTL_SECONDS, 7 days): when that runs out the next sync
+// applies everything again and writes this anew, so it is never missing while
+// the node syncs.
+const HELD_BACK_TTL_SECONDS = 7 * 24 * 3600 + 3600;
 
 /** Called by the sync after it has gone through the master's game logins. */
 export async function noteHeldBack(count: number): Promise<void> {

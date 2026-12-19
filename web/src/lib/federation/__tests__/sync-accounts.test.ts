@@ -12,6 +12,7 @@ import {
   parseCredentialReport,
   parsePasswordUpdate,
   parseRev,
+  parseServerList,
   parseSyncedAccount,
   passwordOrderOf,
   planAccountWrite,
@@ -150,18 +151,31 @@ test("a standby reports nothing newer, is ahead, has or has not taken a recovery
 test("a recovery covers only the nodes that reported just now", () => {
   const names = (list: Array<{ name: string }>) => list.map((p) => p.name);
   assert.deepEqual(names(nodesNotCovered([
-    { name: "a", maxRev: 5, ownIdMax: 0, reportedSecondsAgo: 10 },
-    { name: "b", maxRev: null, ownIdMax: 0, reportedSecondsAgo: 10 },
-    { name: "c", maxRev: 5, ownIdMax: 0, reportedSecondsAgo: null },
-    { name: "d", maxRev: 5, ownIdMax: 0, reportedSecondsAgo: 181 },
-    { name: "e", maxRev: 0, ownIdMax: 100000004, reportedSecondsAgo: 180 },
+    { name: "a", maxRev: 5, heldBack: 0, ownIdMax: 0, reportedSecondsAgo: 10 },
+    { name: "b", maxRev: null, heldBack: 0, ownIdMax: 0, reportedSecondsAgo: 10 },
+    { name: "c", maxRev: 5, heldBack: 0, ownIdMax: 0, reportedSecondsAgo: null },
+    { name: "d", maxRev: 5, heldBack: 0, ownIdMax: 0, reportedSecondsAgo: 181 },
+    { name: "e", maxRev: 0, heldBack: 3, ownIdMax: 100000004, reportedSecondsAgo: 180 },
     // A report without the id mark, or with one outside the range, is not complete.
-    { name: "f", maxRev: 5, ownIdMax: null, reportedSecondsAgo: 10 },
-    { name: "g", maxRev: 5, ownIdMax: 12, reportedSecondsAgo: 10 },
+    { name: "f", maxRev: 5, heldBack: 0, ownIdMax: null, reportedSecondsAgo: 10 },
+    { name: "g", maxRev: 5, heldBack: 0, ownIdMax: 12, reportedSecondsAgo: 10 },
     // A number further ahead than a year is not believable.
-    { name: "h", maxRev: 1_000_000 + 400 * 86400, ownIdMax: 0, reportedSecondsAgo: 10 },
-  ], 180, 1_000_000)), ["b", "c", "d", "f", "g", "h"]);
+    { name: "h", maxRev: 1_000_000 + 400 * 86400, heldBack: 0, ownIdMax: 0, reportedSecondsAgo: 10 },
+    // Fresh, with the other two numbers, but no held-back count (before its first sync): not complete.
+    { name: "i", maxRev: 5, heldBack: null, ownIdMax: 0, reportedSecondsAgo: 10 },
+  ], 180, 1_000_000)), ["b", "c", "d", "f", "g", "h", "i"]);
   assert.deepEqual(nodesNotCovered([]), []);
+});
+
+test("the loginserver's empty server list is no worlds, not unknown", () => {
+  assert.deepEqual(parseServerList(200, '{"message":"There were no results found"}'), []);
+  assert.deepEqual(parseServerList(200, "null"), []);
+  assert.deepEqual(parseServerList(200, '[{"server_short_name":"a"}]'), [{ server_short_name: "a" }]);
+  assert.equal(parseServerList(200, '{"message":"something else"}'), null);
+  assert.equal(parseServerList(200, '{"message":"There were no results found","x":1}'), null);
+  assert.equal(parseServerList(200, "not json"), null);
+  assert.equal(parseServerList(401, '{"message":"There were no results found"}'), null);
+  assert.equal(parseServerList(undefined, "[]"), null);
 });
 
 test("a standby takes the master's copy, with the flag when it sends one", () => {

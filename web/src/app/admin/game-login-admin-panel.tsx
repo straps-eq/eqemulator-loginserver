@@ -30,6 +30,7 @@ interface PanelData {
     recoveryRev?: number | null;
     nodes: Array<{ id: number; name: string; order: "no_newer" | "ahead" | "recovery_pending" | "recovery_reported" | "unknown"; heldBack: number | null }>;
     leftOut?: Array<{ id: number; name: string }>;
+    leftOutUnreadable?: boolean;
   };
   isPrimaryNode: boolean;
   maxLimit: number;
@@ -69,15 +70,19 @@ export function GameLoginAdminPanel() {
   const [confirmRecover, setConfirmRecover] = useState(false);
   const [notReporting, setNotReporting] = useState<Array<{ id: number; name: string }>>([]);
 
-  const load = useCallback(async () => {
+  // keepEdits: a background refresh, which leaves the settings fields as the
+  // admin may be typing in them.
+  const load = useCallback(async (keepEdits = false) => {
     try {
       const res = await fetch("/api/admin/game-logins");
       if (res.ok) {
         const d = (await res.json()) as PanelData;
         setData(d);
-        setSignupMode(d.settings.signupMode);
-        setLimit(String(d.settings.limit));
-        setPrefixHint(d.settings.prefixHint);
+        if (!keepEdits) {
+          setSignupMode(d.settings.signupMode);
+          setLimit(String(d.settings.limit));
+          setPrefixHint(d.settings.prefixHint);
+        }
       }
     } catch {}
     setLoading(false);
@@ -92,7 +97,7 @@ export function GameLoginAdminPanel() {
   const waitingOnRestore = !!data?.passwordOrder?.nodes.some((n) => n.order === "recovery_pending");
   useEffect(() => {
     if (!waitingOnRestore) return;
-    const t = setInterval(() => { load(); }, 20_000);
+    const t = setInterval(() => { load(true); }, 20_000);
     return () => clearInterval(t);
   }, [waitingOnRestore, load]);
 
@@ -292,7 +297,12 @@ export function GameLoginAdminPanel() {
       </div>
 
       {/* Passwords on the standby nodes */}
-      {data.isPrimaryNode && data.passwordOrder && data.passwordOrder.nodes.length > 0 && (
+      {data.isPrimaryNode && data.passwordOrder && (
+        data.passwordOrder.nodes.length > 0
+        || data.passwordOrder.recoveryRev
+        || (data.passwordOrder.leftOut?.length ?? 0) > 0
+        || data.passwordOrder.leftOutUnreadable
+      ) && (
         <div className="border-t border-frost-400/8 pt-5 space-y-3">
           <h3 className="font-display text-xs font-semibold uppercase tracking-wider text-parchment-200">
             Game passwords on the standby nodes
@@ -300,7 +310,7 @@ export function GameLoginAdminPanel() {
           <ul className="text-sm text-parchment-300 space-y-1">
             {data.passwordOrder.nodes.map((n) => (
               <li key={n.id}>
-                {n.name}:{" "}
+                {n.name} (node {n.id}):{" "}
                 {n.order === "no_newer" && <span className="text-emerald-400">no newer passwords than this node reported</span>}
                 {n.order === "recovery_reported" && (
                   <span className="text-emerald-400">reports the restore&apos;s number and nothing kept back at its last sync</span>
@@ -318,7 +328,13 @@ export function GameLoginAdminPanel() {
           </ul>
           {data.passwordOrder.leftOut && data.passwordOrder.leftOut.length > 0 && (
             <p className="text-sm text-amber-300" role="status">
-              The last restore went ahead without {data.passwordOrder.leftOut.map((n) => n.name).join(", ")}.
+              The last restore went ahead without {data.passwordOrder.leftOut.map((n) => `${n.name} (node ${n.id})`).join(", ")}.
+            </p>
+          )}
+          {data.passwordOrder.leftOutUnreadable && (
+            <p className="text-sm text-amber-300" role="status">
+              The list of nodes the last restore went ahead without could not be read. Look at
+              game_login_recovery_left_out in platform_config.
             </p>
           )}
           {data.passwordOrder.nodes.some((n) => n.order === "ahead") && (
@@ -336,7 +352,7 @@ export function GameLoginAdminPanel() {
           </p>
           {notReporting.length > 0 && (
             <div className="flex flex-wrap items-center gap-3">
-              <span className="text-sm text-amber-300">Not reporting: {notReporting.map((n) => n.name).join(", ")}.</span>
+              <span className="text-sm text-amber-300">Not reporting: {notReporting.map((n) => `${n.name} (node ${n.id})`).join(", ")}.</span>
               <button
                 type="button"
                 disabled={busy}

@@ -182,6 +182,16 @@ fi
   no rollback_changes "gate failed: test" >/dev/null
   eq "$ROLLBACK_REFUSED" 1 "rollback refused after a marked migration"
   case "$HEALTH_ERR" in "not rolled back automatically:"*) ok ;; *) bad "HEALTH_ERR: $HEALTH_ERR" ;; esac
+  # Doubt counts as unsafe: no staged migrations, or a migration that cannot be read.
+  STAGE=""; yes web_rollback_unsafe
+  STAGE="$T/stage2"; mkdir -p "$STAGE/tree/web/migrations/017_b.sql"; yes web_rollback_unsafe
+  case "$UNSAFE_WHY" in *"could not be read"*) ok ;; *) bad "UNSAFE_WHY unreadable: $UNSAFE_WHY" ;; esac
+  # A kept upgrade is recorded as running, blocked for the timer and unhealthy.
+  BLOCKED_FILE="$T/blocked"; UNHEALTHY_FILE="$T/unhealthy"; RUN_TARGET=9.9.9; CUR_VERSION=9.9.8
+  record_refused_rollback "health check failed (x)"
+  eq "$ST_VERSION" 9.9.9 "kept upgrade recorded as running"
+  eq "$(cat "$BLOCKED_FILE")" 9.9.9 "kept upgrade blocked for the timer"
+  case "$(cat "$UNHEALTHY_FILE")" in "9.9.9: health check failed (x)") ok ;; *) bad "unhealthy file: $(cat "$UNHEALTHY_FILE")" ;; esac
   echo "PASS=$PASS FAIL=$FAIL" >"$T/sub.result"
 )
 # shellcheck disable=SC1091

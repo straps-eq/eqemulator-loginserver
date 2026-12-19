@@ -36,6 +36,12 @@ export async function GET(request: Request) {
       { table: "federation_nodes", column: "own_login_id_max" },
       { table: "world_server_origins", column: "world_server_id" },
       { table: "world_server_origins", column: "origin_node_id" },
+      { table: "world_server_origins", column: "recorded_at" },
+      // Migration 016: the columns the invite and access queries use
+      ...["code", "note", "max_uses", "used_count", "expires_at", "revoked_at", "created_by", "created_at"]
+        .map((column) => ({ table: "game_login_invites", column })),
+      ...["platform_account_id", "invite_id", "granted_by", "granted_at"]
+        .map((column) => ({ table: "game_login_access", column })),
     ];
     for (const { table, column } of cols) {
       const [rows]: any = await db.execute(sql.raw(
@@ -78,6 +84,19 @@ export async function GET(request: Request) {
         name: "server_profiles.world_server_id accepts NULL",
         query: `SELECT COUNT(*) AS cnt FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='server_profiles' AND COLUMN_NAME='world_server_id' AND IS_NULLABLE='YES'`,
       },
+      // Keys the code relies on (one origin per world, one access row per
+      // account, invite codes unique).
+      ...[
+        ["world_server_origins", "world_server_id"],
+        ["game_login_access", "platform_account_id"],
+        ["game_login_invites", "code"],
+      ].map(([table, column]) => ({
+        name: `unique key on ${table}.${column}`,
+        query: `SELECT COUNT(*) AS cnt FROM information_schema.STATISTICS s
+                 WHERE s.TABLE_SCHEMA=DATABASE() AND s.TABLE_NAME='${table}' AND s.COLUMN_NAME='${column}' AND s.NON_UNIQUE=0
+                   AND NOT EXISTS (SELECT 1 FROM information_schema.STATISTICS o
+                                    WHERE o.TABLE_SCHEMA=s.TABLE_SCHEMA AND o.TABLE_NAME=s.TABLE_NAME AND o.INDEX_NAME=s.INDEX_NAME AND o.COLUMN_NAME<>s.COLUMN_NAME)`,
+      })),
     ];
     for (const { name, query } of typeChecks) {
       const [rows]: any = await db.execute(sql.raw(query));
@@ -94,6 +113,8 @@ export async function GET(request: Request) {
       ...["world_server_origins", "game_login_invites", "game_login_access"].map((t) => ({
         what: `INSERT on ${t}`, query: `INSERT INTO \`${t}\` SELECT * FROM \`${t}\` WHERE 1=0`,
       })),
+      // Redeeming an invite counts it, and an admin revokes one.
+      { what: "UPDATE on game_login_invites", query: "UPDATE `game_login_invites` SET used_count = used_count WHERE 1=0" },
     ];
     for (const { what, query } of grantChecks) {
       try {

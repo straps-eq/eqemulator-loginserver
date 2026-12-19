@@ -214,7 +214,7 @@ export function passwordOrderOf(
  * from). Anything less, and its numbers or its ids would not be put behind
  * the master.
  */
-export function nodesNotCovered<T extends { maxRev: number | null; ownIdMax?: number | null; reportedSecondsAgo: number | null }>(
+export function nodesNotCovered<T extends { maxRev: number | null; heldBack: number | null; ownIdMax: number | null; reportedSecondsAgo: number | null }>(
   peers: T[],
   maxAgeSeconds = 180,
   nowSeconds: number | null = null,
@@ -224,6 +224,8 @@ export function nodesNotCovered<T extends { maxRev: number | null; ownIdMax?: nu
     const age = p.reportedSecondsAgo;
     if (p.maxRev === null || age === null || !Number.isFinite(age) || age < -60 || age > maxAgeSeconds) return true;
     if (nowSeconds !== null && p.maxRev > nowSeconds + 366 * 86400) return true;
+    // All three numbers, so "complete" means what the page says it means.
+    if (p.heldBack === null || p.heldBack === undefined || !Number.isInteger(p.heldBack) || p.heldBack < 0) return true;
     const idMax = p.ownIdMax;
     if (idMax === null || idMax === undefined) return true;
     if (idMax !== 0 && (idMax < ownIdRange.start || idMax >= ownIdRange.start + ownIdRange.span)) return true;
@@ -428,4 +430,25 @@ export function parsePasswordUpdate(raw: unknown): PasswordUpdate | null {
     managed: u.managed === true,
     rev: u.rev === undefined ? null : parseRev(u.rev),
   };
+}
+
+/**
+ * The loginserver's answer to GET /v1/servers/list, or null when it could not
+ * be read. An empty list comes back as {"message":"There were no results
+ * found"} (an older build sent a bare null), which is "no worlds", not
+ * "unknown".
+ */
+export function parseServerList(statusCode: number | undefined, body: string): Array<Record<string, unknown>> | null {
+  if (statusCode !== 200) return null;
+  let parsed: unknown;
+  try { parsed = JSON.parse(body); } catch { return null; }
+  if (Array.isArray(parsed)) {
+    return parsed.filter((r): r is Record<string, unknown> => typeof r === "object" && r !== null && !Array.isArray(r));
+  }
+  if (parsed === null) return [];
+  if (typeof parsed === "object" && (parsed as { message?: unknown }).message === "There were no results found"
+      && Object.keys(parsed as object).length === 1) {
+    return [];
+  }
+  return null;
 }

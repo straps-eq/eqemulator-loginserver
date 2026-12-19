@@ -172,9 +172,9 @@ export async function POST(request: NextRequest) {
         return NextResponse.json({
           success: true,
           message:
-            `Done for ${result.logins} game logins. Each standby takes this node's copy at its next sync, within about a minute, `
-            + "and this page then shows what it reports."
-            + (result.notCovered.length > 0 ? ` Not covered: ${result.notCovered.map((n) => n.name).join(", ")}. Press the button again once it reports.` : "")
+            `Done for ${result.logins} game logins. Each standby should take this node's copy at its next sync, usually within a minute; `
+            + "this page shows what each one reports, and a login it cannot take (an id conflict) is named in its own log."
+            + (result.notCovered.length > 0 ? ` Not covered: ${result.notCovered.map((n) => `${n.name} (node ${n.id})`).join(", ")}. Press the button again once it reports.` : "")
             + (result.ignored.length > 0 ? ` The numbers ${result.ignored.join(", ")} reported were not believable and were left out.` : ""),
         });
       }

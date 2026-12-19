@@ -515,17 +515,36 @@ origin_node_id = ... WHERE world_server_id = ...`), followed by Sync Now.
   that reason (`no longer lists ... They are kept`).
 - World server accounts are made, have their password reset and are
   deleted on the master only. On a standby the account page refuses those
-  three and points at the main site. Before the release, list the accounts
-  each standby made itself, which the master does not have:
+  three and points at the main site.
+- An account a standby made itself before this version stays exactly as it
+  is, with its id, worlds, links and profiles. Nobody has to make it again.
+  Older versions copied it to the master, and the master now sends that copy
+  back. A name is held once across nodes (each site refuses a name it already
+  has, copies included), so the standby takes the master's copy as its own
+  account: it is used for the master's worlds and links and is not written a
+  second time (web log: `are this node's own, made here before`). Where an
+  older version already wrote the master's copy next to the standby's own
+  row, both rows stay and the web log names them (`are here twice`); which
+  one a world signs in with is up to the loginserver, so look at those by
+  hand. Neither row is changed or removed by the sync.
+
+  Before the release, list on each standby the accounts it made itself, and
+  on the master the copies it holds of them (both read only):
 
   ```sql
-  SELECT id, account_name, created_at FROM login_server_admins
-   WHERE COALESCE(federation_source_node_id, 0) = 0;
+  -- on the standby
+  SELECT id, account_name, registration_date FROM login_server_admins
+   WHERE COALESCE(federation_source_node_id, 0) = 0 ORDER BY id;
+  -- on the standby: names held twice
+  SELECT account_name, GROUP_CONCAT(id ORDER BY id) AS ids, GROUP_CONCAT(COALESCE(federation_source_node_id, 0) ORDER BY id) AS sources
+    FROM login_server_admins GROUP BY account_name HAVING COUNT(*) > 1;
+  -- on the master: its copies of the standby's accounts
+  SELECT id, account_name, registration_date FROM login_server_admins
+   WHERE federation_source_node_id = <the standby's node id> ORDER BY id;
   ```
 
-  Make each one that is still in use on the master under the same name, or
-  tell its owner to. The standby keeps its own row, and uses it to match the
-  master's copy by name.
+  Keep the lists with the release notes. A name in the second list is the
+  one to look at.
 - World server accounts are made on the master, and a node writes only the
   master's. From any other node the copies already held are used to match
   the owners of that node's worlds, and nothing is added, changed or removed;
@@ -553,9 +572,12 @@ writes today, and nothing says whether it held a game login or a website
 account id. So no sync rewrites it. When the sync would move a game login to
 the master's id and a claim names the old or the new id, that login keeps
 its id here and the web log says so (`kept their id here because a server
-claim names it`). When a website account moves to a new id, a claim naming
-the old one is logged and left as it is. Before the release, see whether
-any node has such rows at all:
+claim names it`). A website account that would have to move off an id that
+a claim names is not moved at all; the master's account at that id is then
+not taken by this node and the web log says why (`is not moved, because
+server claim(s) ... name that id`). Either way nothing a claim may point at
+changes. Before the release, see whether any node has such rows at all, and
+if it is not 0, look at the rows before going on:
 
 ```sql
 SELECT COUNT(*) FROM server_claims;

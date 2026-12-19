@@ -14,16 +14,26 @@
 		// 6 unanswered probes: a dead link is noticed within about 2 minutes. The
 		// host defaults (75 seconds, 9 probes) would take over 12 minutes, and a
 		// real world reconnecting from a new address waits for that.
-		uv_tcp_keepalive(client, 1, 60);
-#ifdef __linux__
+		// A failure is written to stderr (the container log) the first time
+		// only, so the two minutes above are not promised when they do not hold.
 		{
+			static bool keepalive_failure_logged = false;
+			bool keepalive_ok = uv_tcp_keepalive(client, 1, 60) == 0;
+#ifdef __linux__
 			uv_os_fd_t keepalive_fd;
-			if (uv_fileno((uv_handle_t *) client, &keepalive_fd) == 0) {
+			if (keepalive_ok && uv_fileno((uv_handle_t *) client, &keepalive_fd) == 0) {
 				int keepalive_interval = 10;
 				int keepalive_probes   = 6;
-				setsockopt(keepalive_fd, IPPROTO_TCP, TCP_KEEPINTVL, &keepalive_interval, sizeof(keepalive_interval));
-				setsockopt(keepalive_fd, IPPROTO_TCP, TCP_KEEPCNT, &keepalive_probes, sizeof(keepalive_probes));
+				keepalive_ok = setsockopt(keepalive_fd, IPPROTO_TCP, TCP_KEEPINTVL, &keepalive_interval, sizeof(keepalive_interval)) == 0
+					&& setsockopt(keepalive_fd, IPPROTO_TCP, TCP_KEEPCNT, &keepalive_probes, sizeof(keepalive_probes)) == 0;
+			}
+			else {
+				keepalive_ok = false;
+			}
+#endif
+			if (!keepalive_ok && !keepalive_failure_logged) {
+				keepalive_failure_logged = true;
+				fprintf(stderr, "TCP keepalive could not be set on a world server connection; a dead link may take the host default time to be noticed\n");
 			}
 		}
-#endif
 
