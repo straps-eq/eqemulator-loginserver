@@ -760,7 +760,10 @@ master's first sync once its sync is back on, before the standby's sync is
 turned back on: the master's first sync can attach a waiting profile or
 change a world, and the standby's first sync, about 15 seconds after it
 starts with the secret back, already applies the master's data to every
-world on record as the master's.
+world on record as the master's. A world that no longer passes has its
+origin row on the standby put back as it was (deleted where it had none,
+`origin_node_id = 0` where migration 017 had recorded it as the standby's)
+before the standby's sync is turned back on.
 
 Look at every world in list 1 whose origin is 0 or empty although
 it is the master's: a master's world that once failed over to the standby
