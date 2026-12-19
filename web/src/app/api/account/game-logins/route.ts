@@ -1,0 +1,151 @@
+import { NextRequest, NextResponse } from "next/server";
+import { getClientIp } from "@/lib/client-ip";
+import { getSession } from "@/lib/session";
+import { pool } from "@/lib/db";
+import { rateLimit } from "@/lib/rate-limit";
+import { createScryptHash } from "@/lib/scrypt-verify";
+import {
+  NAME_MAX,
+  NAME_MIN,
+  OWN_SOURCE,
+  PASSWORD_MAX,
+  PASSWORD_MIN,
+  CreateBlock,
+  canSetPassword,
+  gameLoginNameError,
+  gameLoginPasswordError,
+  generateGamePassword,
+} from "@/lib/game-login";
+import { auditGameLogin, createGameLogin, getCreateStatus } from "@/lib/game-login-store";
+
+export const dynamic = "force-dynamic";
+
+const BLOCK_MESSAGE: Record<CreateBlock, string> = {
+  not_primary: "Game logins are created on the main site. Sign in at eqemulator.dev to make one.",
+  invite_required: "Creating a game login needs an invite code for now.",
+  limit_reached: "You have reached the number of game logins one account can hold.",
+};
+
+/** The game logins linked to this website account, and whether it may create another. */
+export async function GET() {
+  try {
+    const session = await getSession();
+    if (!session.isLoggedIn || !session.accountId) {
+      return NextResponse.json({ error: "Not authenticated" }, { status: 401 });
+    }
+
+    const [rows] = await pool.execute(
+      `SELECT la.id, la.account_name, la.source_loginserver, la.last_login_date, la.created_at, l.linked_at
+         FROM account_login_links l
+         JOIN login_accounts la ON la.id = l.login_account_id
+        WHERE l.platform_account_id = ?
+        ORDER BY la.account_name`,
+      [session.accountId]
+    ) as unknown as [Array<{
+      id: number; account_name: string; source_loginserver: string | null;
+      last_login_date: Date | null; created_at: Date | null; linked_at: Date | null;
+    }>];
+
+    const status = await getCreateStatus(session.accountId);
+    const { prefixHint } = status.settings;
+
+    return NextResponse.json({
+      logins: rows.map((r) => ({
+        id: r.id,
+        accountName: r.account_name,
+        source: r.source_loginserver || "local",
+        // What to type in the game. Our own logins need the prefix until the
+        // loginserver looks plain names up in our accounts too.
+        loginAs: prefixHint && r.source_loginserver === OWN_SOURCE ? `${OWN_SOURCE}:${r.account_name}` : r.account_name,
+        canSetPassword: status.isPrimaryNode && canSetPassword(r.source_loginserver),
+        createdHere: r.source_loginserver === OWN_SOURCE,
+        lastLoginDate: r.last_login_date,
+        createdAt: r.created_at,
+        linkedAt: r.linked_at,
+      })),
+      create: {
+        allowed: status.block === null,
+        block: status.block,
+        message: status.block ? BLOCK_MESSAGE[status.block] : null,
+        count: status.loginCount,
+        limit: status.settings.limit,
+      },
+      rules: { nameMin: NAME_MIN, nameMax: NAME_MAX, passwordMin: PASSWORD_MIN, passwordMax: PASSWORD_MAX },
+    });
+  } catch (error) {
+    console.error("List game logins error:", error);
+    return NextResponse.json({ error: "Internal server error" }, { status: 500 });
+  }
+}
+
+/** Creates a game login. Without a password in the request, one is generated and returned once. */
+export async function POST(request: NextRequest) {
+  try {
+    const session = await getSession();
+    if (!session.isLoggedIn || !session.accountId) {
+      return NextResponse.json({ error: "Not authenticated" }, { status: 401 });
+    }
+
+    const ip = getClientIp(request);
+    const [byAccount, byIp] = await Promise.all([
+      rateLimit(`game-login-create:acct:${session.accountId}`, 10, 60 * 60 * 1000),
+      rateLimit(`game-login-create:ip:${ip}`, 20, 60 * 60 * 1000),
+    ]);
+    if (!byAccount.ok || !byIp.ok) {
+      return NextResponse.json({ error: "Too many attempts. Try again later." }, { status: 429 });
+    }
+
+    const body = await request.json().catch(() => null) as { name?: unknown; password?: unknown } | null;
+    const name = typeof body?.name === "string" ? body.name.trim() : "";
+
+    const nameError = gameLoginNameError(name);
+    if (nameError) return NextResponse.json({ error: nameError }, { status: 400 });
+
+    const generated = body?.password === undefined || body?.password === null || body?.password === "";
+    const password = generated ? generateGamePassword() : body!.password;
+    const passwordError = gameLoginPasswordError(password, name);
+    if (passwordError) return NextResponse.json({ error: passwordError }, { status: 400 });
+
+    const status = await getCreateStatus(session.accountId);
+    if (status.block) {
+      return NextResponse.json({ error: BLOCK_MESSAGE[status.block], block: status.block }, { status: 403 });
+    }
+
+    const hash = await createScryptHash(password as string);
+    const result = await createGameLogin({
+      platformAccountId: session.accountId,
+      name,
+      passwordHash: hash,
+      limit: status.settings.limit,
+    });
+
+    if (!result.ok) {
+      if (result.error === "name_taken") {
+        return NextResponse.json({ error: "That name is already in use. Try another one." }, { status: 409 });
+      }
+      if (result.error === "limit_reached") {
+        return NextResponse.json({ error: BLOCK_MESSAGE.limit_reached, block: "limit_reached" }, { status: 403 });
+      }
+      return NextResponse.json({ error: "The server is busy. Try again in a moment." }, { status: 503 });
+    }
+
+    await auditGameLogin("game_login_created", {
+      loginAccountId: result.id,
+      accountName: name,
+      platformAccountId: session.accountId,
+      ip,
+    });
+
+    return NextResponse.json({
+      success: true,
+      id: result.id,
+      accountName: name,
+      loginAs: status.settings.prefixHint ? `${OWN_SOURCE}:${name}` : name,
+      // Shown once. Only the hash is stored.
+      password: generated ? password : undefined,
+    });
+  } catch (error) {
+    console.error("Create game login error:", error);
+    return NextResponse.json({ error: "Internal server error" }, { status: 500 });
+  }
+}

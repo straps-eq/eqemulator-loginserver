@@ -28,7 +28,7 @@ export async function POST(request: NextRequest) {
 
     if (!username || !password) {
       return NextResponse.json(
-        { error: "Loginserver username and password are required" },
+        { error: "Enter the game login's username and password" },
         { status: 400 }
       );
     }
@@ -122,12 +122,12 @@ export async function POST(request: NextRequest) {
     if (existingLink.length > 0) {
       if (existingLink[0].platformAccountId === session.accountId) {
         return NextResponse.json(
-          { error: "This loginserver account is already linked to your account" },
+          { error: "This game login is already linked to your account" },
           { status: 400 }
         );
       }
       return NextResponse.json(
-        { error: "This loginserver account is already claimed by another user" },
+        { error: "This game login is already linked to another EQEmulator.dev account" },
         { status: 400 }
       );
     }

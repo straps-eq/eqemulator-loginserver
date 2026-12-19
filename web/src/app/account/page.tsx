@@ -1,12 +1,13 @@
+import { Suspense } from "react";
 import { redirect } from "next/navigation";
 import { Navbar } from "@/components/navbar";
 import { getSession } from "@/lib/session";
-import { User, Globe, Shield, Link2, Server } from "lucide-react";
+import { User, Globe, Shield, Link2, Swords } from "lucide-react";
 import { ChangePasswordButton } from "./change-password-form";
 import { AccountNav } from "./account-nav";
 import { WorldServerAccounts } from "./worldserver-accounts";
 import { ConnectedProviders } from "./connected-providers";
-import { LoginServerAccounts } from "./loginserver-accounts";
+import { GameLogins } from "./game-logins";
 import Link from "next/link";
 import { CodeBlock } from "@/components/ui/code-block";
 
@@ -23,7 +24,7 @@ export default async function AccountPage() {
       <div className="mx-auto max-w-5xl px-4 py-12 sm:px-6">
         <div className="mb-10">
           <span className="font-display text-xs tracking-[0.3em] uppercase text-frost-400/60 block mb-3">EQEmulator.dev</span>
-          <h1 className="font-display text-2xl font-bold text-parchment-100">Account Settings</h1>
+          <h1 className="font-display text-2xl font-bold text-parchment-100">Your Account</h1>
         </div>
 
         <div className="flex gap-8">
@@ -32,12 +33,40 @@ export default async function AccountPage() {
 
           {/* Content */}
           <div className="flex-1 min-w-0 space-y-8">
-            {/* Platform Account */}
+            {/* Game logins */}
+            <section id="game-logins">
+              <div className="flex items-center gap-2 mb-4">
+                <Swords className="h-4 w-4 text-frost-400/70" />
+                <h2 className="font-display text-sm font-semibold text-parchment-200 uppercase tracking-wider">
+                  Game Logins
+                </h2>
+              </div>
+              <div className="rounded-lg border border-frost-400/8 bg-gradient-to-b from-[#2a3350]/90 to-[#222a44]/95 p-5 sm:p-6">
+                <GameLogins />
+              </div>
+            </section>
+
+            {/* Sign-in methods */}
+            <section id="providers">
+              <div className="flex items-center gap-2 mb-4">
+                <Link2 className="h-4 w-4 text-frost-400/70" />
+                <h2 className="font-display text-sm font-semibold text-parchment-200 uppercase tracking-wider">
+                  Sign-in Methods
+                </h2>
+              </div>
+              <div className="rounded-lg border border-frost-400/8 bg-gradient-to-b from-[#2a3350]/90 to-[#222a44]/95 p-5 sm:p-6">
+                <Suspense fallback={null}>
+                  <ConnectedProviders />
+                </Suspense>
+              </div>
+            </section>
+
+            {/* EQEmulator.dev account */}
             <section id="platform">
               <div className="flex items-center gap-2 mb-4">
                 <User className="h-4 w-4 text-frost-400/70" />
                 <h2 className="font-display text-sm font-semibold text-parchment-200 uppercase tracking-wider">
-                  Platform Account
+                  EQEmulator.dev Account
                 </h2>
               </div>
               <div className="rounded-lg border border-frost-400/8 bg-gradient-to-b from-[#2a3350]/90 to-[#222a44]/95 p-5 sm:p-6">
@@ -50,32 +79,6 @@ export default async function AccountPage() {
                   </dl>
                   <ChangePasswordButton />
                 </div>
-              </div>
-            </section>
-
-            {/* Connected Providers */}
-            <section id="providers">
-              <div className="flex items-center gap-2 mb-4">
-                <Link2 className="h-4 w-4 text-frost-400/70" />
-                <h2 className="font-display text-sm font-semibold text-parchment-200 uppercase tracking-wider">
-                  Connected Accounts
-                </h2>
-              </div>
-              <div className="rounded-lg border border-frost-400/8 bg-gradient-to-b from-[#2a3350]/90 to-[#222a44]/95 p-5 sm:p-6">
-                <ConnectedProviders />
-              </div>
-            </section>
-
-            {/* Login Server Accounts */}
-            <section id="loginserver">
-              <div className="flex items-center gap-2 mb-4">
-                <Server className="h-4 w-4 text-frost-400/70" />
-                <h2 className="font-display text-sm font-semibold text-parchment-200 uppercase tracking-wider">
-                  Login Server Accounts
-                </h2>
-              </div>
-              <div className="rounded-lg border border-frost-400/8 bg-gradient-to-b from-[#2a3350]/90 to-[#222a44]/95 p-5 sm:p-6">
-                <LoginServerAccounts />
               </div>
             </section>
 

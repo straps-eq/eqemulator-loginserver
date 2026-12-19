@@ -22,6 +22,9 @@ export const loginAccounts = mysqlTable(
     accountPassword: text("account_password").notNull(),
     accountEmail: varchar("account_email", { length: 100 }).notNull().default(""),
     sourceLoginserver: varchar("source_loginserver", { length: 64 }).default("local"),
+    // 1 once the password was set on this site; the loginserver then never
+    // asks the upstream loginserver about this account.
+    passwordManaged: tinyint("password_managed").notNull().default(0),
     lastIpAddress: varchar("last_ip_address", { length: 80 }).notNull().default(""),
     lastLoginDate: datetime("last_login_date").notNull(),
     createdAt: datetime("created_at"),
@@ -79,7 +82,7 @@ export const platformOauthLinks = mysqlTable(
   {
     id: int("id").primaryKey().autoincrement(),
     platformAccountId: int("platform_account_id").notNull(),
-    provider: mysqlEnum("provider", ["google", "discord"]).notNull(),
+    provider: mysqlEnum("provider", ["google", "discord", "microsoft", "yahoo"]).notNull(),
     providerUserId: varchar("provider_user_id", { length: 255 }).notNull(),
     providerEmail: varchar("provider_email", { length: 255 }),
     createdAt: datetime("created_at"),
@@ -101,6 +104,39 @@ export const accountLoginLinks = mysqlTable(
   (table) => ({
     loginAccountIdx: uniqueIndex("uq_login_account").on(table.loginAccountId),
     platformIdx: index("idx_platform").on(table.platformAccountId),
+  })
+);
+
+// Invite codes for creating game logins while sign-up is invite only.
+export const gameLoginInvites = mysqlTable(
+  "game_login_invites",
+  {
+    id: int("id").primaryKey().autoincrement(),
+    code: varchar("code", { length: 32 }).notNull(),
+    note: varchar("note", { length: 255 }).notNull().default(""),
+    maxUses: int("max_uses").notNull().default(1),
+    usedCount: int("used_count").notNull().default(0),
+    expiresAt: datetime("expires_at"),
+    revokedAt: datetime("revoked_at"),
+    createdBy: int("created_by").notNull(),
+    createdAt: datetime("created_at"),
+  },
+  (table) => ({
+    codeIdx: uniqueIndex("uq_invite_code").on(table.code),
+  })
+);
+
+// Website accounts that may create game logins while sign-up is invite only.
+export const gameLoginAccess = mysqlTable(
+  "game_login_access",
+  {
+    platformAccountId: int("platform_account_id").primaryKey(),
+    inviteId: int("invite_id"),
+    grantedBy: int("granted_by"),
+    grantedAt: datetime("granted_at"),
+  },
+  (table) => ({
+    inviteIdx: index("idx_access_invite").on(table.inviteId),
   })
 );
 

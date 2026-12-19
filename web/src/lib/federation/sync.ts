@@ -18,6 +18,8 @@ import { compareVersions } from "@/lib/version";
 import { getSelfNode, getActivePeers, updatePeerSyncSeq, auditLog } from "./node";
 import { getLatestSeq, pruneChangelog, pruneAuditLog } from "./changelog";
 import { computeStableHash, computeVolatileHash, computeStableCollectionHashes, unchangedSignatureMessage, type SyncCondition } from "./sync-hash";
+import { accountApplyMode, accountKey, managedFlag } from "./sync-accounts";
+import { OWN_ID_START, OWN_SOURCE } from "@/lib/game-login";
 import { buildAdminIdMap, remapAdminId, pickServerWinners, isForeignOwner } from "./sync-remap";
 import { verifyMessage } from "./crypto";
 import { cacheGet, cacheSet, cacheDel } from "@/lib/redis";
@@ -726,9 +728,36 @@ async function applyFullDataSync(data: SyncDataResponse, sourceNodeId: number): 
     // The EQ client gets its account_id at login time from the local login_accounts.id.
     // The world server's account table stores lsaccount_id from previous logins.
     // If the mesh has a different ID for the same account, auth will fail.
+
+    // Logins whose password is managed on this site follow the master only
+    // (see sync-accounts.ts). Looked up once, by id and by (source, name).
+    const [senderRows] = await conn.execute(
+      `SELECT is_master FROM federation_nodes WHERE id = ? LIMIT 1`, [sourceNodeId]
+    ) as unknown as [Array<{ is_master: number }>];
+    const senderIsMaster = senderRows.length > 0 && Number(senderRows[0].is_master) === 1;
+    const [managedRows] = await conn.execute(
+      `SELECT id, account_name, source_loginserver FROM login_accounts
+        WHERE password_managed = 1 OR source_loginserver = ?`, [OWN_SOURCE]
+    ) as unknown as [Array<{ id: number; account_name: string; source_loginserver: string | null }>];
+    const managedIds = new Set(managedRows.map((r) => Number(r.id)));
+    const managedKeys = new Set(managedRows.map((r) => accountKey(r.source_loginserver, r.account_name)));
+
     for (const acct of data.accounts) {
       try {
-        const srcLs = acct.source_loginserver || "local";
+        const srcLs = (acct.source_loginserver as string) || "local";
+        const incomingManaged = managedFlag(acct.password_managed);
+        const mode = accountApplyMode({
+          senderIsMaster,
+          source: srcLs,
+          incomingManaged,
+          localManaged: managedIds.has(Number(acct.id)) || managedKeys.has(accountKey(srcLs, String(acct.account_name))),
+        });
+        if (mode === "skip") {
+          skipped++;
+          continue;
+        }
+        // "full" also carries the flag, "legacy" leaves the local flag alone.
+        const flag = mode === "full" ? (incomingManaged ? 1 : 0) : null;
 
         if (acct.id) {
           // Reconcile ID mismatches before upserting
@@ -749,9 +778,10 @@ async function applyFullDataSync(data: SyncDataResponse, sourceNodeId: number): 
 
             if (conflict.length > 0 && conflict[0].account_name !== acct.account_name) {
               // Master's ID is taken by another local account — reassign it
+              // Stay below the range reserved for logins created on this site.
               const [maxRow] = await conn.execute(
-                `SELECT COALESCE(MAX(id), 0) + 1 as next_id FROM login_accounts`,
-                [] as string[]
+                `SELECT COALESCE(MAX(id), 0) + 1 as next_id FROM login_accounts WHERE id < ?`,
+                [OWN_ID_START] as number[]
               ) as unknown as [Array<{ next_id: number }>];
               const newId = maxRow[0].next_id;
               try { await conn.execute(`UPDATE account_login_links SET login_account_id = ? WHERE login_account_id = ?`, [newId, acct.id] as number[]); } catch {}
@@ -767,40 +797,46 @@ async function applyFullDataSync(data: SyncDataResponse, sourceNodeId: number): 
 
           // 4. Upsert with master's ID
           await conn.execute(
-            `INSERT INTO login_accounts (id, account_name, account_password, account_email, source_loginserver, last_login_date, created_at, updated_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            `INSERT INTO login_accounts (id, account_name, account_password, account_email, source_loginserver, password_managed, last_login_date, created_at, updated_at)
+             VALUES (?, ?, ?, ?, ?, COALESCE(?, 0), ?, ?, ?)
              ON DUPLICATE KEY UPDATE
                account_password = VALUES(account_password),
                account_email = VALUES(account_email),
                source_loginserver = VALUES(source_loginserver),
+               password_managed = COALESCE(?, password_managed),
                last_login_date = VALUES(last_login_date),
                updated_at = VALUES(updated_at)`,
             [
               acct.id, acct.account_name, acct.account_password, acct.account_email || "",
               srcLs,
+              flag,
               toMySQLDatetime(acct.last_login_date),
               toMySQLDatetime(acct.created_at),
               toMySQLDatetime(acct.updated_at),
-            ] as (string | number)[]
+              flag,
+            ] as (string | number | null)[]
           );
         } else {
           // No ID from master — fallback to name-based upsert
           await conn.execute(
-            `INSERT INTO login_accounts (account_name, account_password, account_email, source_loginserver, last_login_date, created_at, updated_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?)
+            `INSERT INTO login_accounts (account_name, account_password, account_email, source_loginserver, password_managed, last_login_date, created_at, updated_at)
+             VALUES (?, ?, ?, ?, COALESCE(?, 0), ?, ?, ?)
              ON DUPLICATE KEY UPDATE
                account_password = VALUES(account_password),
                account_email = VALUES(account_email),
                source_loginserver = VALUES(source_loginserver),
+               password_managed = COALESCE(?, password_managed),
                last_login_date = VALUES(last_login_date),
                updated_at = VALUES(updated_at)`,
             [
               acct.account_name, acct.account_password, acct.account_email || "",
               srcLs,
+              flag,
               toMySQLDatetime(acct.last_login_date),
               toMySQLDatetime(acct.created_at),
               toMySQLDatetime(acct.updated_at),
-            ] as string[]
+              flag,
+            ] as (string | number | null)[]
           );
         }
         const [acctResult] = await conn.execute(`SELECT ROW_COUNT() as c`) as unknown as [Array<{ c: number }>];

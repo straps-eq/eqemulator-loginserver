@@ -1,0 +1,126 @@
+// Rules for game logins made on this site. Run with `npm test`.
+import { test } from "node:test";
+import { strict as assert } from "node:assert";
+import {
+  DEFAULT_LOGIN_LIMIT,
+  MAX_LOGIN_LIMIT,
+  OWN_ID_START,
+  UPSTREAM_PASSWORD_CHANGE,
+  canSetPassword,
+  createBlock,
+  gameLoginNameError,
+  gameLoginPasswordError,
+  generateGamePassword,
+  generateInviteCode,
+  inviteError,
+  nextOwnId,
+  normalizeInviteCode,
+  parseLoginLimit,
+  parseSignupMode,
+} from "../game-login";
+
+test("names: 4 to 15 letters and digits, starting with a letter", () => {
+  for (const ok of ["Abcd", "abcd1234", "Player99", "a23456789012345"]) {
+    assert.equal(gameLoginNameError(ok), null, ok);
+  }
+  for (const bad of ["", "abc", "a234567890123456", "1abc", "ab cd", "ab_cd", "eqdev:abc", "abcdé", "ab-cd", " abcd"]) {
+    assert.notEqual(gameLoginNameError(bad), null, JSON.stringify(bad));
+  }
+  assert.notEqual(gameLoginNameError(undefined), null);
+  assert.notEqual(gameLoginNameError(12345), null);
+});
+
+test("passwords: 8 to 15 printable characters without spaces, not the name", () => {
+  for (const ok of ["abcdefgh", "Abc!2345", "a".repeat(15), "p@$$w0rd~^"]) {
+    assert.equal(gameLoginPasswordError(ok, "Player"), null, ok);
+  }
+  for (const bad of ["", "abcdefg", "a".repeat(16), "abc defgh", "abcdefg\u00e9", "abcdefg\t", "abcdefg\n"]) {
+    assert.notEqual(gameLoginPasswordError(bad, "Player"), null, JSON.stringify(bad));
+  }
+  assert.notEqual(gameLoginPasswordError("Playername", "playerNAME"), null);
+  assert.notEqual(gameLoginPasswordError(undefined), null);
+  assert.notEqual(gameLoginPasswordError(12345678), null);
+});
+
+test("a generated password always passes the password rule", () => {
+  const seen = new Set<string>();
+  for (let i = 0; i < 200; i++) {
+    const pw = generateGamePassword();
+    assert.equal(pw.length, 12);
+    assert.equal(gameLoginPasswordError(pw, "Player"), null, pw);
+    assert.doesNotMatch(pw, /[0O1lI]/); // nothing that reads two ways
+    seen.add(pw);
+  }
+  assert.equal(seen.size, 200);
+});
+
+test("invite codes are XXXXX-XXXXX and a typed code is tidied to that form", () => {
+  const code = generateInviteCode();
+  assert.match(code, /^[A-HJ-NP-Z2-9]{5}-[A-HJ-NP-Z2-9]{5}$/);
+  assert.equal(normalizeInviteCode(code), code);
+  assert.equal(normalizeInviteCode(` ${code.toLowerCase().replace("-", " ")} `), code);
+  assert.equal(normalizeInviteCode("abcde12345"), "ABCDE-12345");
+  assert.equal(normalizeInviteCode("abcde-1234"), null);
+  assert.equal(normalizeInviteCode("abcde-123456"), null);
+  assert.equal(normalizeInviteCode(""), null);
+  assert.equal(normalizeInviteCode(null), null);
+  assert.equal(normalizeInviteCode(1234567890), null);
+});
+
+test("an invite stops working when revoked, expired or used up", () => {
+  const now = new Date("2026-12-19T12:00:00Z");
+  const good = { maxUses: 2, usedCount: 1, expiresAt: null, revokedAt: null };
+  assert.equal(inviteError(good, now), null);
+  assert.equal(inviteError({ ...good, expiresAt: new Date("2026-12-19T12:00:01Z") }, now), null);
+  assert.notEqual(inviteError(null, now), null);
+  assert.notEqual(inviteError(undefined, now), null);
+  assert.notEqual(inviteError({ ...good, usedCount: 2 }, now), null);
+  assert.notEqual(inviteError({ ...good, revokedAt: new Date("2026-12-01T00:00:00Z") }, now), null);
+  assert.notEqual(inviteError({ ...good, expiresAt: new Date("2026-12-19T12:00:00Z") }, now), null);
+});
+
+test("settings fall back to invite only and the default limit", () => {
+  assert.equal(parseSignupMode("open"), "open");
+  for (const v of [undefined, null, "", "invite", "OPEN", "yes"]) assert.equal(parseSignupMode(v), "invite");
+  assert.equal(parseLoginLimit("7"), 7);
+  assert.equal(parseLoginLimit("100000"), MAX_LOGIN_LIMIT);
+  for (const v of [undefined, null, "", "0", "-3", "abc"]) assert.equal(parseLoginLimit(v), DEFAULT_LOGIN_LIMIT);
+  assert.equal(DEFAULT_LOGIN_LIMIT, 20);
+});
+
+test("who may create a game login", () => {
+  const base = {
+    signupMode: "invite" as const, isPrimaryNode: true, isAdmin: false,
+    hasInviteAccess: false, loginCount: 0, limit: 20,
+  };
+  assert.equal(createBlock(base), "invite_required");
+  assert.equal(createBlock({ ...base, hasInviteAccess: true }), null);
+  assert.equal(createBlock({ ...base, isAdmin: true }), null);
+  assert.equal(createBlock({ ...base, signupMode: "open" }), null);
+  // Only the main node hands out ids, whoever asks.
+  assert.equal(createBlock({ ...base, signupMode: "open", isPrimaryNode: false }), "not_primary");
+  assert.equal(createBlock({ ...base, isAdmin: true, isPrimaryNode: false }), "not_primary");
+  // The limit counts every linked login and applies to admins too.
+  assert.equal(createBlock({ ...base, signupMode: "open", loginCount: 19 }), null);
+  assert.equal(createBlock({ ...base, signupMode: "open", loginCount: 20 }), "limit_reached");
+  assert.equal(createBlock({ ...base, isAdmin: true, loginCount: 25 }), "limit_reached");
+  // Without access the invite is asked for first.
+  assert.equal(createBlock({ ...base, loginCount: 20 }), "invite_required");
+});
+
+test("ids for our own logins start at the reserved range and count up", () => {
+  assert.equal(OWN_ID_START, 100_000_000);
+  assert.equal(nextOwnId(null), OWN_ID_START);
+  assert.equal(nextOwnId(undefined), OWN_ID_START);
+  assert.equal(nextOwnId(0), OWN_ID_START);
+  assert.equal(nextOwnId(2_500_000), OWN_ID_START); // an upstream id is never a base
+  assert.equal(nextOwnId(OWN_ID_START), OWN_ID_START + 1);
+  assert.equal(nextOwnId(OWN_ID_START + 41), OWN_ID_START + 42);
+});
+
+test("a password is set here for our own and local logins; upstream ones follow the switch", () => {
+  assert.equal(canSetPassword("eqdev"), true);
+  assert.equal(canSetPassword("local"), true);
+  assert.equal(canSetPassword(null), true);
+  assert.equal(canSetPassword("eqemu"), UPSTREAM_PASSWORD_CHANGE);
+});

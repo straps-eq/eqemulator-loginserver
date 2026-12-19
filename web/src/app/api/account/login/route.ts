@@ -48,7 +48,7 @@ export async function POST(request: NextRequest) {
 
     if (!account.passwordHash) {
       return NextResponse.json(
-        { error: "This account uses Google or Discord sign-in. Please use the OAuth buttons above." },
+        { error: "This account signs in with one of the buttons above, not a password." },
         { status: 400 }
       );
     }

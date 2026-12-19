@@ -1,18 +1,18 @@
 "use client";
 
 import { useEffect, useState } from "react";
-import { User, Link2, Server, Globe, Shield } from "lucide-react";
+import { User, Link2, Swords, Globe, Shield } from "lucide-react";
 
 const sections = [
-  { id: "platform", label: "Platform Account", icon: User },
-  { id: "providers", label: "Connected Accounts", icon: Link2 },
-  { id: "loginserver", label: "Login Server Accounts", icon: Server },
+  { id: "game-logins", label: "Game Logins", icon: Swords },
+  { id: "providers", label: "Sign-in Methods", icon: Link2 },
+  { id: "platform", label: "Site Account", icon: User },
   { id: "worldserver", label: "World Server Accounts", icon: Globe },
   { id: "client-setup", label: "EQ Client Setup", icon: Shield },
 ];
 
 export function AccountNav() {
-  const [active, setActive] = useState("platform");
+  const [active, setActive] = useState("game-logins");
 
   useEffect(() => {
     const observer = new IntersectionObserver(

@@ -25,6 +25,51 @@ function DiscordIcon({ className }: { className?: string }) {
   );
 }
 
+function MicrosoftIcon({ className }: { className?: string }) {
+  return (
+    <svg className={className} viewBox="0 0 24 24" aria-hidden="true">
+      <path d="M2 2h9.5v9.5H2z" fill="#F25022"/>
+      <path d="M12.5 2H22v9.5h-9.5z" fill="#7FBA00"/>
+      <path d="M2 12.5h9.5V22H2z" fill="#00A4EF"/>
+      <path d="M12.5 12.5H22V22h-9.5z" fill="#FFB900"/>
+    </svg>
+  );
+}
+
+function YahooIcon({ className }: { className?: string }) {
+  return (
+    <svg className={className} viewBox="0 0 24 24" aria-hidden="true">
+      <rect x="1" y="1" width="22" height="22" rx="5" fill="#6001D2"/>
+      <path d="M5.2 7.4h3l2 4.6 2-4.6h2.9l-3.7 8v3.4H8.9v-3.4z" fill="#fff"/>
+      <path d="M16.2 7.4h2.9l-.9 6h-1.6z" fill="#fff"/>
+      <circle cx="17.2" cy="16.6" r="1.5" fill="#fff"/>
+    </svg>
+  );
+}
+
+const PROVIDER_BUTTONS: Record<string, { label: string; className: string; Icon: (props: { className?: string }) => React.JSX.Element }> = {
+  google: {
+    label: "Sign in with Google",
+    className: "border-frost-400/15 bg-[#202842]/60 hover:bg-[#202842]/90",
+    Icon: GoogleIcon,
+  },
+  discord: {
+    label: "Sign in with Discord",
+    className: "border-[#5865F2]/30 bg-[#5865F2]/10 hover:bg-[#5865F2]/20",
+    Icon: DiscordIcon,
+  },
+  microsoft: {
+    label: "Sign in with Microsoft",
+    className: "border-frost-400/15 bg-[#202842]/60 hover:bg-[#202842]/90",
+    Icon: MicrosoftIcon,
+  },
+  yahoo: {
+    label: "Sign in with Yahoo",
+    className: "border-[#7E1FFF]/30 bg-[#6001D2]/15 hover:bg-[#6001D2]/25",
+    Icon: YahooIcon,
+  },
+};
+
 function oauthErrorMessage(code: string): string {
   switch (code) {
     case "invalid_provider": return "Invalid sign-in provider.";
@@ -34,12 +79,15 @@ function oauthErrorMessage(code: string): string {
     case "missing_verifier": return "Authentication failed — please try again.";
     case "auth_failed": return "Authentication failed — could not verify with provider.";
     case "email_unverified": return "Your email isn't verified with that provider. Verify it there, or log in with your password and link it from your account page.";
+    case "email_required": return "That account has no email address we can use. Add one with that provider, or sign in another way.";
+    case "email_in_use": return "An EQEmulator.dev account already uses that email address. Sign in the way you did before, then connect this one from your account page.";
+    case "provider_unavailable": return "That sign-in method isn't available on this server.";
     case "account_not_found": return "Account not found — please contact support.";
     default: return "Authentication failed. Please try again.";
   }
 }
 
-function LoginFormInner() {
+function LoginFormInner({ providers }: { providers: string[] }) {
   const router = useRouter();
   const searchParams = useSearchParams();
   const registered = searchParams.get("registered");
@@ -182,7 +230,7 @@ function LoginFormInner() {
           <p className="text-parchment-500 text-sm">
             {mfaRequired
               ? `We sent a 6-digit code to ${mfaEmailHint}`
-              : "Manage your server listings and operator settings"}
+              : "Your game logins and server listings in one place"}
           </p>
         </div>
 
@@ -235,21 +283,21 @@ function LoginFormInner() {
 
           {!mfaRequired ? (
             <div className="space-y-4">
-              {/* OAuth buttons */}
-              <a
-                href="/api/auth/google"
-                className="flex items-center justify-center gap-3 w-full rounded-md border border-frost-400/15 bg-[#202842]/60 hover:bg-[#202842]/90 px-4 py-3 text-sm font-medium text-parchment-200 transition-colors"
-              >
-                <GoogleIcon className="h-5 w-5" />
-                Sign in with Google
-              </a>
-              <a
-                href="/api/auth/discord"
-                className="flex items-center justify-center gap-3 w-full rounded-md border border-[#5865F2]/30 bg-[#5865F2]/10 hover:bg-[#5865F2]/20 px-4 py-3 text-sm font-medium text-parchment-200 transition-colors"
-              >
-                <DiscordIcon className="h-5 w-5" />
-                Sign in with Discord
-              </a>
+              {/* Sign-in buttons, for the providers this server has keys for */}
+              {providers.map((provider) => {
+                const button = PROVIDER_BUTTONS[provider];
+                if (!button) return null;
+                return (
+                  <a
+                    key={provider}
+                    href={`/api/auth/${provider}`}
+                    className={`flex items-center justify-center gap-3 w-full rounded-md border px-4 py-3 text-sm font-medium text-parchment-200 transition-colors ${button.className}`}
+                  >
+                    <button.Icon className="h-5 w-5" />
+                    {button.label}
+                  </a>
+                );
+              })}
 
               {/* Transitional password login for existing users */}
               {!showPasswordLogin ? (
@@ -356,7 +404,7 @@ function LoginFormInner() {
 
         {!mfaRequired && (
           <p className="text-center text-xs text-parchment-600 mt-6">
-            Sign in with Google or Discord to create an account automatically
+            Signing in for the first time creates your EQEmulator.dev account
           </p>
         )}
       </div>
@@ -364,10 +412,10 @@ function LoginFormInner() {
   );
 }
 
-export function LoginForm() {
+export function LoginForm({ providers }: { providers: string[] }) {
   return (
     <Suspense fallback={null}>
-      <LoginFormInner />
+      <LoginFormInner providers={providers} />
     </Suspense>
   );
 }

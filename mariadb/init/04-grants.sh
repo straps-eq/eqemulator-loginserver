@@ -40,6 +40,10 @@ GRANT ALL ON eqemu_login.federation_server_status TO 'eqemu_web'@'%';
 GRANT ALL ON eqemu_login.world_client_support TO 'eqemu_web'@'%';
 GRANT ALL ON eqemu_login.world_client_probe_optout TO 'eqemu_web'@'%';
 
+-- Game login invites (created by migration 016)
+GRANT ALL ON eqemu_login.game_login_invites TO 'eqemu_web'@'%';
+GRANT ALL ON eqemu_login.game_login_access TO 'eqemu_web'@'%';
+
 -- Seed API token for loginserver <-> web communication
 INSERT INTO login_api_tokens (token, can_write, can_read, created_at)
   VALUES ('${LOGINSERVER_API_TOKEN}', 1, 1, NOW())

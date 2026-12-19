@@ -2,6 +2,7 @@ import type { Metadata } from "next";
 import { redirect } from "next/navigation";
 import { SiteFooter } from "@/components/site-footer";
 import { getSession } from "@/lib/session";
+import { configuredProviders } from "@/lib/oauth";
 import { LoginForm } from "./login-form";
 
 export const dynamic = "force-dynamic";
@@ -21,7 +22,7 @@ export default async function LoginPage() {
 
   return (
     <>
-      <LoginForm />
+      <LoginForm providers={configuredProviders()} />
       <SiteFooter />
     </>
   );
