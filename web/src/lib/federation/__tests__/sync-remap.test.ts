@@ -1,7 +1,7 @@
 // Peer-side id translation in applyFullDataSync. Run with `npm test`.
 import { test } from "node:test";
 import { strict as assert } from "node:assert";
-import { buildAdminIdMap, remapAdminId, pickServerWinners, serverNameKey, sameAdminHash, pickAdminPrimaries, isForeignOwner, planWsAdminLinks } from "../sync-remap";
+import { buildAdminIdMap, remapAdminId, pickServerWinners, serverNameKey, sameAdminHash, pickAdminPrimaries, isForeignOwner, planWsAdminLinks, profileWaitsForOwner } from "../sync-remap";
 import { computeStableCollectionHashes } from "../sync-hash";
 
 test("admin ids are translated through the rows applied in the same sync", () => {
@@ -193,4 +193,16 @@ test("a name listed twice by the sender: own row wins, same hash follows, otherw
   assert.equal(r4.unclear.length, 2);
   // A single row is its own primary.
   assert.equal(pickAdminPrimaries([{ id: 1, account_name: "solo", account_password: "" }]).primaries.size, 1);
+});
+
+test("profileWaitsForOwner: an owner here that the sender did not name keeps its profile", () => {
+  // The sender has no owner (0) or one not matched here, and the world has an owner here: wait.
+  assert.equal(profileWaitsForOwner({ adminsSent: true, mappedOwner: null, ownerHere: 7 }), true);
+  // The sender names an owner matched here: the profile follows it.
+  assert.equal(profileWaitsForOwner({ adminsSent: true, mappedOwner: 7, ownerHere: 7 }), false);
+  assert.equal(profileWaitsForOwner({ adminsSent: true, mappedOwner: 9, ownerHere: 7 }), false);
+  // No owner here: no operator here to protect.
+  assert.equal(profileWaitsForOwner({ adminsSent: true, mappedOwner: null, ownerHere: 0 }), false);
+  // A node that is not sent world server accounts takes the public profile.
+  assert.equal(profileWaitsForOwner({ adminsSent: false, mappedOwner: null, ownerHere: 7 }), false);
 });

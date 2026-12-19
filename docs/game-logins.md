@@ -247,11 +247,17 @@ an older standby answers logins with the passwords it holds: a password
 changed on the master while that standby is behind reaches it only after its
 upgrade.
 
-An older master also keeps its own housekeeping until it is upgraded. In
-1.7.19 that removes a world row routed through another node when a world of
-the same name is connected locally, or when that node stops listing it, and
-removes profiles whose world row is gone. So pause the 1.7.19 master's sync
-for the time between the two upgrades. On the master, in `/opt/eqemu` (add
+An older node also keeps its own housekeeping until it is upgraded. In
+1.7.3 and 1.7.19 that removes a world row routed through another node when a
+world of the same name is connected locally, or when that node stops listing
+it, and removes profiles whose world row is gone. A new node that starts
+syncing right after its upgrade also matches world server accounts and links
+before anyone has compared the two nodes. So the release runs in a
+maintenance window with the sync paused on both nodes, from just before the
+final lists ("Lists to keep for a release") until both upgrades are done and
+compared. Tell the world operators first that world server accounts,
+profiles and banners should not be changed during the window (logins and
+worlds go on as normal). On each node, in `/opt/eqemu` (add
 `-f docker-compose.release.yml` to both `docker compose` commands on a node
 that runs that file):
 
@@ -263,13 +269,15 @@ docker compose exec -T web sh -c 'test -z "$FEDERATION_SYNC_SECRET" && echo "syn
 ```
 
 The last line must print `sync paused` (it shows no value either way).
-Without that value 1.7.19 runs no sync cycle (and so no housekeeping), and a
-peer's "please sync" call does nothing either; its log still says
-`auto-sync started`, which means nothing here. The master's loginserver
-keeps answering logins, and the standby keeps reading the master's data.
-Two things still run on the master and are left alone for this short
-window: the admin **Sync Now** button (do not press it) and an operator
-deleting their own world server account on their account page.
+Without that value 1.7.3, 1.7.19 and this version run no sync cycle (and so
+no housekeeping), and a peer's "please sync" call does nothing either; the
+log still says `auto-sync started`, which means nothing here. Each node's
+loginserver keeps answering logins. The value stays blank through each
+node's upgrade (the new website starts paused too, and its upgrade checks do
+not need it). Two things still run and are left alone for the window: the
+admin **Sync Now** button (do not press it on either node until the release
+steps say so) and an operator deleting their own world server account on
+their account page (which is why the operators are told first).
 
 The 1.7.19 loginserver also still writes a world's owner when it
 reconnects, as it always has: a world that reconnects without its world
@@ -279,15 +287,89 @@ and the owner lists taken before the release are compared with the owners
 after it. The new standby never clears an owner because the master's row
 has none.
 
-The master's upgrade puts the value back: before it, copy the line back
-from `~/env-before-release` (the upgrade recreates the website, which then
-picks it up). Take a backup of the master's database first in any case.
+After both upgrades, and after the lists taken then have been compared with
+the ones from before, the value goes back: copy the line from
+`~/env-before-release` into `.env` on the master first, then on the
+standby, and recreate the website on each with `docker compose up -d
+--no-deps web`. Take a backup of both databases before the window in any
+case.
 
 Do not roll the master's website back to 1.7.19 after this version ran
 there. 1.7.19's housekeeping removes every profile without a world row, and
 this version stores the profiles of operators whose world has not connected
 yet exactly that way. Roll back the database from the backup too, or not at
 all.
+
+### Lists to keep for a release
+
+Taken on both nodes, read only: once before the window as a first look, and
+again inside the window with the sync paused, which are the lists
+everything afterwards is compared with. The queries run on 1.7.3, 1.7.19
+and this version alike. Ids differ between nodes, so compare by world name,
+account name and fingerprint. Hashes are shortened to fingerprints so the
+lists can be put side by side without copying passwords or email addresses
+around.
+
+```sql
+-- 1. Worlds, owners and profiles. On this version, after the upgrade,
+--    replace "NULL AS origin_node_id" with "o.origin_node_id" and add
+--    "LEFT JOIN world_server_origins o ON o.world_server_id = w.id".
+SELECT w.id, w.short_name, w.federation_source_node_id AS routed_through, NULL AS origin_node_id,
+       w.login_server_admin_id AS owner_id, a.account_name AS owner,
+       LEFT(SHA2(a.account_password, 256), 12) AS owner_fingerprint,
+       p.id AS profile_id, p.login_server_admin_id AS profile_owner_id, pa.account_name AS profile_owner,
+       LEFT(SHA2(CONCAT_WS('|', COALESCE(p.description, ''), COALESCE(p.website_url, ''), COALESCE(p.discord_url, ''),
+       COALESCE(SUBSTRING_INDEX(p.banner_image_url, '/', -1), ''), COALESCE(p.expansion_era, ''),
+       COALESCE(p.custom_ruleset, ''), COALESCE(p.tags, ''), COALESCE(p.display_tier, ''),
+       COALESCE(p.show_player_count, '')), 256), 12) AS profile_fingerprint
+  FROM login_world_servers w
+  LEFT JOIN login_server_admins a ON a.id = w.login_server_admin_id
+  LEFT JOIN server_profiles p ON p.world_server_id = w.id
+  LEFT JOIN login_server_admins pa ON pa.id = p.login_server_admin_id
+ ORDER BY w.short_name, w.id;
+
+-- 2. Profiles with no world row (still waiting, or their row is gone).
+SELECT p.id, p.world_server_id, p.login_server_admin_id, a.account_name, p.updated_at,
+       LEFT(SHA2(CONCAT_WS('|', COALESCE(p.description, ''), COALESCE(p.website_url, ''), COALESCE(p.discord_url, ''),
+       COALESCE(SUBSTRING_INDEX(p.banner_image_url, '/', -1), ''), COALESCE(p.expansion_era, ''),
+       COALESCE(p.custom_ruleset, ''), COALESCE(p.tags, ''), COALESCE(p.display_tier, ''),
+       COALESCE(p.show_player_count, '')), 256), 12) AS profile_fingerprint
+  FROM server_profiles p
+  LEFT JOIN login_world_servers w ON w.id = p.world_server_id
+  LEFT JOIN login_server_admins a ON a.id = p.login_server_admin_id
+ WHERE w.id IS NULL;
+
+-- 3. Every world server account, own and copied, with where it came from.
+SELECT id, account_name, COALESCE(federation_source_node_id, 0) AS source, registration_date,
+       LEFT(SHA2(account_password, 256), 12) AS fingerprint
+  FROM login_server_admins ORDER BY account_name, id;
+
+-- 4. Who can manage each world server account: the website account linked
+--    to it, by name, email fingerprint and sign-in fingerprints.
+SELECT a.account_name, a.id AS admin_id, LEFT(SHA2(a.account_password, 256), 12) AS fingerprint,
+       l.platform_account_id, pa.username, LEFT(SHA2(LOWER(pa.email), 256), 12) AS email_fingerprint,
+       (SELECT GROUP_CONCAT(CONCAT(ol.provider, ':', LEFT(SHA2(ol.provider_user_id, 256), 12))
+                            ORDER BY ol.provider, ol.provider_user_id SEPARATOR ' ')
+          FROM platform_oauth_links ol WHERE ol.platform_account_id = pa.id) AS sign_ins
+  FROM login_server_admins a
+  JOIN world_server_admin_links l ON l.login_server_admin_id = a.id
+  LEFT JOIN platform_accounts pa ON pa.id = l.platform_account_id
+ ORDER BY a.account_name, pa.username;
+
+-- 5. Server claims, without their tokens.
+SELECT id, world_server_id, login_account_id, verification_method, verified, created_at
+  FROM server_claims ORDER BY id;
+```
+
+Also keep `sha256sum uploads/banners/*` from each node. A node that runs
+`docker-compose.release.yml` copies its banners out of the web container
+first (UPGRADING.md), so take the checksums after that.
+
+After each upgrade, run the same queries again (list 1 in its form for this
+version) and compare. Look at every world whose owner, owner fingerprint,
+profile owner or profile fingerprint changed, whether it went to nobody or
+to a different account, and at every account or link that is new, gone or
+different.
 
 ### After the main node was restored from a backup
 
@@ -510,50 +592,25 @@ replaces its profile with the master's, so each world on the list has to
 pass three checks first.
 
 1. **Its profile is the same on both nodes**, or what should stay has been
-   copied to the master's site. Run on each node (read only); the
-   fingerprint covers every profile field the sync writes, and the banner by
-   its file name. Compare the banner files themselves with
-   `sha256sum uploads/banners/*` on both nodes.
+   copied to the master's site: the same `profile_fingerprint` in list 1 of
+   "Lists to keep for a release" (taken after both upgrades) on both nodes,
+   and the same checksum for its banner file. A world that has a profile on
+   one node and none on the other counts as different.
+2. **Its owner is the same account on both nodes**: the same `owner` and
+   `owner_fingerprint` in list 1, and the same `profile_owner` where it has
+   a profile.
+3. **The same person manages it on both nodes, and can on the master.** In
+   list 4, the owner's account has at least one linked website account on
+   the master, and the linked website accounts are the same on both nodes
+   (same `username`, `email_fingerprint` and `sign_ins`). A count of links is
+   not enough: it does not say who they are.
 
-   ```sql
-   SELECT w.id, w.short_name, w.federation_source_node_id AS routed_through, o.origin_node_id,
-          a.account_name AS owner, p.id AS profile_id,
-          LEFT(SHA2(CONCAT_WS('|', COALESCE(p.description, ''), COALESCE(p.website_url, ''), COALESCE(p.discord_url, ''),
-               COALESCE(SUBSTRING_INDEX(p.banner_image_url, '/', -1), ''), COALESCE(p.expansion_era, ''),
-               COALESCE(p.custom_ruleset, ''), COALESCE(p.tags, ''), COALESCE(p.display_tier, ''),
-               COALESCE(p.show_player_count, '')), 256), 12) AS profile_fingerprint
-     FROM login_world_servers w
-     LEFT JOIN world_server_origins o ON o.world_server_id = w.id
-     LEFT JOIN login_server_admins a ON a.id = w.login_server_admin_id
-     LEFT JOIN server_profiles p ON p.world_server_id = w.id
-    ORDER BY w.short_name, w.id;
-   -- profiles still waiting for their world
-   SELECT p.id, a.account_name, p.updated_at FROM server_profiles p
-     LEFT JOIN login_server_admins a ON a.id = p.login_server_admin_id
-    WHERE p.world_server_id IS NULL OR p.world_server_id = 0;
-   ```
-
-   A world that has a profile on one node and none on the other counts as
-   different.
-2. **Its owner is the same account on both nodes** (same name in the
-   `owner` column, and the same fingerprint in the account lists under
-   "World server accounts on more than one node").
-3. **Its operator can manage it on the master.** On the master (read only):
-
-   ```sql
-   SELECT w.short_name, a.account_name AS owner, COUNT(l.id) AS website_links
-     FROM login_world_servers w
-     LEFT JOIN login_server_admins a ON a.id = w.login_server_admin_id
-     LEFT JOIN world_server_admin_links l ON l.login_server_admin_id = a.id
-    WHERE w.short_name IN ('<name>', '<name>')
-    GROUP BY w.id;
-   ```
-
-   An owner with 0 website links on the master cannot edit that world's
-   profile there. Leave such a world out of the list: its record on the
+   An owner with no linked website account on the master cannot edit that
+   world's profile there; one whose linked accounts differ may be two
+   different people. Leave such a world out of the list: its record on the
    standby stays as it is, and its operator goes on managing it there.
 
-Look at every world in the first query whose origin is 0 or empty although
+Look at every world in list 1 whose origin is 0 or empty although
 it is the master's: a master's world that once failed over to the standby
 got origin 0 from migration 017, including one that is connected to the
 standby right now (`routed_through` empty). Then, on the standby, with the
@@ -627,36 +684,25 @@ origin_node_id = ... WHERE world_server_id = ...`), followed by Sync Now.
   on their account page. Worlds that sign in to the master with it use the
   master's copy.
 
-  Before the release, list the world server accounts on both nodes and
-  compare them (all read only). The hash is shortened to a fingerprint so
-  the lists can be put side by side without copying passwords around:
+  Before the release, take lists 3 and 4 of "Lists to keep for a release"
+  on both nodes, and on the standby also the names it holds twice (all read
+  only):
 
   ```sql
-  -- on the standby: its own accounts
-  SELECT id, account_name, registration_date, LEFT(SHA2(account_password, 256), 12) AS fingerprint
-    FROM login_server_admins WHERE COALESCE(federation_source_node_id, 0) = 0 ORDER BY account_name;
-  -- on the standby: names held twice
   SELECT account_name, GROUP_CONCAT(id ORDER BY id) AS ids, GROUP_CONCAT(COALESCE(federation_source_node_id, 0) ORDER BY id) AS sources
     FROM login_server_admins GROUP BY account_name HAVING COUNT(*) > 1;
-  -- on the master: every account, with where it came from
-  SELECT id, account_name, COALESCE(federation_source_node_id, 0) AS source, registration_date,
-         LEFT(SHA2(account_password, 256), 12) AS fingerprint
-    FROM login_server_admins ORDER BY account_name;
-  -- on each node: which worlds and website accounts hang on each account
-  SELECT a.account_name, a.id, GROUP_CONCAT(DISTINCT w.short_name) AS worlds,
-         GROUP_CONCAT(DISTINCT l.platform_account_id) AS website_accounts
-    FROM login_server_admins a
-    LEFT JOIN login_world_servers w ON w.login_server_admin_id = a.id
-    LEFT JOIN world_server_admin_links l ON l.login_server_admin_id = a.id
-   GROUP BY a.id ORDER BY a.account_name;
   ```
 
   Keep the lists with the release notes. Look at: a name in the "held
   twice" list; a name that is the standby's own and is on the master with a
   different fingerprint (two different accounts, or a password changed on
-  one side); and a name on the master with source 0 that is also the
-  standby's own (made on both sides). The sync leaves all of those as they
-  are; what to do with them is decided by hand.
+  one side); a name on the master with source 0 that is also the
+  standby's own (made on both sides); a copy on the standby whose
+  fingerprint is not the master's; and a name the standby holds as two
+  copies of the same node's account. The sync leaves all of those as they
+  are (two copies of one account are not used for that node's worlds or
+  links at all, and the web log says `could not be matched to one account
+  for certain`); what to do with them is decided by hand.
 - World server accounts are made on the master, and a node writes only the
   master's. From any other node the copies already held are used to match
   the owners of that node's worlds, and nothing is added, changed or removed;

@@ -130,7 +130,7 @@ export async function POST(request: NextRequest) {
         return NextResponse.json({ error: BLOCK_MESSAGE.limit_reached, block: "limit_reached" }, { status: 403 });
       }
       if (result.error === "out_of_ids") {
-        return NextResponse.json({ error: "New game logins cannot be made right now. An admin has been told." }, { status: 503 });
+        return NextResponse.json({ error: "New game logins cannot be made right now. The problem has been logged for the site admin." }, { status: 503 });
       }
       return NextResponse.json({ error: "The server is busy. Try again in a moment." }, { status: 503 });
     }

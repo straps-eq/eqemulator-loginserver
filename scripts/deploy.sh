@@ -222,7 +222,7 @@ running_image_ref() { # SERVICE -> repo@sha256 of the running container, best ef
   local c="eqemu-$1" ref id rd
   ref="$(docker inspect -f '{{.Config.Image}}' "$c" 2>/dev/null || true)"
   [ -n "$ref" ] || { echo ""; return 0; }
-  if [[ "$ref" == *@sha256:* ]]; then echo "${ref#*@sha256:}" | grep -qE '^[0-9a-f]{64}$' && { echo "$ref" | sed -E 's/:[^/@]+@/@/'; return 0; }; fi
+  if [[ "$ref" == *@sha256:* ]]; then grep -qE '^[0-9a-f]{64}$' <<<"${ref#*@sha256:}" && { echo "$ref" | sed -E 's/:[^/@]+@/@/'; return 0; }; fi
   id="$(docker inspect -f '{{.Image}}' "$c" 2>/dev/null || true)"
   rd="$(docker image inspect -f '{{range .RepoDigests}}{{println .}}{{end}}' "$id" 2>/dev/null | grep "^${IMAGE_PREFIX}$1@" | head -n 1 || true)"
   echo "${rd:-$ref}"
@@ -280,7 +280,17 @@ finish() {
   if [ "$code" = 0 ]; then log "$result${msg:+: $msg}"; else log "RESULT $result (exit $code)${msg:+: $msg}"; err="$msg"; fi
   # The timer repeats every 15 min: only notify when the outcome changes.
   if [ "$MODE" = auto ] && [ "$(status_get last_result)" = "$result" ] && [ "$(status_get last_error)" = "$err" ]; then same=1; fi
-  if { [ "$result" = ok ] || [ "$result" = rolled_back ]; } && [ "$DRY_RUN" = 0 ]; then rm -f "$UNHEALTHY_FILE" "$INSTALLING_FILE"; fi
+  # A rollback puts back what was there before this run. For a recovery run
+  # that is the kept or unfinished upgrade the markers describe, so they stay
+  # (and the timer keeps saying needs_operator); only a run that finishes ok
+  # clears them then.
+  if [ "$DRY_RUN" = 0 ]; then
+    if [ "$result" = ok ] || { [ "$result" = rolled_back ] && [ "$RECOVERING" = 0 ]; }; then
+      rm -f "$UNHEALTHY_FILE" "$INSTALLING_FILE"
+    elif [ "$result" = rolled_back ]; then
+      log "the earlier upgrade problem is still there after this rollback; $UNHEALTHY_FILE / $INSTALLING_FILE stay until a run finishes ok"
+    fi
+  fi
   write_status "$result" "$err"
   if [ "$same" = 0 ] && [ "$DRY_RUN" = 0 ]; then
     case "$result" in
@@ -311,7 +321,7 @@ on_exit() {
     if [ "$CHANGED" = 1 ] && [ "$ROLLING_BACK" = 0 ]; then
       log "unexpected error (exit $rc) after changes started: rolling back"
       if rollback_changes "unexpected error (exit $rc)"; then
-        rm -f "$INSTALLING_FILE"
+        [ "$RECOVERING" = 0 ] && rm -f "$INSTALLING_FILE"
         write_status rolled_back "unexpected error (exit $rc); rolled back"
         notify "rolled_back: unexpected error (exit $rc)"
         rc=$E_ROLLED_BACK
@@ -642,8 +652,8 @@ heartbeat_check() { # web log since restart must show the heartbeat pattern and 
   fi
   while ((SECONDS < end)); do
     logs="$(docker logs --since "$RESTART_SINCE" eqemu-web 2>&1 || true)"
-    if printf '%s' "$logs" | grep -qE "$FORBIDDEN_LOG_RE"; then HEALTH_ERR="web log shows database access errors"; return 1; fi
-    printf '%s' "$logs" | grep -qE "$CF_HEARTBEAT_RE" && return 0
+    if grep -qE "$FORBIDDEN_LOG_RE" <<<"$logs"; then HEALTH_ERR="web log shows database access errors"; return 1; fi
+    grep -qE "$CF_HEARTBEAT_RE" <<<"$logs" && return 0
     sleep 5
   done
   HEALTH_ERR="web log never showed /$CF_HEARTBEAT_RE/ after the restart"
@@ -901,7 +911,7 @@ take_snapshot() {
         # shellcheck disable=SC2016 # expanded inside the container
         docker exec eqemu-mariadb sh -c 'MYSQL_PWD="$MARIADB_ROOT_PASSWORD" exec mariadb-dump -uroot \
           --single-transaction --quick --routines --events --triggers --databases "$MARIADB_DATABASE"' | gzip >"$dump") \
-     || ! gunzip -c "$dump" | tail -n 1 | grep -q 'Dump completed'; then
+     || ! grep -q 'Dump completed' <<<"$(gunzip -c "$dump" | tail -n 1)"; then
     rm -f "$dump"
     finish failed "$E_FAIL" "pre-upgrade dump failed or is incomplete; nothing was changed"
   fi
@@ -1039,7 +1049,7 @@ bootstrap_migrations() { # HAS_TABLE HAS_SUM; sets BOOT_APPLIED for --dry-run
 
   while read -r sum f; do
     [[ "$f" =~ ^[A-Za-z0-9._-]+\.sql$ && "$sum" =~ ^[0-9a-f]{64}$ ]] || continue
-    if [ -n "$existing" ] && printf '%s\n' "$existing" | grep -qxF -- "$f"; then continue; fi
+    if [ -n "$existing" ] && grep -qxF -- "$f" <<<"$existing"; then continue; fi
     ok=1 q=""
     while IFS= read -r q; do
       [ -n "$q" ] || continue
@@ -1213,8 +1223,17 @@ record_refused_rollback() { # WHY
 # Before an install changes anything: write the install marker and read it
 # back. A run that cannot do that changes nothing.
 mark_installing() {
-  printf '%s\n' "$RUN_TARGET from $CUR_VERSION, started $(date -u +%Y-%m-%dT%H:%M:%SZ)" 2>/dev/null >"$INSTALLING_FILE" || return 1
-  [ -s "$INSTALLING_FILE" ]
+  local line
+  line="$RUN_TARGET from $CUR_VERSION, started $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+  if [ "$RECOVERING" = 1 ]; then
+    # What an earlier run left is kept: this line goes under it.
+    printf '%s\n' "recovery run: $line" 2>/dev/null >>"$INSTALLING_FILE" || return 1
+    line="recovery run: $line"
+  else
+    printf '%s\n' "$line" 2>/dev/null >"$INSTALLING_FILE" || return 1
+  fi
+  # Read back: the marker has to say what was just written.
+  [ "$(tail -n 1 "$INSTALLING_FILE" 2>/dev/null)" = "$line" ]
 }
 
 # Restore versions.env.previous (falling back to :previous tags for any digest

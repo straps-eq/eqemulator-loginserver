@@ -203,6 +203,25 @@ fi
   INSTALLING_FILE="$T/installing"; UNHEALTHY_FILE="$T/no-such-dir/unhealthy"
   record_refused_rollback "health check failed (y)" 2>/dev/null
   if [ -s "$INSTALLING_FILE" ]; then ok; else bad "install marker removed when the unhealthy marker could not be written"; fi
+  # A recovery run keeps what the earlier run wrote and adds its own line.
+  printf 'earlier run\n' >"$INSTALLING_FILE"; RECOVERING=1
+  yes mark_installing
+  eq "$(head -n 1 "$INSTALLING_FILE")" "earlier run" "recovery keeps the earlier install marker"
+  case "$(tail -n 1 "$INSTALLING_FILE")" in "recovery run: 9.9.9 from 9.9.8, started "*) ok ;; *) bad "recovery line: $(tail -n 1 "$INSTALLING_FILE")" ;; esac
+  # A recovery run that rolls back keeps both markers; one that ends ok, or
+  # an ordinary run that rolls back, clears them.
+  UNHEALTHY_FILE="$T/unhealthy"; printf 'kept\n' >"$UNHEALTHY_FILE"; DRY_RUN=0; MODE=manual
+  # shellcheck disable=SC2329 # called by the sourced deploy.sh functions
+  write_status() { :; }
+  # shellcheck disable=SC2329 # called by the sourced deploy.sh functions
+  notify() { :; }
+  (finish rolled_back 0 "test" >/dev/null 2>&1)
+  if [ -s "$UNHEALTHY_FILE" ] && [ -s "$INSTALLING_FILE" ]; then ok; else bad "markers cleared by a recovery run that rolled back"; fi
+  (RECOVERING=0; finish rolled_back 0 "test" >/dev/null 2>&1)
+  if [ ! -e "$UNHEALTHY_FILE" ] && [ ! -e "$INSTALLING_FILE" ]; then ok; else bad "markers kept by an ordinary run that rolled back"; fi
+  printf 'kept\n' >"$UNHEALTHY_FILE"; printf 'x\n' >"$INSTALLING_FILE"
+  (finish ok 0 "test" >/dev/null 2>&1)
+  if [ ! -e "$UNHEALTHY_FILE" ] && [ ! -e "$INSTALLING_FILE" ]; then ok; else bad "markers kept by a recovery run that ended ok"; fi
   echo "PASS=$PASS FAIL=$FAIL" >"$T/sub.result"
 )
 # shellcheck disable=SC1091

@@ -204,3 +204,18 @@ export function pickAdminPrimaries<T extends { id?: unknown; account_name?: unkn
   });
   return { primaries, followers, unclear };
 }
+
+/**
+ * Whether a sender's profile for a world copy waits this cycle because of
+ * its owner. It waits when the world has an owner here that the sender did
+ * not name for certain (the sender's owner is not matched here, or the
+ * sender has none), so a profile tied to an operator here is not swapped
+ * for one the sender holds under nobody or under an unmatched account. A
+ * node that is not sent world server accounts (a mesh node) matches no
+ * owner and still takes the public profile.
+ */
+export function profileWaitsForOwner(opts: { adminsSent: boolean; mappedOwner: number | null; ownerHere: number }): boolean {
+  if (!opts.adminsSent) return false;
+  if (opts.mappedOwner !== null && opts.mappedOwner > 0) return false;
+  return opts.ownerHere > 0;
+}

@@ -28,7 +28,7 @@ import { readLocalServerList } from "./local-server-list";
 import { DISABLED_PASSWORD } from "@/lib/game-login";
 import { attachWaitingProfiles } from "@/lib/server-profile-store";
 import { mayBeChangedBy, recordMissingOrigins, recordWorldOrigin, worldsWithoutOrigin, REGISTERED_HERE } from "@/lib/world-origin";
-import { buildAdminIdMap, remapAdminId, pickServerWinners, pickAdminPrimaries, sameAdminHash, serverNameKey, isForeignOwner, planWsAdminLinks, type LocalWsLink, type WantedWsLink } from "./sync-remap";
+import { buildAdminIdMap, remapAdminId, pickServerWinners, pickAdminPrimaries, profileWaitsForOwner, sameAdminHash, serverNameKey, isForeignOwner, planWsAdminLinks, type LocalWsLink, type WantedWsLink } from "./sync-remap";
 import { verifyMessage } from "./crypto";
 import { cacheGet, cacheSet, cacheDel } from "@/lib/redis";
 import { randomBytes } from "crypto";
@@ -971,6 +971,10 @@ async function applyFullDataSync(data: SyncDataResponse, sourceNodeId: number): 
     let heldBack = 0;
     let unnumberedRefused = 0;
     let badRevs = 0;
+    // Logins from the master that were not compared with the one here at
+    // all (refused, or left alone for another reason). While there are any,
+    // the held-back count below would leave them out, so it is not given.
+    let notCompared = 0;
 
     const conflicts: Array<{ id: number; incoming: string; held: string }> = [];
     const claimHeld: string[] = [];
@@ -981,6 +985,7 @@ async function applyFullDataSync(data: SyncDataResponse, sourceNodeId: number): 
         const parsed = parseSyncedAccount(acct);
         if (!parsed) {
           skipped++;
+          notCompared++;
           continue;
         }
         const { id: incomingId, name, source: srcLs } = parsed;
@@ -991,6 +996,7 @@ async function applyFullDataSync(data: SyncDataResponse, sourceNodeId: number): 
         if (sentRev.state === "invalid") {
           badRevs++;
           skipped++;
+          notCompared++;
           continue;
         }
         const rev = sentRev.state === "numbered" ? sentRev.rev : null;
@@ -998,6 +1004,7 @@ async function applyFullDataSync(data: SyncDataResponse, sourceNodeId: number): 
         const mode = accountApplyMode({ senderIsMaster, receiverIsMaster: isMasterNode, incomingManaged });
         if (mode === "skip") {
           skipped++;
+          notCompared++;
           continue;
         }
         // "full" also carries the flag, "legacy" leaves the local flag alone.
@@ -1023,6 +1030,7 @@ async function applyFullDataSync(data: SyncDataResponse, sourceNodeId: number): 
             held: `${byId[0].account_name} (${byId[0].source_loginserver || "local"})`,
           });
           skipped++;
+          notCompared++;
           continue;
         }
 
@@ -1037,6 +1045,7 @@ async function applyFullDataSync(data: SyncDataResponse, sourceNodeId: number): 
           if (claimRefs.length > 0) {
             claimHeld.push(`${name} (login ${localIdForIdentity}, master id ${incomingId}, claim ${claimRefs.map((c) => c.id).join("/")})`);
             skipped++;
+            notCompared++;
             continue;
           }
           // The row takes the master's id, with its link, or not at all.
@@ -1139,10 +1148,17 @@ async function applyFullDataSync(data: SyncDataResponse, sourceNodeId: number): 
       // database from a backup looks like (credential-order.ts).
       // Written once the transaction has committed (below), and only when
       // the master sent its game logins in full (an older master, which
-      // says nothing, always sends them) and every row went through.
+      // says nothing, always sends them) and every row it sent was compared
+      // with the login here: none failed, none was refused and none was
+      // left alone for another reason (an id held by another login, a claim).
       // Otherwise the count is forgotten and reported as unknown.
       const accountsComplete = Array.isArray(data.complete) ? data.complete.includes("accounts") : true;
-      heldBackToNote = accountsComplete && rowErrors === rowErrorsBeforeAccounts ? heldBack + unnumberedRefused : -1;
+      heldBackToNote = accountsComplete && rowErrors === rowErrorsBeforeAccounts && notCompared === 0
+        ? heldBack + unnumberedRefused
+        : -1;
+      reportOnChange("logins-not-compared", notCompared > 0 ? [String(notCompared)] : [], (items) =>
+        `[sync_data] ${items[0]} login(s) from the master were not compared with the logins here (refused or kept apart, see above), so this node reports its newer-password count as unknown`
+      );
     }
     if (conflicts.length > 0) {
       // Not an error that a retry would fix, so it does not hold the rest
@@ -1197,7 +1213,13 @@ async function applyFullDataSync(data: SyncDataResponse, sourceNodeId: number): 
     const sentAdmins = pickAdminPrimaries(data.admins as Array<Record<string, unknown>>);
     for (const a of sentAdmins.unclear) {
       adminsUnclear.push(`${a.account_name} (listed more than once by node ${sourceNodeId}, with different passwords)`);
-      syncedAdminNames.add(serverNameKey(String(a.account_name)));
+    }
+    // Every name the sender lists, whatever happens to it below. Only these
+    // decide which copies the sender no longer lists.
+    for (const a of data.admins) {
+      if (typeof a.account_name === "string" && a.account_name.trim() !== "") {
+        syncedAdminNames.add(serverNameKey(a.account_name));
+      }
     }
     for (const adm of data.admins) {
       try {
@@ -1218,15 +1240,26 @@ async function applyFullDataSync(data: SyncDataResponse, sourceNodeId: number): 
           // versions): which row is the account is not certain, so none is
           // used or changed.
           adminsUnclear.push(`${adm.account_name} (own rows ${ownRows.map((r) => r.id).join(", ")} here)`);
-          syncedAdminNames.add(serverNameKey(String(adm.account_name)));
           continue;
         }
-        // Two copies of the sender's one account (older versions): both are
-        // the sender's, and the lowest id is used, as before.
-        const existingAdm = existingRows.slice(0, 1);
+        if (existingRows.length > 1) {
+          // Two or more copies of the sender's account here (older
+          // versions). Worlds, links and profiles here may point at any of
+          // them, so none is picked: nothing is linked or changed for the
+          // name, and what points at each copy stays as it is.
+          adminsUnclear.push(`${adm.account_name} (copies ${existingRows.map((r) => r.id).join(", ")} of node ${sourceNodeId}'s account here)`);
+          continue;
+        }
+        const existingAdm = existingRows;
         const ownSameName = ownRows;
 
         if (!takesLogins) {
+          if (existingAdm.length > 0 && ownSameName.length > 0) {
+            // This node's own account and a copy of the sender's under one
+            // name: which one the sender's worlds mean is not certain.
+            adminsTwice.push(`${adm.account_name} (own id ${ownSameName[0].id}, copy id ${existingAdm[0].id} of node ${sourceNodeId})`);
+            continue;
+          }
           if (existingAdm.length > 0) {
             adminPairs.push({ sourceId: adm.id, localId: existingAdm[0].id });
             continue;
@@ -1259,11 +1292,9 @@ async function applyFullDataSync(data: SyncDataResponse, sourceNodeId: number): 
         if (existingAdm.length === 0 && ownSameName.length > 0) {
           if (!sameAdminHash(ownSameName[0].account_password, adm.account_password)) {
             adminsNameClash.push(`${adm.account_name} (own id ${ownSameName[0].id})`);
-            syncedAdminNames.add(serverNameKey(String(adm.account_name)));
             continue;
           }
           adminPairs.push({ sourceId: adm.id, localId: ownSameName[0].id });
-          syncedAdminNames.add(serverNameKey(String(adm.account_name)));
           ownAdminsKept.push(`${adm.account_name} (id ${ownSameName[0].id})`);
           continue;
         }
@@ -1274,8 +1305,6 @@ async function applyFullDataSync(data: SyncDataResponse, sourceNodeId: number): 
           // row a world signs in with is up to the loginserver, so it is
           // reported for the operator to sort out by hand.
           adminsTwice.push(`${adm.account_name} (own id ${ownSameName[0].id}, copy id ${existingAdm[0].id})`);
-          // Still listed by the master: the copy is not one to clean up below.
-          syncedAdminNames.add(serverNameKey(String(adm.account_name)));
           continue;
         }
 
@@ -1303,7 +1332,6 @@ async function applyFullDataSync(data: SyncDataResponse, sourceNodeId: number): 
           localAdminId = Number(ins.insertId);
         }
         adminPairs.push({ sourceId: adm.id, localId: localAdminId });
-        syncedAdminNames.add(serverNameKey(String(adm.account_name)));
         const [admResult] = await conn.execute(`SELECT ROW_COUNT() as c`) as unknown as [Array<{ c: number }>];
         if (admResult[0].c > 0) applied++;
       } catch (err) {
@@ -1318,8 +1346,8 @@ async function applyFullDataSync(data: SyncDataResponse, sourceNodeId: number): 
     );
     skipped += adminsTwice.length;
     reportOnChange(`admins-twice:${sourceNodeId}`, adminsTwice, (items) =>
-      `[sync_data] ${items.length} world server account name(s) are here twice, as this node's own and as the master's copy: `
-      + `${items.slice(0, 20).join(", ")}. Both are kept as they are and neither is used for the master's worlds or links; see "World server accounts on more than one node" in docs/game-logins.md.`
+      `[sync_data] ${items.length} world server account name(s) are here twice, as this node's own and as a copy of node ${sourceNodeId}'s: `
+      + `${items.slice(0, 20).join(", ")}. Both are kept as they are and neither is used for that node's worlds or links; see "World server accounts on more than one node" in docs/game-logins.md.`
     );
     // The sender's other rows for an account taken above, with the same hash.
     sentAdmins.followers.forEach((primary, follower) => {
@@ -1347,7 +1375,10 @@ async function applyFullDataSync(data: SyncDataResponse, sourceNodeId: number): 
     // it: no world, no link to a website account and no profile. One that
     // is still in use stays, with whatever hangs on it, and is reported.
     // The statement checks that itself, against the rows as they are.
-    if (syncedAdminNames.size > 0) {
+    // Only the master's list is followed this way: the copies held of any
+    // other node's accounts were never written by this version, and are left
+    // as they are.
+    if (takesLogins && syncedAdminNames.size > 0) {
       const [existingAdmins] = await conn.execute(
         `SELECT id, account_name FROM login_server_admins WHERE federation_source_node_id = ?`,
         [sourceNodeId]
@@ -1416,23 +1447,17 @@ async function applyFullDataSync(data: SyncDataResponse, sourceNodeId: number): 
     };
     const worldsAmbiguous: string[] = [];
     const ownerUncertain = new Set<number>();
+    // Whether the sender sent its world server accounts at all. A sender
+    // that has worlds with owners always has accounts to send, so an empty
+    // list means this node is not given them (a mesh node).
+    const adminsSent = Array.isArray(data.admins) && data.admins.length > 0;
     for (const srv of serverRows) {
       try {
         // The sender's copy: a row routed to the sender, or, while the world
         // is connected here (routing cleared), a row whose recorded origin is
         // the sender. Every candidate is looked at; a change is made only
         // when exactly one of them may be changed on the sender's word.
-        const [candidates] = await conn.execute(
-          `SELECT lws.id, o.origin_node_id AS origin
-             FROM login_world_servers lws
-             LEFT JOIN world_server_origins o ON o.world_server_id = lws.id
-            WHERE lws.short_name = ?
-              AND (lws.federation_source_node_id = ?
-                   OR (o.origin_node_id = ? AND (lws.federation_source_node_id IS NULL OR lws.federation_source_node_id = 0)))
-            ORDER BY lws.id`,
-          [srv.short_name, sourceNodeId, sourceNodeId] as (string | number)[]
-        ) as unknown as [Array<{ id: number; origin: number | null }>];
-        const eligible = candidates.filter((c) => mayBeChangedBy(c.origin, sourceNodeId));
+        const { candidates, eligible } = await senderWorldCandidates(conn, String(srv.short_name), sourceNodeId);
         const existingSrv = eligible.length === 1 ? eligible : candidates.slice(0, 1);
 
         if (candidates.length > 0) {
@@ -1453,14 +1478,22 @@ async function applyFullDataSync(data: SyncDataResponse, sourceNodeId: number): 
             continue;
           }
           // A copy of the sender's world: update it. The owner is set only to
-          // an account found here for certain. Without one, or when the
-          // sender has no owner on its row, the owner here stays as it is (a
-          // sync never clears an owner), and the world's profile is not
-          // replaced this cycle either.
-          const srcOwner = Number(srv.login_server_admin_id || 0);
-          const mapped = localAdminId(srv.login_server_admin_id, `server ${srv.short_name}`);
+          // an account found here for certain. Without one (the sender's
+          // owner is not matched here, or the sender has no owner on its row)
+          // the owner here stays as it is: a sync never clears an owner.
+          // When that leaves an owner here that the sender did not name, the
+          // world's profile is not replaced this cycle either, so a profile
+          // tied to an operator here is never swapped for one the sender
+          // holds under nobody, or under an account this node cannot match.
+          // A node that is not sent world server accounts at all (a mesh
+          // node) can match no owner: it still takes the public profile, and
+          // keeps the owner it has.
+          const mapped = Number(srv.login_server_admin_id || 0) > 0
+            ? localAdminId(srv.login_server_admin_id, `server ${srv.short_name}`)
+            : null;
           const srvAdminId = mapped !== null && mapped > 0 ? mapped : null;
-          if (srcOwner > 0 && srvAdminId === null) ownerUncertain.add(existingSrv[0].id);
+          const ownerHere = Number(existingSrv[0].owner || 0);
+          if (profileWaitsForOwner({ adminsSent, mappedOwner: srvAdminId, ownerHere })) ownerUncertain.add(existingSrv[0].id);
           await conn.execute(
             `UPDATE login_world_servers SET long_name = ?, tag_description = ?, login_server_list_type_id = ?, last_login_date = ?,${srvAdminId === null ? "" : " login_server_admin_id = ?,"} is_server_trusted = ?, note = ? WHERE id = ?`,
             [
@@ -1510,7 +1543,8 @@ async function applyFullDataSync(data: SyncDataResponse, sourceNodeId: number): 
           ) as unknown as [{ insertId: number; affectedRows: number }];
           // It is this node's copy of the sender's world, for good.
           await recordWorldOrigin(conn, Number(ins.insertId), sourceNodeId);
-          if (Number(srv.login_server_admin_id || 0) > 0 && !(srvAdminId && srvAdminId > 0)) ownerUncertain.add(Number(ins.insertId));
+          // A new copy has no operator here yet: its public profile is taken
+          // even when the owner cannot be matched (it stays 0 until it can).
           acceptWorld(srv.id, Number(ins.insertId), srv.short_name);
           syncedShortNames.add(srv.short_name as string);
           if (ins.affectedRows > 0) applied++;
@@ -1684,7 +1718,7 @@ async function applyFullDataSync(data: SyncDataResponse, sourceNodeId: number): 
       }
     }
     reportOnChange(`profiles-owner-unclear:${sourceNodeId}`, profilesOwnerUnclear, (items) =>
-      `[sync_data] ${items.length} profile(s) from node ${sourceNodeId} were not applied because the world's owner there is not an account this node can match for certain: `
+      `[sync_data] ${items.length} profile(s) from node ${sourceNodeId} were not applied because the world has an owner here that node ${sourceNodeId} does not name for certain (it has no owner there, or one this node cannot match): `
       + `${items.slice(0, 20).join(", ")}. The world's owner and profile here stay as they are; see "World server accounts on more than one node" in docs/game-logins.md.`
     );
     reportOnChange(`profiles-other-rows:${sourceNodeId}`, profilesOfOtherRows, (items) =>
@@ -2475,19 +2509,48 @@ async function applyVolatileRefresh(data: SyncDataResponse, sourceNodeId: number
         params
       );
     }
-    for (const srv of data.servers || []) {
+    // The same rows a full apply would change: the sender's lowest id per
+    // name, and only when exactly one row here may take the sender's word.
+    const { winners } = pickServerWinners(data.servers || []);
+    for (const srv of winners) {
       if (!srv.short_name) continue;
+      const { eligible } = await senderWorldCandidates(conn, String(srv.short_name), sourceNodeId);
+      if (eligible.length !== 1) continue;
       await conn.execute(
-        `UPDATE login_world_servers lws
-           JOIN world_server_origins o ON o.world_server_id = lws.id AND o.origin_node_id = ?
-            SET lws.last_login_date = ?
-          WHERE lws.short_name = ? AND lws.federation_source_node_id = ?`,
-        [sourceNodeId, toMySQLDatetime(srv.last_login_date), srv.short_name as string, sourceNodeId]
+        `UPDATE login_world_servers SET last_login_date = ? WHERE id = ?`,
+        [toMySQLDatetime(srv.last_login_date), eligible[0].id]
       );
     }
   } finally {
     conn.release();
   }
+}
+
+/**
+ * The rows here that could be the sender's copy of a world: a row routed to
+ * the sender, or, while the world is connected here (routing cleared), a row
+ * whose recorded origin is the sender. `eligible` are those the sender may
+ * change (mayBeChangedBy).
+ */
+async function senderWorldCandidates(
+  conn: { execute: (sql: string, params: (string | number)[]) => Promise<unknown> },
+  shortName: string,
+  sourceNodeId: number
+): Promise<{
+  candidates: Array<{ id: number; owner: number | null; origin: number | null }>;
+  eligible: Array<{ id: number; owner: number | null; origin: number | null }>;
+}> {
+  const [candidates] = await conn.execute(
+    `SELECT lws.id, lws.login_server_admin_id AS owner, o.origin_node_id AS origin
+       FROM login_world_servers lws
+       LEFT JOIN world_server_origins o ON o.world_server_id = lws.id
+      WHERE lws.short_name = ?
+        AND (lws.federation_source_node_id = ?
+             OR (o.origin_node_id = ? AND (lws.federation_source_node_id IS NULL OR lws.federation_source_node_id = 0)))
+      ORDER BY lws.id`,
+    [shortName, sourceNodeId, sourceNodeId]
+  ) as [Array<{ id: number; owner: number | null; origin: number | null }>];
+  return { candidates, eligible: candidates.filter((c) => mayBeChangedBy(c.origin, sourceNodeId)) };
 }
 
 /** Check if a change came from the origin node for a given record. */

@@ -92,11 +92,26 @@ export async function profileRowForAdmin(adminId: number): Promise<ProfileRow> {
 /** The work of profileRowForAdmin, on the connection that holds the account's lock. */
 async function profileRowLocked(conn: PoolConnection, adminId: number): Promise<ProfileRow> {
   const find = async (): Promise<ProfileRow | null> => {
-    // The attached row first: a second row left waiting must not catch the edits.
+    // The row of a world registered here first, then a waiting row, and
+    // only then the row of another node's world (which cannot be edited
+    // here, so the caller says where it can). A second row left waiting
+    // must not catch the edits of an attached one, and a copy of another
+    // node's world must not hide the operator's own profile here. Among
+    // rows of the same kind the lowest id is taken, as before.
     const [rows] = await conn.execute(
-      `SELECT id, world_server_id FROM server_profiles
-        WHERE login_server_admin_id = ?
-        ORDER BY (world_server_id IS NULL OR world_server_id = 0), id
+      `SELECT sp.id, sp.world_server_id
+         FROM server_profiles sp
+         LEFT JOIN login_world_servers lws ON lws.id = sp.world_server_id
+         LEFT JOIN world_server_origins o ON o.world_server_id = lws.id
+        WHERE sp.login_server_admin_id = ?
+        ORDER BY CASE
+                   WHEN sp.world_server_id IS NULL OR sp.world_server_id = 0 OR lws.id IS NULL THEN 1
+                   WHEN o.origin_node_id = 0 THEN 0
+                   WHEN o.world_server_id IS NULL AND lws.id IS NOT NULL
+                        AND (lws.federation_source_node_id IS NULL OR lws.federation_source_node_id = 0) THEN 0
+                   ELSE 2
+                 END,
+                 sp.id
         LIMIT 1`,
       [adminId]
     ) as unknown as [Array<{ id: number; world_server_id: number | null }>];
