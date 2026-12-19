@@ -7,6 +7,7 @@ import {
   accountKey,
   managedFlag,
   MAX_REV,
+  nodesNotCovered,
   normalizeSource,
   parseCredentialReport,
   parsePasswordUpdate,
@@ -120,10 +121,10 @@ test("after a restore the master's new number is above every number a node holds
   assert.deepEqual(recoveryFloor({ ownMaxRev: 1, nowSeconds: now, peers: [{ name: "odd", maxRev: -4 }] }), { floor: now, ignored: ["odd"] });
 });
 
-test("a standby is in step, ahead, or not known", () => {
+test("a standby reports nothing newer, is ahead, has or has not taken a recovery, or is not known", () => {
   const fresh = { reportedSecondsAgo: 20 };
-  assert.equal(passwordOrderOf(50, { maxRev: 50, heldBack: 0, ...fresh }), "in_step");
-  assert.equal(passwordOrderOf(50, { maxRev: 12, heldBack: null, ...fresh }), "in_step");
+  assert.equal(passwordOrderOf(50, { maxRev: 50, heldBack: 0, ...fresh }), "no_newer");
+  assert.equal(passwordOrderOf(50, { maxRev: 12, heldBack: null, ...fresh }), "no_newer");
   // It kept logins back at its last sync, or holds a number the master never gave out.
   assert.equal(passwordOrderOf(50, { maxRev: 50, heldBack: 3, ...fresh }), "ahead");
   assert.equal(passwordOrderOf(50, { maxRev: 51, heldBack: 0, ...fresh }), "ahead");
@@ -131,9 +132,28 @@ test("a standby is in step, ahead, or not known", () => {
   assert.equal(passwordOrderOf(50, { maxRev: null, heldBack: null, ...fresh }), "unknown");
   assert.equal(passwordOrderOf(50, { maxRev: 50, heldBack: 0, reportedSecondsAgo: null }), "unknown");
   assert.equal(passwordOrderOf(50, { maxRev: 50, heldBack: 0, reportedSecondsAgo: 181 }), "unknown");
-  assert.equal(passwordOrderOf(50, { maxRev: 50, heldBack: 0, reportedSecondsAgo: 180 }), "in_step");
+  assert.equal(passwordOrderOf(50, { maxRev: 50, heldBack: 0, reportedSecondsAgo: 180 }), "no_newer");
   assert.equal(passwordOrderOf(50, { maxRev: 50, heldBack: 0, reportedSecondsAgo: -300 }), "unknown");
   assert.equal(passwordOrderOf(50, { maxRev: 99, heldBack: 5, reportedSecondsAgo: 600 }), "unknown");
+  // After a recovery that gave every login 40: a node still below it has not
+  // applied a sync since; one at or above it has.
+  assert.equal(passwordOrderOf(50, { maxRev: 39, heldBack: 0, ...fresh }, 180, 40), "recovery_pending");
+  assert.equal(passwordOrderOf(50, { maxRev: 40, heldBack: 0, ...fresh }, 180, 40), "recovery_taken");
+  assert.equal(passwordOrderOf(50, { maxRev: 47, heldBack: 0, ...fresh }, 180, 40), "recovery_taken");
+  // Ahead and not known win over the recovery state.
+  assert.equal(passwordOrderOf(50, { maxRev: 40, heldBack: 2, ...fresh }, 180, 40), "ahead");
+  assert.equal(passwordOrderOf(50, { maxRev: 40, heldBack: 0, reportedSecondsAgo: 900 }, 180, 40), "unknown");
+});
+
+test("a recovery covers only the nodes that reported just now", () => {
+  assert.deepEqual(nodesNotCovered([
+    { name: "a", maxRev: 5, reportedSecondsAgo: 10 },
+    { name: "b", maxRev: null, reportedSecondsAgo: 10 },
+    { name: "c", maxRev: 5, reportedSecondsAgo: null },
+    { name: "d", maxRev: 5, reportedSecondsAgo: 181 },
+    { name: "e", maxRev: 0, reportedSecondsAgo: 180 },
+  ]), ["b", "c", "d"]);
+  assert.deepEqual(nodesNotCovered([]), []);
 });
 
 test("a standby takes the master's copy, with the flag when it sends one", () => {

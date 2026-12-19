@@ -173,22 +173,51 @@ export function recoveryFloor(input: {
 
 /**
  * How a standby's passwords stand against the master's, from its last report.
- * - "in_step": it holds nothing newer than the master.
+ * - "no_newer": it reports nothing newer than the master. That is not proof
+ *   that it holds every password the master holds, only that it holds none
+ *   the master has not given out.
  * - "ahead": it kept logins back at its last sync, or holds a higher number
  *   than the master has ever given out.
+ * - "recovery_pending": after "This node was restored from a backup", the
+ *   node has not yet reported the number that gave every login. It has not
+ *   applied a sync since, or not reported since.
+ * - "recovery_taken": it reports that number or higher, and kept nothing back:
+ *   it has applied a sync from the master since the recovery.
  * - "unknown": no report, or none in the last few minutes.
  */
-export type PasswordOrder = "in_step" | "ahead" | "unknown";
+export type PasswordOrder = "no_newer" | "ahead" | "recovery_pending" | "recovery_taken" | "unknown";
 
 export function passwordOrderOf(
   masterMaxRev: number,
   peer: { maxRev: number | null; heldBack: number | null; reportedSecondsAgo: number | null },
-  maxAgeSeconds = 180
+  maxAgeSeconds = 180,
+  /** The number the last recovery gave every login, null when there has been none. */
+  recoveryRev: number | null = null
 ): PasswordOrder {
   const age = peer.reportedSecondsAgo;
   if (peer.maxRev === null || age === null || !Number.isFinite(age) || age < -60 || age > maxAgeSeconds) return "unknown";
   if ((peer.heldBack ?? 0) > 0 || peer.maxRev > masterMaxRev) return "ahead";
-  return "in_step";
+  if (recoveryRev !== null && recoveryRev > 0) {
+    return peer.maxRev >= recoveryRev ? "recovery_taken" : "recovery_pending";
+  }
+  return "no_newer";
+}
+
+/**
+ * The official nodes a recovery would not cover: no report about their
+ * passwords, or none in the last few minutes. Their numbers and their
+ * highest login id are not known, so neither can be put behind the master.
+ */
+export function nodesNotCovered(
+  peers: Array<{ name: string; maxRev: number | null; reportedSecondsAgo: number | null }>,
+  maxAgeSeconds = 180
+): string[] {
+  return peers
+    .filter((p) => {
+      const age = p.reportedSecondsAgo;
+      return p.maxRev === null || age === null || !Number.isFinite(age) || age < -60 || age > maxAgeSeconds;
+    })
+    .map((p) => p.name);
 }
 
 /** Reads the flag as sent in a sync payload (0/1, boolean, or missing). */

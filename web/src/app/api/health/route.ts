@@ -15,6 +15,14 @@ export async function GET() {
       { table: "login_server_admins", column: "federation_source_node_id" },
       { table: "server_profiles", column: "display_tier" },
       { table: "server_profiles", column: "show_player_count" },
+      // Migration 017
+      { table: "account_login_links", column: "proven_at" },
+      { table: "account_login_links", column: "received_from_node_id" },
+      { table: "login_accounts", column: "credential_rev" },
+      // Migration 018
+      { table: "federation_nodes", column: "credential_max_rev" },
+      { table: "federation_nodes", column: "credentials_held_back" },
+      { table: "federation_nodes", column: "own_login_id_max" },
     ];
     for (const { table, column } of cols) {
       const [rows]: any = await db.execute(sql.raw(
@@ -31,7 +39,7 @@ export async function GET() {
     // Check required tables
     const requiredTables = [
       "platform_accounts", "platform_config", "server_profiles",
-      "federation_nodes", "federation_config",
+      "federation_nodes", "federation_config", "world_server_origins",
     ];
     const [tableRows]: any = await db.execute(sql.raw(
       `SELECT TABLE_NAME FROM information_schema.TABLES WHERE TABLE_SCHEMA=DATABASE()`

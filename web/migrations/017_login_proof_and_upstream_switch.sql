@@ -1,4 +1,4 @@
--- Additions on top of 016: six nullable or defaulted columns, one new
+-- Additions on top of 016: three nullable or defaulted columns, one new
 -- table, two grants, and one column that may now be empty. No value in any
 -- existing row is changed and nothing is deleted.
 -- verify: SELECT COUNT(*)=1 FROM information_schema.COLUMNS WHERE table_schema=DATABASE() AND table_name='account_login_links' AND column_name='proven_at'
@@ -8,7 +8,6 @@
 -- verify: SELECT COUNT(*)=1 FROM information_schema.COLUMNS WHERE table_schema=DATABASE() AND table_name='account_login_links' AND column_name='received_from_node_id'
 -- verify: SELECT COUNT(*)=1 FROM information_schema.TABLES WHERE table_schema=DATABASE() AND table_name='world_server_origins'
 -- verify: SELECT COUNT(*)>0 FROM information_schema.TABLE_PRIVILEGES WHERE table_schema=DATABASE() AND table_name='world_server_origins' AND grantee LIKE '%eqemu_web%' AND privilege_type='INSERT'
--- verify: SELECT COUNT(*)=3 FROM information_schema.COLUMNS WHERE table_schema=DATABASE() AND table_name='federation_nodes' AND column_name IN ('credential_max_rev','credentials_held_back','own_login_id_max')
 --   account_login_links.proven_at  when the owner of the website account last
 --     proved the game login's password on this site, or made the login here.
 --     NULL for every link made before this column existed: those were made
@@ -23,13 +22,6 @@
 --     or switches off this login's password. It travels with the password,
 --     so a node can tell an older password from a newer one however they
 --     arrive. 0 for every login until then.
---   federation_nodes.credential_max_rev, credentials_held_back,
---     own_login_id_max  what a node last reported about the game logins it
---     holds: its highest credential_rev, how many of the master's logins it
---     kept back at its last sync because it holds a newer password, and the
---     highest id it holds of a login made on the website. The master shows
---     a standby that is ahead of it (the master's database restored from a
---     backup) and uses the numbers when an admin puts that right.
 --   platform_config  the loginserver reads upstream_login from it (on | off:
 --     may it ask login.eqemulator.net). It never writes there.
 --   server_profiles.world_server_id  may be NULL. An operator can write their
@@ -83,8 +75,3 @@ INSERT IGNORE INTO `world_server_origins` (`world_server_id`, `origin_node_id`)
 
 GRANT SELECT, INSERT ON `eqemu_login`.`world_server_origins` TO 'eqemu_web'@'%';
 FLUSH PRIVILEGES;
-
-ALTER TABLE `federation_nodes`
-  ADD COLUMN IF NOT EXISTS `credential_max_rev` INT UNSIGNED NULL DEFAULT NULL,
-  ADD COLUMN IF NOT EXISTS `credentials_held_back` INT UNSIGNED NULL DEFAULT NULL,
-  ADD COLUMN IF NOT EXISTS `own_login_id_max` INT UNSIGNED NULL DEFAULT NULL;

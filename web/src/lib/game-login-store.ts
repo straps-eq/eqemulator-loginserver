@@ -19,7 +19,7 @@ import {
   parseSignupMode,
   parseUpstreamLogin,
 } from "@/lib/game-login";
-import { MAX_REV, passwordOrderOf, recoveryFloor, type PasswordOrder } from "@/lib/federation/sync-accounts";
+import { MAX_REV, nodesNotCovered, passwordOrderOf, recoveryFloor, type PasswordOrder } from "@/lib/federation/sync-accounts";
 
 export const SETTING_SIGNUP = "game_login_signup";
 export const SETTING_LIMIT = "game_login_limit";
@@ -561,7 +561,20 @@ async function ownCredentialMarks(conn?: PoolConnection): Promise<{ maxRev: numb
 export interface PasswordOrderView {
   /** The highest credential_rev this node has given out. */
   ownMaxRev: number;
+  /** The number the last recovery gave every login, null when there has been none. */
+  recoveryRev: number | null;
   nodes: Array<{ name: string; order: PasswordOrder; heldBack: number | null }>;
+}
+
+/** The number the last "restored from a backup" gave every login. */
+export const SETTING_RECOVERY_REV = "game_login_recovery_rev";
+
+async function lastRecoveryRev(conn?: PoolConnection): Promise<number | null> {
+  const rows = await query<{ v: string | null }>(
+    `SELECT config_value AS v FROM platform_config WHERE config_key = ?`, [SETTING_RECOVERY_REV], conn
+  );
+  const n = Number(rows[0]?.v ?? "");
+  return Number.isInteger(n) && n > 0 ? n : null;
 }
 
 /**
@@ -572,15 +585,19 @@ export interface PasswordOrderView {
 export async function getPasswordOrder(): Promise<PasswordOrderView> {
   const own = await ownCredentialMarks();
   const peers = await reportedCredentials();
+  const recoveryRev = await lastRecoveryRev();
   return {
     ownMaxRev: own.maxRev,
-    nodes: peers.map((p) => ({ name: p.name, order: passwordOrderOf(own.maxRev, p), heldBack: p.heldBack })),
+    recoveryRev,
+    nodes: peers.map((p) => ({ name: p.name, order: passwordOrderOf(own.maxRev, p, 180, recoveryRev), heldBack: p.heldBack })),
   };
 }
 
 export type RecoverResult =
-  | { ok: true; floor: number; logins: number; idMark: number; ignored: string[] }
-  | { ok: false; error: "busy" | "out_of_numbers" };
+  | { ok: true; floor: number; logins: number; idMark: number; ignored: string[]; notCovered: string[] }
+  | { ok: false; error: "busy" | "out_of_numbers" }
+  /** Official nodes without a recent report; nothing was changed. */
+  | { ok: false; error: "not_covered"; notCovered: string[] };
 
 /** Website-made login ids a node may report and be believed: the range they are given out from. */
 const OWN_ID_PLAUSIBLE_SPAN = 100_000_000;
@@ -600,7 +617,7 @@ const OWN_ID_PLAUSIBLE_SPAN = 100_000_000;
  * Nothing is deleted anywhere. Whether every node followed is shown by
  * getPasswordOrder once they have synced and reported.
  */
-export async function recoverPasswordOrder(): Promise<RecoverResult> {
+export async function recoverPasswordOrder(options: { goAheadWithout?: string[] } = {}): Promise<RecoverResult> {
   const conn = await pool.getConnection();
   let locked = false;
   try {
@@ -610,6 +627,12 @@ export async function recoverPasswordOrder(): Promise<RecoverResult> {
     locked = true;
 
     const peers = await reportedCredentials(conn);
+    // A node that has not reported lately: its numbers and its highest login
+    // id are not known, so this would not put them behind the master. Refused
+    // unless the admin named exactly those nodes when going ahead anyway.
+    const notCovered = nodesNotCovered(peers);
+    const allowed = new Set(options.goAheadWithout ?? []);
+    if (notCovered.some((n) => !allowed.has(n))) return { ok: false, error: "not_covered", notCovered };
     await conn.beginTransaction();
     try {
       const own = await ownCredentialMarks(conn);
@@ -618,9 +641,16 @@ export async function recoverPasswordOrder(): Promise<RecoverResult> {
         await conn.rollback();
         return { ok: false, error: "out_of_numbers" };
       }
+      // GREATEST: a password changed while this runs may already carry a
+      // higher number, and must keep it.
       const [updated] = await conn.execute(
-        `UPDATE login_accounts SET credential_rev = ?, updated_at = updated_at`, [floor]
+        `UPDATE login_accounts SET credential_rev = GREATEST(credential_rev, ?), updated_at = updated_at`, [floor]
       ) as unknown as [{ affectedRows: number }];
+      await conn.execute(
+        `INSERT INTO platform_config (config_key, config_value, updated_at) VALUES (?, ?, NOW())
+         ON DUPLICATE KEY UPDATE config_value = VALUES(config_value), updated_at = NOW()`,
+        [SETTING_RECOVERY_REV, String(floor)]
+      );
 
       const mark = await query<{ last: string | null }>(
         `SELECT config_value AS last FROM platform_config WHERE config_key = ? FOR UPDATE`, [SETTING_LAST_ID], conn
@@ -642,7 +672,7 @@ export async function recoverPasswordOrder(): Promise<RecoverResult> {
         );
       }
       await conn.commit();
-      return { ok: true, floor, logins: updated.affectedRows, idMark, ignored };
+      return { ok: true, floor, logins: updated.affectedRows, idMark, ignored, notCovered };
     } catch (err) {
       await conn.rollback();
       throw err;

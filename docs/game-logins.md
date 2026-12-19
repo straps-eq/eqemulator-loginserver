@@ -168,8 +168,11 @@ the settings on the Loginserver tab also happen on that node only.
   to an official node that reported federation protocol 3 within the last 3
   minutes, in the sync and in the push alike. A node on an older version, or
   one that has gone quiet, gets everything else and an empty list of game
-  logins. It keeps the logins and links it has; an empty list removes
-  nothing. A push that was not sent for this reason is in the audit log
+  logins. It keeps the logins and links it has: an empty list that is held
+  back is not marked complete, so no version removes anything because of
+  it. (A list the master does mark complete is a different case: links the
+  master no longer has are removed, as described below.) A push that was
+  not sent for this reason is in the audit log
   (`notSent`). A standby gives game logins to no one. More under "While
   nodes are on different versions" below.
 - The master numbers every password it sets and every login it switches off
@@ -244,6 +247,20 @@ an older standby answers logins with the passwords it holds: a password
 changed on the master while that standby is behind reaches it only after its
 upgrade.
 
+An older master also keeps its own housekeeping until it is upgraded. In
+1.7.19 that removes a world row routed through another node when a world of
+the same name is connected locally, or when that node stops listing it, and
+removes profiles whose world row is gone. That is what the master does today
+already. Upgrading the standby first adds nothing to it: a new standby
+exports the same world rows as an old one. Keep the time between the two
+upgrades short, and take a backup of the master's database first.
+
+Do not roll the master's website back to 1.7.19 after this version ran
+there. 1.7.19's housekeeping removes every profile without a world row, and
+this version stores the profiles of operators whose world has not connected
+yet exactly that way. Roll back the database from the backup too, or not at
+all.
+
 ### After the main node was restored from a backup
 
 A backup is older than the standbys. After a restore the master holds, for
@@ -263,16 +280,34 @@ was restored from a backup** there. It
 
 - gives every game login on the master one new number, above every number
   an official node has reported and above the master's own (the time in
-  seconds, when that is higher still),
-- raises the mark for new login ids above the highest id any node holds, so
-  an id given out after the backup is never given out a second time, and
+  seconds, when that is higher still). A login whose number is already
+  higher keeps it,
+- raises the mark for new login ids above the highest id an official node
+  reported, and
 - writes `game_login_password_order_recovered` to the audit log.
 
+It is refused while an official node has not reported in the last few
+minutes: that node's newest passwords and login ids are not known, so the
+button could not put them behind the master. The tab then names the node.
+Wait until it reports, or press **Go ahead without it**. If you go ahead,
+that node may hold a login id the master gives out again; when it comes
+back that shows as an id conflict on that node (nothing is overwritten),
+and the tab may show it holding newer passwords, in which case press the
+button again.
+
 Each standby takes the master's copy of every login at its next sync, within
-about a minute, and the tab then shows it as in step. Nothing has to be
-cleared by hand: the new numbers change what the master sends, so every
-standby applies it. The button changes no password on the master. It is for
-admins, on the main node only, and asks to be confirmed.
+about a minute. The tab says for each node whether it has taken the
+restored passwords yet: it has once it reports the number the button gave
+out. Nothing has to be cleared by hand: the new numbers change what the
+master sends, so every standby applies it. The button changes no password
+on the master. It is for admins, on the main node only, and asks to be
+confirmed.
+
+Outside a recovery the tab says "no newer passwords reported". That means
+the node holds no number the master has not given out, not that it holds
+every password the master holds. A node that holds newer passwords usually
+means the master was restored from a backup, but check that before pressing
+the button.
 
 What a restore loses, button or not, is what was made on the master after
 the backup:
@@ -286,14 +321,17 @@ the backup:
   the standbys drop it at their next sync after the restore, unless that
   would be more than 25 links at once and more than a quarter of what the
   standby took from the master (the rule above).
+- A login switched off after the backup. The master has it switched on
+  again, and so does every standby once the button is pressed.
+- Website accounts, their sign-in providers and the admin list as they were
+  after the backup. The standbys take the master's, so a provider connected
+  since is gone and one removed since is back.
 
-If any of that matters, copy `login_accounts` and `account_login_links` out
-of a standby before the restored master is started, and put the rows back on
-the master by hand before pressing the button.
-
-A node that is not reporting when the button is pressed is covered by the
-time in seconds. If it comes back and the tab shows it holding newer
-passwords, press the button again.
+If any of that matters, copy `login_accounts`, `account_login_links`,
+`platform_accounts`, `platform_oauth_links` and `platform_admins` out of a
+standby before the restored master is started, compare them with the
+master's, and put what is missing back on the master by hand before
+pressing the button.
 
 ## World servers and their profiles on more than one node
 
@@ -302,12 +340,18 @@ connects through another node for a while (a failover), the row gets that
 node's number in `federation_source_node_id`, so the game's server list can
 send players there. That number is routing and nothing else.
 
-Where a world was registered is kept separately and never changes
-(`world_server_origins`: 0 for a world registered on this node, otherwise
+Where a world belongs is kept separately and never changes
+(`world_server_origins`: 0 for a world that is this node's own, otherwise
 the node its copy first came from). A node changes a world row, its owner or
 its profile on another node's word only when that node is the world's
-origin. A world registered here stays as its operator left it, wherever it
-is connected.
+origin. A world that is this node's own stays as its operator left it,
+wherever it is connected. For worlds that existed before this version the
+record says which node protects the world, which is not always the node it
+was first registered on (see "Worlds without an origin").
+
+This is about the website's sync. The loginserver itself still updates a
+world's last connection time and address when the world connects, and the
+owner in the one case described under "Who owns a world".
 
 Nothing removes a world server or a profile by itself:
 
@@ -352,12 +396,39 @@ database. Before this version every reconnect wrote the owner again from the
 connection, so a world that reconnected without its account was left with no
 owner, and one that reconnected with another account changed hands.
 
+That means a world with no owner today is not always a world nobody owns:
+the old behaviour may have cleared its owner. Before the release, list the
+worlds without an owner that still have a profile, which says whose they
+were:
+
+```sql
+SELECT w.id, w.short_name, w.long_name, p.login_server_admin_id AS profile_account, a.account_name
+  FROM login_world_servers w
+  JOIN server_profiles p ON p.world_server_id = w.id
+  LEFT JOIN login_server_admins a ON a.id = p.login_server_admin_id
+ WHERE w.login_server_admin_id = 0 AND p.login_server_admin_id > 0;
+```
+
+For each one that is right, give the world back to that account:
+
+```sql
+UPDATE login_world_servers SET login_server_admin_id = <profile_account>
+ WHERE id = <world id> AND login_server_admin_id = 0;
+```
+
+A world without an owner and without a profile is still claimed by the first
+world server account that connects under its name, as it is today. That is
+how an operator attaches a world they set up before making an account.
+
 ### Worlds without an origin
 
-Migration 017 records the origin of every world it can be sure of: a world
-that is connected to this node, or has connected to it before, is registered
-here. A row that is routed through another node and has never connected here
-gets no origin. It may be a copy from that node, or a world registered here
+Migration 017 records an origin only where it can: a world that is connected
+to this node, or has connected to it before, is taken as this node's own.
+That protects it from every other node. It does not prove the world was
+first registered here: a world of the master that once failed over to a
+standby counts as the standby's own there, and the standby then keeps it as
+it is instead of taking the master's changes. A row that is routed through
+another node and has never connected here gets no origin. It may be a copy from that node, or a world registered here
 long ago that has only been seen through the other node since, and nothing
 tells the two apart. A world without an origin is changed by no other node,
 so it stays exactly as it is, and the web log lists such worlds when the
@@ -379,7 +450,25 @@ INSERT IGNORE INTO world_server_origins (world_server_id, origin_node_id)
 VALUES (<world id>, <the node it came from, or 0 for registered here>);
 ```
 
-From the next sync on, the node on record may update the row again.
+Then, on the same node, open **Admin**, **Federation** and press **Sync
+Now**. A sync whose data has not changed since the last one is skipped, and
+the statement above changes nothing the master sends; Sync Now applies the
+master's data in full. Check that the worlds and their profiles show the
+master's values.
+
+To see what is on record, and which rows have none:
+
+```sql
+SELECT w.id, w.short_name, w.federation_source_node_id AS routed_through,
+       COALESCE(w.last_ip_address, '') <> '' AS connected_here_before,
+       o.origin_node_id, o.recorded_at
+  FROM login_world_servers w
+  LEFT JOIN world_server_origins o ON o.world_server_id = w.id
+ ORDER BY o.origin_node_id IS NULL DESC, w.id;
+```
+
+A row on record can be corrected by hand (`UPDATE world_server_origins SET
+origin_node_id = ... WHERE world_server_id = ...`), followed by Sync Now.
 
 ### World server accounts on more than one node
 
@@ -387,6 +476,12 @@ From the next sync on, the node on record may update the row again.
   link to a website account or a profile on this node points at it, also
   after the other node stops listing it. The web log names the ones kept for
   that reason (`no longer lists ... They are kept`).
+- Every node sends the world server accounts it holds, its copies included,
+  so an account deleted on one node comes back as a copy from another and
+  can still be used to connect a world there. To take a world server
+  account out of use everywhere, delete it on every node, or change its
+  password first. This is how the sync has always worked; fixing it needs
+  the accounts to carry where they came from, which is a change of its own.
 - The links between website accounts and world server accounts follow the
   master. Which of them can be brought over is worked out before anything is
   written: a link whose world server account is linked here by a row that

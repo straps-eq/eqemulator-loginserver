@@ -56,19 +56,29 @@ new = '''	// Update the last login date and IP address, and nothing else. The ro
 	// record is never cleared and never replaced from here.
 	if (c.admin_id != 0 && world.login_server_admin_id != c.admin_id) {
 		if (world.login_server_admin_id == 0) {
-			database.QueryDatabase(
+			auto owner_result = database.QueryDatabase(
 				fmt::format(
 					"UPDATE login_world_servers SET login_server_admin_id = {} WHERE id = {} AND login_server_admin_id = 0",
 					c.admin_id,
 					world.id
 				)
 			);
-			LogInfo(
-				"World [{}] id [{}] had no owner, it now belongs to world server account id [{}]",
-				world.short_name,
-				world.id,
-				c.admin_id
-			);
+			if (owner_result.Success() && owner_result.RowsAffected() > 0) {
+				LogInfo(
+					"World [{}] id [{}] had no owner, it now belongs to world server account id [{}]",
+					world.short_name,
+					world.id,
+					c.admin_id
+				);
+			}
+			else {
+				LogWarning(
+					"World [{}] id [{}] had no owner when it connected, but world server account id [{}] was not recorded as its owner | the row changed in the meantime or the write failed",
+					world.short_name,
+					world.id,
+					c.admin_id
+				);
+			}
 		}
 		else {
 			LogWarning(

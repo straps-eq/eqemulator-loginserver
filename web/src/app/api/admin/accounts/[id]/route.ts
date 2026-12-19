@@ -104,6 +104,11 @@ export async function PUT(
       if (!linkId || typeof linkId !== "number") {
         return NextResponse.json({ error: "Invalid link ID" }, { status: 400 });
       }
+      // A moderator may not change an admin's account here, as with roles
+      // and deleting.
+      if (auth.role !== "admin" && (await getCurrentAdminRole(accountId)) === "admin") {
+        return NextResponse.json({ error: "Only admins can change an admin's sign-in methods" }, { status: 403 });
+      }
       // Under the same lock as the player's own connect and disconnect
       // (lib/provider-links.ts).
       const removed = await removeIdentityAsAdmin(accountId, linkId);

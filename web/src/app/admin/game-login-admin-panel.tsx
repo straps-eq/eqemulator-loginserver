@@ -27,7 +27,8 @@ interface PanelData {
   sitePasswords?: { ready: boolean; waitingOn: string[]; notHeardFrom?: string[] };
   passwordOrder?: {
     ownMaxRev: number;
-    nodes: Array<{ name: string; order: "in_step" | "ahead" | "unknown"; heldBack: number | null }>;
+    recoveryRev?: number | null;
+    nodes: Array<{ name: string; order: "no_newer" | "ahead" | "recovery_pending" | "recovery_taken" | "unknown"; heldBack: number | null }>;
   };
   isPrimaryNode: boolean;
   maxLimit: number;
@@ -65,6 +66,7 @@ export function GameLoginAdminPanel() {
   const [expiresInDays, setExpiresInDays] = useState("30");
   const [confirmUpstream, setConfirmUpstream] = useState(false);
   const [confirmRecover, setConfirmRecover] = useState(false);
+  const [notReporting, setNotReporting] = useState<string[]>([]);
 
   const load = useCallback(async () => {
     try {
@@ -94,6 +96,9 @@ export function GameLoginAdminPanel() {
         body: JSON.stringify(body),
       });
       const d = await res.json().catch(() => ({}));
+      if (body.action === "recover_passwords") {
+        setNotReporting(!res.ok && d.code === "nodes_not_reporting" && Array.isArray(d.notCovered) ? d.notCovered : []);
+      }
       if (res.ok) {
         setMessage({ text: d.message || "Done", type: "success" });
         await load();
@@ -286,7 +291,9 @@ export function GameLoginAdminPanel() {
             {data.passwordOrder.nodes.map((n) => (
               <li key={n.name}>
                 {n.name}:{" "}
-                {n.order === "in_step" && <span className="text-emerald-400">in step with this node</span>}
+                {n.order === "no_newer" && <span className="text-emerald-400">no newer passwords than this node reported</span>}
+                {n.order === "recovery_taken" && <span className="text-emerald-400">has taken this node&apos;s passwords since the restore</span>}
+                {n.order === "recovery_pending" && <span className="text-amber-300">has not taken this node&apos;s passwords since the restore yet</span>}
                 {n.order === "ahead" && (
                   <span className="text-amber-300">
                     holds newer passwords than this node
@@ -299,15 +306,30 @@ export function GameLoginAdminPanel() {
           </ul>
           {data.passwordOrder.nodes.some((n) => n.order === "ahead") && (
             <p className="text-sm text-amber-300" role="status">
-              A standby is never ahead of this node unless this node&apos;s database was restored from a backup.
-              Until that is put right here, the standby keeps its newer passwords and does not take this node&apos;s.
+              A standby that holds newer passwords than this node usually means this node&apos;s database was restored
+              from a backup. Check that before pressing the button: until it is pressed, the standby keeps its newer
+              passwords and does not take this node&apos;s.
             </p>
           )}
           <p className="text-xs text-parchment-400">
             Only after restoring this node&apos;s database from a backup: this makes the game logins and passwords
-            of this node the current ones on every node. A password set after the backup was taken is gone; that
-            player sets a new one on their account page. Nothing is deleted on any node.
+            of this node the current ones on every node. What changed on this node after the backup was taken is
+            gone: a password set since (that player sets a new one), a login switched off since (it is on again here),
+            a login made since, and a link made since. Nothing is deleted on any node by the button itself.
           </p>
+          {notReporting.length > 0 && (
+            <div className="flex flex-wrap items-center gap-3">
+              <span className="text-sm text-amber-300">Not reporting: {notReporting.join(", ")}.</span>
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => act({ action: "recover_passwords", confirm: true, goAheadWithout: notReporting })}
+                className={buttonClass}
+              >
+                Go ahead without {notReporting.length === 1 ? "it" : "them"}
+              </button>
+            </div>
+          )}
           {!confirmRecover && (
             <button type="button" disabled={busy} onClick={() => setConfirmRecover(true)} className={buttonClass}>
               This node was restored from a backup

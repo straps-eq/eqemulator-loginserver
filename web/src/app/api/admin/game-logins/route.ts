@@ -132,7 +132,22 @@ export async function POST(request: NextRequest) {
         if (body?.confirm !== true) {
           return NextResponse.json({ error: "Confirm that this node's passwords are the ones to keep" }, { status: 400 });
         }
-        const result = await recoverPasswordOrder();
+        const goAheadWithout = Array.isArray(body?.goAheadWithout)
+          ? (body.goAheadWithout as unknown[]).filter((n): n is string => typeof n === "string")
+          : [];
+        const result = await recoverPasswordOrder({ goAheadWithout });
+        if (!result.ok && result.error === "not_covered") {
+          return NextResponse.json(
+            {
+              error: `Not done: ${result.notCovered.join(", ")} has not reported in the last few minutes, so its newest passwords and login ids are not known. `
+                + "Wait until it reports, or go ahead without it. If you go ahead, a login id it holds may be given out again here; "
+                + "that shows up as an id conflict on that node and nothing is overwritten.",
+              code: "nodes_not_reporting",
+              notCovered: result.notCovered,
+            },
+            { status: 409 }
+          );
+        }
         if (!result.ok) {
           return NextResponse.json(
             {
@@ -148,13 +163,15 @@ export async function POST(request: NextRequest) {
           logins: result.logins,
           idMark: result.idMark,
           ignoredReports: result.ignored,
+          notCovered: result.notCovered,
           by: adminId,
         });
         return NextResponse.json({
           success: true,
           message:
-            `Done for ${result.logins} game logins. Each standby takes this node's copy at its next sync, within about a minute. `
-            + "This page shows whether every node has followed."
+            `Done for ${result.logins} game logins. Each standby takes this node's copy at its next sync, within about a minute, `
+            + "and this page then shows it as having taken them."
+            + (result.notCovered.length > 0 ? ` Not covered: ${result.notCovered.join(", ")}. Press the button again once it reports.` : "")
             + (result.ignored.length > 0 ? ` The numbers ${result.ignored.join(", ")} reported were not believable and were left out.` : ""),
         });
       }
