@@ -16,7 +16,7 @@ import {
   parseIdToken,
   yahooProfile,
 } from "../oidc";
-import { decideNewIdentity } from "../sign-in-rules";
+import { decideNewIdentity, intentFor, parseIntent, providerOwnsMailbox, routeCallback } from "../sign-in-rules";
 
 const CLIENT = { clientId: "client-123", clientSecret: "s3cret", redirectUri: "https://example.test/api/auth/callback/x" };
 
@@ -193,37 +193,102 @@ test("a failed code exchange is an error that never contains the secret", async 
   await assert.rejects(completeSignIn(MICROSOFT, { ...CLIENT, code: "c", codeVerifier: createCodeVerifier() }, noToken), /no id_token/);
 });
 
-test("a new identity with a verified email joins the verified account, or starts a new one", () => {
+test("Microsoft may leave the access token out; Yahoo may not", async () => {
+  const verifier = createCodeVerifier();
+  const now = Math.floor(Date.now() / 1000);
+  const msClaims = {
+    iss: MICROSOFT.issuer, aud: CLIENT.clientId, exp: now + 600, iat: now, nonce: nonceFor(verifier),
+    sub: "pairwise", tid: MICROSOFT_CONSUMER_TENANT, oid: "oid-2", email: "someone@example.org", name: "Sam",
+  };
+  const msFetch = (async () => jsonResponse(200, { id_token: jwt(msClaims), token_type: "Bearer" })) as typeof fetch;
+  const profile = await completeSignIn(MICROSOFT, { ...CLIENT, code: "c", codeVerifier: verifier }, msFetch);
+  assert.deepEqual(profile, { id: "oid-2", email: "someone@example.org", emailVerified: false, name: "Sam" });
+
+  const yahooClaims = { iss: YAHOO.issuer, aud: CLIENT.clientId, exp: now + 600, iat: now, nonce: nonceFor(verifier), sub: "Y-1" };
+  const yahooFetch = (async () => jsonResponse(200, { id_token: jwt(yahooClaims) })) as typeof fetch;
+  await assert.rejects(completeSignIn(YAHOO, { ...CLIENT, code: "c", codeVerifier: verifier }, yahooFetch), /no access_token/);
+});
+
+test("which provider runs which mailbox", () => {
+  assert.equal(providerOwnsMailbox("google", "pat@gmail.com"), true);
+  assert.equal(providerOwnsMailbox("google", "Pat@GoogleMail.com"), true);
+  // A Google account on someone else's mail service.
+  assert.equal(providerOwnsMailbox("google", "pat@yahoo.com"), false);
+  assert.equal(providerOwnsMailbox("google", "pat@company.example"), false);
+  assert.equal(providerOwnsMailbox("google", "pat@company.example", ""), false);
+  // Google Workspace: Google sends the organization's domain.
+  assert.equal(providerOwnsMailbox("google", "pat@company.example", "company.example"), true);
+
+  assert.equal(providerOwnsMailbox("yahoo", "pat@yahoo.com"), true);
+  assert.equal(providerOwnsMailbox("yahoo", "pat@ymail.com"), true);
+  assert.equal(providerOwnsMailbox("yahoo", "pat@yahoo.co.uk"), true);
+  assert.equal(providerOwnsMailbox("yahoo", "pat@yahoo.co.jp"), false);
+  assert.equal(providerOwnsMailbox("yahoo", "pat@gmail.com"), false);
+  // Not fooled by a look-alike domain or a second @.
+  assert.equal(providerOwnsMailbox("google", "pat@gmail.com.evil.example"), false);
+  assert.equal(providerOwnsMailbox("google", "pat@gmail.com@evil.example"), false);
+  assert.equal(providerOwnsMailbox("yahoo", "pat@notyahoo.com"), false);
+
+  for (const email of ["pat@gmail.com", "pat@outlook.com", "pat@discord.com", "pat@yahoo.com"]) {
+    assert.equal(providerOwnsMailbox("discord", email, "discord.com"), false);
+    assert.equal(providerOwnsMailbox("microsoft", email, "outlook.com"), false);
+  }
+  for (const email of ["", null, undefined, "no-at-sign"]) {
+    assert.equal(providerOwnsMailbox("google", email, "gmail.com"), false);
+  }
+});
+
+test("an email finds an account only when the provider runs the mailbox and one account holds it", () => {
+  const verified = { email: "a@gmail.com", emailVerified: true };
+  assert.deepEqual(
+    decideNewIdentity({ provider: "google", ...verified, ownsMailbox: true, verifiedAccountIds: [7] }),
+    { action: "link", accountId: 7 }
+  );
+  // Two accounts hold the address: none is picked.
+  assert.deepEqual(
+    decideNewIdentity({ provider: "google", ...verified, ownsMailbox: true, verifiedAccountIds: [7, 9] }),
+    { action: "refuse", error: "email_in_use" }
+  );
+  // Verified by the provider, but on a mailbox the provider does not run.
   for (const provider of ["google", "discord", "yahoo"] as const) {
     assert.deepEqual(
-      decideNewIdentity({ provider, email: "a@b.c", emailVerified: true, verifiedAccountId: 7 }),
-      { action: "link", accountId: 7 }
+      decideNewIdentity({ provider, ...verified, ownsMailbox: false, verifiedAccountIds: [7] }),
+      { action: "refuse", error: "email_in_use" }
     );
-    assert.deepEqual(
-      decideNewIdentity({ provider, email: "a@b.c", emailVerified: true, verifiedAccountId: null }),
-      { action: "create", emailVerified: true }
-    );
-    // The provider did not verify the address: nothing is matched or created.
-    assert.deepEqual(
-      decideNewIdentity({ provider, email: "a@b.c", emailVerified: false, verifiedAccountId: 7 }),
-      { action: "refuse", error: "email_unverified" }
-    );
-    assert.deepEqual(
-      decideNewIdentity({ provider, email: "a@b.c", emailVerified: false, verifiedAccountId: null }),
-      { action: "refuse", error: "email_unverified" }
-    );
+  }
+  // Nobody holds the address: a new account, whoever runs the mailbox.
+  for (const provider of ["google", "discord", "yahoo"] as const) {
+    for (const ownsMailbox of [true, false]) {
+      assert.deepEqual(
+        decideNewIdentity({ provider, ...verified, ownsMailbox, verifiedAccountIds: [] }),
+        { action: "create", emailVerified: true }
+      );
+    }
+  }
+});
+
+test("an address the provider did not verify decides nothing", () => {
+  for (const provider of ["google", "discord", "yahoo"] as const) {
+    for (const verifiedAccountIds of [[], [7]]) {
+      assert.deepEqual(
+        decideNewIdentity({ provider, email: "a@gmail.com", emailVerified: false, ownsMailbox: true, verifiedAccountIds }),
+        { action: "refuse", error: "email_unverified" }
+      );
+    }
   }
 });
 
 test("Microsoft never joins an account by email", () => {
   // Someone's verified address: they sign in the usual way and connect Microsoft themselves.
+  for (const ownsMailbox of [true, false]) {
+    assert.deepEqual(
+      decideNewIdentity({ provider: "microsoft", email: "a@b.c", emailVerified: false, ownsMailbox, verifiedAccountIds: [7] }),
+      { action: "refuse", error: "email_in_use" }
+    );
+  }
+  // A free address: a new account whose email stays unconfirmed, so nothing ever matches it by email.
   assert.deepEqual(
-    decideNewIdentity({ provider: "microsoft", email: "a@b.c", emailVerified: false, verifiedAccountId: 7 }),
-    { action: "refuse", error: "email_in_use" }
-  );
-  // A free address: a new account whose email stays unverified, so nothing ever matches it by email.
-  assert.deepEqual(
-    decideNewIdentity({ provider: "microsoft", email: "a@b.c", emailVerified: false, verifiedAccountId: null }),
+    decideNewIdentity({ provider: "microsoft", email: "a@b.c", emailVerified: false, ownsMailbox: false, verifiedAccountIds: [] }),
     { action: "create", emailVerified: false }
   );
 });
@@ -232,9 +297,68 @@ test("no email address, no account", () => {
   for (const provider of ["google", "discord", "microsoft", "yahoo"] as const) {
     for (const email of ["", null, undefined]) {
       assert.deepEqual(
-        decideNewIdentity({ provider, email, emailVerified: true, verifiedAccountId: null }),
+        decideNewIdentity({ provider, email, emailVerified: true, ownsMailbox: true, verifiedAccountIds: [] }),
         { action: "refuse", error: "email_required" }
       );
     }
   }
+});
+
+test("the sign-in intent survives the round trip and nothing else parses", () => {
+  assert.equal(intentFor(null), "signin");
+  assert.equal(intentFor(undefined), "signin");
+  assert.equal(intentFor(0), "signin");
+  assert.equal(intentFor(42), "link:42");
+  assert.deepEqual(parseIntent(intentFor(null)), { kind: "signin" });
+  assert.deepEqual(parseIntent(intentFor(42)), { kind: "link", accountId: 42 });
+  for (const bad of [null, undefined, "", "link", "link:", "link:0", "link:-1", "link:1.5", "link:1 ", "link:abc", "LINK:1", "signin:1", "link:1;link:2"]) {
+    assert.equal(parseIntent(bad), null);
+  }
+});
+
+test("a provider is connected only to the account that asked and is still logged in", () => {
+  const link = (accountId: number) => ({ kind: "link", accountId }) as const;
+  const signin = { kind: "signin" } as const;
+
+  // Asked from account 5, still account 5, identity new.
+  assert.deepEqual(
+    routeCallback({ intent: link(5), sessionAccountId: 5, linkedAccountId: null }),
+    { action: "link", accountId: 5 }
+  );
+  // Asked from account 5, but someone else (or nobody) is logged in when it comes back.
+  for (const sessionAccountId of [6, null]) {
+    for (const linkedAccountId of [null, 5, 6]) {
+      assert.deepEqual(
+        routeCallback({ intent: link(5), sessionAccountId, linkedAccountId }),
+        { action: "refuse", error: "link_session_changed" }
+      );
+    }
+  }
+  assert.deepEqual(routeCallback({ intent: link(5), sessionAccountId: 5, linkedAccountId: 5 }), { action: "already_linked" });
+  assert.deepEqual(
+    routeCallback({ intent: link(5), sessionAccountId: 5, linkedAccountId: 8 }),
+    { action: "refuse", error: "linked_elsewhere" }
+  );
+
+  // A sign-in started while logged out never connects anything to whoever is logged in when it ends.
+  assert.deepEqual(
+    routeCallback({ intent: signin, sessionAccountId: 6, linkedAccountId: null }),
+    { action: "refuse", error: "already_signed_in" }
+  );
+  assert.deepEqual(
+    routeCallback({ intent: signin, sessionAccountId: 6, linkedAccountId: 8 }),
+    { action: "refuse", error: "linked_elsewhere" }
+  );
+  assert.deepEqual(routeCallback({ intent: signin, sessionAccountId: 6, linkedAccountId: 6 }), { action: "already_linked" });
+
+  // Nobody logged in: a plain sign-in.
+  assert.deepEqual(routeCallback({ intent: signin, sessionAccountId: null, linkedAccountId: 8 }), { action: "sign_in", accountId: 8 });
+  assert.deepEqual(routeCallback({ intent: signin, sessionAccountId: null, linkedAccountId: null }), { action: "new_identity" });
+
+  // A lost or unreadable intent counts as a plain sign-in.
+  assert.deepEqual(
+    routeCallback({ intent: null, sessionAccountId: 6, linkedAccountId: null }),
+    { action: "refuse", error: "already_signed_in" }
+  );
+  assert.deepEqual(routeCallback({ intent: null, sessionAccountId: null, linkedAccountId: 8 }), { action: "sign_in", accountId: 8 });
 });

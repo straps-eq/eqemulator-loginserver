@@ -100,6 +100,8 @@ export const accountLoginLinks = mysqlTable(
     platformAccountId: int("platform_account_id").notNull(),
     loginAccountId: int("login_account_id").notNull(),
     linkedAt: datetime("linked_at"),
+    /** When the owner last proved the login's password here; null for links from before migration 017. */
+    provenAt: datetime("proven_at"),
   },
   (table) => ({
     loginAccountIdx: uniqueIndex("uq_login_account").on(table.loginAccountId),

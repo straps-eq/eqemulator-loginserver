@@ -2,7 +2,7 @@ import { NextRequest, NextResponse } from "next/server";
 import { getClientIp } from "@/lib/client-ip";
 import { getSession } from "@/lib/session";
 import { db } from "@/lib/db";
-import { loginServerAdmins, worldServerAdminLinks, loginWorldServers, serverProfiles } from "@/db/schema";
+import { loginServerAdmins, worldServerAdminLinks, loginWorldServers, serverProfiles, platformAccounts } from "@/db/schema";
 import { eq, inArray } from "drizzle-orm";
 import { createScryptHash } from "@/lib/scrypt-verify";
 import { rateLimit } from "@/lib/rate-limit";
@@ -109,10 +109,27 @@ export async function POST(request: NextRequest) {
 
     const { accountName, password } = await request.json();
 
-    if (!accountName || !password) {
+    if (typeof accountName !== "string" || typeof password !== "string" || !accountName || !password) {
       return NextResponse.json(
         { error: "Account name and password are required" },
         { status: 400 }
+      );
+    }
+
+    // Server owners get a code by email every time they sign in. The address
+    // has to be a confirmed one first, or the owner could be locked out.
+    const owner = await db
+      .select({ emailVerified: platformAccounts.emailVerified })
+      .from(platformAccounts)
+      .where(eq(platformAccounts.id, session.accountId))
+      .limit(1);
+    if (owner.length === 0 || !owner[0].emailVerified) {
+      return NextResponse.json(
+        {
+          error: "Confirm your email address before you add a world server account. Server owners get a sign-in code at that address.",
+          code: "email_unconfirmed",
+        },
+        { status: 403 }
       );
     }
 

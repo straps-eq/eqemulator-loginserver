@@ -11,7 +11,7 @@ import {
   SyncCollections,
 } from "../sync-hash";
 import { generateKeyPair, signMessage, verifyMessage } from "../crypto";
-import { collectionsForTier, mayReceiveFullSync } from "../sync-export";
+import { collectionsForTier, mayReceiveFullSync, passwordSyncRecipients } from "../sync-export";
 
 const H1 = "0123456789abcdef0123456789abcdef";
 const H2 = "fedcba9876543210fedcba9876543210";
@@ -99,4 +99,22 @@ test("only official nodes receive credential and identity tables", () => {
 test("a mesh export hashes differently from the full export", () => {
   const full = { accounts: [{ id: 1, account_name: "a", account_password: "$7$x" }], servers: [{ id: 3, short_name: "srv" }] };
   assert.notEqual(computeStableHash(collectionsForTier("mesh", full)), computeStableHash(full));
+});
+
+test("a password hash is pushed only to the nodes that also get hashes in the full sync", () => {
+  const peers = [
+    { nodeId: 2, nodeTier: "official" },
+    { nodeId: 13, nodeTier: "mesh" },
+    { nodeId: 14, nodeTier: null },
+    { nodeId: 15, nodeTier: "Official" },
+    { nodeId: 16, nodeTier: "" },
+    { nodeId: 17 },
+    { nodeId: 18, nodeTier: "official" },
+  ];
+  const chosen = passwordSyncRecipients(peers);
+  assert.deepEqual(chosen.map((p) => p.nodeId), [2, 18]);
+  for (const p of peers) {
+    assert.equal(chosen.includes(p), mayReceiveFullSync(p.nodeTier));
+  }
+  assert.deepEqual(passwordSyncRecipients([]), []);
 });

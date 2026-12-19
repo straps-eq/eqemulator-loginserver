@@ -23,6 +23,7 @@ interface Invite {
 
 interface PanelData {
   settings: Settings;
+  upstreamLogin: "on" | "off";
   isPrimaryNode: boolean;
   maxLimit: number;
   accountsWithAccess: number;
@@ -57,6 +58,7 @@ export function GameLoginAdminPanel() {
   const [note, setNote] = useState("");
   const [maxUses, setMaxUses] = useState("1");
   const [expiresInDays, setExpiresInDays] = useState("30");
+  const [confirmUpstream, setConfirmUpstream] = useState(false);
 
   const load = useCallback(async () => {
     try {
@@ -183,8 +185,68 @@ export function GameLoginAdminPanel() {
         <button type="submit" disabled={busy || locked} className={buttonClass}>Save</button>
       </form>
       <p className="text-xs text-parchment-400">
-        Tick the <span className="font-mono">eqdev:</span> box only while the loginserver that is running does not yet look plain names up in our own accounts.
+        Leave the <span className="font-mono">eqdev:</span> box unticked. It is only for a login server older than this
+        website, which does not look plain names up in our own accounts. While it is ticked, new names are limited to 9 characters.
       </p>
+
+      {/* login.eqemulator.net */}
+      <div className="border-t border-frost-400/8 pt-5 space-y-3">
+        <h3 className="font-display text-xs font-semibold uppercase tracking-wider text-parchment-200">
+          Checks with login.eqemulator.net:{" "}
+          <span className={data.upstreamLogin === "off" ? "text-amber-300" : "text-emerald-400"}>
+            {data.upstreamLogin === "off" ? "Off" : "On"}
+          </span>
+        </h3>
+        {data.upstreamLogin === "off" ? (
+          <p className="text-sm text-parchment-300">
+            Nothing is sent to login.eqemulator.net. Players log in with the password saved on this server, or with a
+            game login made on this site. A player this server has never seen, or whose saved password no longer
+            matches, cannot log in until they link the login and set a password on their account page.
+          </p>
+        ) : (
+          <p className="text-sm text-parchment-300">
+            A name or password this server does not know is checked with login.eqemulator.net, as it always has been.
+            If it stops answering, the login server stops asking by itself after 3 tries and tries again later, so
+            other players are not held up. Turn this off if it is gone for good, or if nothing should be sent there.
+          </p>
+        )}
+        {!locked && !confirmUpstream && (
+          <button type="button" disabled={busy} onClick={() => setConfirmUpstream(true)} className={buttonClass}>
+            {data.upstreamLogin === "off" ? "Turn on" : "Turn off"}
+          </button>
+        )}
+        {!locked && confirmUpstream && (
+          <div className="flex flex-wrap items-center gap-3">
+            <span className="text-sm text-parchment-200">
+              {data.upstreamLogin === "off"
+                ? "Ask login.eqemulator.net again?"
+                : "Stop asking login.eqemulator.net? New players without a game login here will not get in."}
+            </span>
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => {
+                setConfirmUpstream(false);
+                act({ action: "set_upstream_login", value: data.upstreamLogin === "off" ? "on" : "off" });
+              }}
+              className={buttonClass}
+            >
+              {data.upstreamLogin === "off" ? "Yes, turn on" : "Yes, turn off"}
+            </button>
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => setConfirmUpstream(false)}
+              className="text-xs text-parchment-300 hover:text-parchment-200 transition-colors"
+            >
+              Cancel
+            </button>
+          </div>
+        )}
+        <p className="text-xs text-parchment-400">
+          Takes effect within 15 seconds, with no restart. Standby nodes follow the main node within a minute.
+        </p>
+      </div>
 
       {/* New invite */}
       <form

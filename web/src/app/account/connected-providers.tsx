@@ -18,18 +18,27 @@ const PROVIDER_INFO: Record<string, { label: string; color: string }> = {
 
 const PROVIDER_ORDER = ["google", "discord", "microsoft", "yahoo"];
 
+function linkErrorMessage(provider: string, reason: string | null): string {
+  const label = PROVIDER_INFO[provider]?.label || "sign-in";
+  switch (reason) {
+    case "link_session_changed":
+      return `${label} was not connected, because a different account was logged in when you started. Press Connect again.`;
+    case "already_signed_in":
+      return `${label} was not connected. To add it to this account, press Connect next to ${label} below.`;
+    default:
+      return `That ${label} account is already connected to a different EQEmulator.dev account. Sign out and sign in with it to reach that account.`;
+  }
+}
+
 export function ConnectedProviders() {
   const searchParams = useSearchParams();
   const linkError = searchParams.get("link_error");
+  const linkReason = searchParams.get("link_reason");
   const [providers, setProviders] = useState<ProviderLink[]>([]);
   const [available, setAvailable] = useState<string[]>([]);
   const [loading, setLoading] = useState(true);
   const [unlinking, setUnlinking] = useState<string | null>(null);
-  const [error, setError] = useState(
-    linkError
-      ? `That ${PROVIDER_INFO[linkError]?.label || "sign-in"} account is already connected to a different EQEmulator.dev account. Sign out and sign in with it to reach that account.`
-      : ""
-  );
+  const [error, setError] = useState(linkError ? linkErrorMessage(linkError, linkReason) : "");
 
   async function fetchProviders() {
     try {

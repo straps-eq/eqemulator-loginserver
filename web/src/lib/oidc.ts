@@ -142,6 +142,7 @@ export function idTokenError(
 
 export interface OidcTokens {
   idToken: string;
+  /** Empty when the provider sent none. Only needed where userinfo is read. */
   accessToken: string;
 }
 
@@ -178,10 +179,17 @@ export async function exchangeCode(
     // The provider's error code says what is wrong; the body never holds our secret.
     throw new Error(`${provider.name} token endpoint answered ${res.status} ${String(data?.error ?? "")}`.trim());
   }
-  if (typeof data.id_token !== "string" || typeof data.access_token !== "string") {
-    throw new Error(`${provider.name} token response has no id_token or access_token`);
+  if (typeof data.id_token !== "string") {
+    throw new Error(`${provider.name} token response has no id_token`);
   }
-  return { idToken: data.id_token, accessToken: data.access_token };
+  // Microsoft may leave the access token out when only sign-in scopes were
+  // asked for. It is needed only to read userinfo, so it is required only
+  // for a provider that has a userinfo address.
+  const accessToken = typeof data.access_token === "string" ? data.access_token : "";
+  if (provider.userinfoUrl && !accessToken) {
+    throw new Error(`${provider.name} token response has no access_token`);
+  }
+  return { idToken: data.id_token, accessToken };
 }
 
 export interface OidcProfile {

@@ -2,9 +2,16 @@ import { NextRequest, NextResponse } from "next/server";
 import { getClientIp } from "@/lib/client-ip";
 import { getSession } from "@/lib/session";
 import { rateLimit } from "@/lib/rate-limit";
-import { createScryptHash } from "@/lib/scrypt-verify";
-import { canSetPassword, gameLoginPasswordError, generateGamePassword } from "@/lib/game-login";
-import { auditGameLogin, getOwnedLogin, isPrimaryNode, setGameLoginPassword } from "@/lib/game-login-store";
+import { createScryptHash, verifyScryptHash } from "@/lib/scrypt-verify";
+import { gameLoginPasswordError, generateGamePassword } from "@/lib/game-login";
+import {
+  auditGameLogin,
+  getOwnedLogin,
+  getOwnedLoginHash,
+  isPrimaryNode,
+  markLoginProven,
+  setOwnedGameLoginPassword,
+} from "@/lib/game-login-store";
 import { broadcastPasswordChange } from "@/lib/federation/client";
 
 /**
@@ -12,6 +19,11 @@ import { broadcastPasswordChange } from "@/lib/federation/client";
  * password in the request, one is generated and returned once. Being signed
  * in to the website account that holds the login is the proof of ownership:
  * this is also how a forgotten game password is recovered.
+ *
+ * One exception. A link made before the site recorded how it was proved
+ * (account_login_links.proven_at is NULL) came from looser rules, so the
+ * login's current password is asked for once. After that the link is as good
+ * as any other.
  */
 export async function POST(
   request: NextRequest,
@@ -23,9 +35,14 @@ export async function POST(
       return NextResponse.json({ error: "Not authenticated" }, { status: 401 });
     }
 
+    // Each request runs scrypt and tells the other nodes, so both the account
+    // and the address are limited.
     const ip = getClientIp(request);
-    const rl = await rateLimit(`game-login-password:${session.accountId}`, 10, 15 * 60 * 1000);
-    if (!rl.ok) {
+    const [byAccount, byIp] = await Promise.all([
+      rateLimit(`game-login-password:${session.accountId}`, 10, 15 * 60 * 1000),
+      rateLimit(`game-login-password:ip:${ip}`, 30, 15 * 60 * 1000),
+    ]);
+    if (!byAccount.ok || !byIp.ok) {
       return NextResponse.json({ error: "Too many attempts. Try again later." }, { status: 429 });
     }
 
@@ -46,21 +63,47 @@ export async function POST(
         { status: 403 }
       );
     }
-    if (!canSetPassword(login.sourceLoginserver)) {
-      return NextResponse.json(
-        { error: "This login's password is not managed here yet. It still changes where the login was made." },
-        { status: 400 }
-      );
+
+    const body = await request.json().catch(() => null) as { password?: unknown; currentPassword?: unknown } | null;
+
+    if (!login.proven) {
+      const current = body?.currentPassword;
+      if (typeof current !== "string" || current.length === 0) {
+        return NextResponse.json(
+          { error: "Enter this game login's current password first.", needsCurrentPassword: true },
+          { status: 400 }
+        );
+      }
+      const stored = await getOwnedLoginHash(session.accountId, login);
+      if (stored && !stored.startsWith("$7$")) {
+        // An old-style hash the site cannot check. The login server replaces
+        // it with a current one the next time the login is used in the game.
+        return NextResponse.json(
+          { error: "Log in to the game once with this login, then try again.", needsCurrentPassword: true },
+          { status: 400 }
+        );
+      }
+      if (!stored || !(await verifyScryptHash(current, stored))) {
+        await auditGameLogin("game_login_proof_failed", {
+          loginAccountId: login.id,
+          platformAccountId: session.accountId,
+          ip,
+        });
+        return NextResponse.json(
+          { error: "That is not this game login's current password.", needsCurrentPassword: true },
+          { status: 403 }
+        );
+      }
+      await markLoginProven(session.accountId, login.id);
     }
 
-    const body = await request.json().catch(() => null) as { password?: unknown } | null;
     const generated = body?.password === undefined || body?.password === null || body?.password === "";
     const password = generated ? generateGamePassword() : body!.password;
     const passwordError = gameLoginPasswordError(password, login.accountName);
     if (passwordError) return NextResponse.json({ error: passwordError }, { status: 400 });
 
     const hash = await createScryptHash(password as string);
-    if (!(await setGameLoginPassword(login.id, hash))) {
+    if (!(await setOwnedGameLoginPassword(session.accountId, login, hash))) {
       return NextResponse.json({ error: "Game login not found" }, { status: 404 });
     }
 
@@ -74,7 +117,11 @@ export async function POST(
 
     // Tell the other login nodes now rather than at their next sync.
     try {
-      await broadcastPasswordChange("login_accounts", login.id, hash, true);
+      await broadcastPasswordChange(
+        { id: login.id, accountName: login.accountName, source: login.sourceLoginserver },
+        hash,
+        true
+      );
     } catch (err) {
       console.error("[game-login] password broadcast failed:", err);
     }

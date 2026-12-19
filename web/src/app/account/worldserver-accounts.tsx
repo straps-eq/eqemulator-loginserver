@@ -418,6 +418,30 @@ export function WorldServerAccounts() {
   const [showPassword, setShowPassword] = useState(false);
   const [creating, setCreating] = useState(false);
   const [error, setError] = useState("");
+  const [needsEmail, setNeedsEmail] = useState(false);
+  const [emailNote, setEmailNote] = useState("");
+  const [sendingEmail, setSendingEmail] = useState(false);
+
+  async function sendConfirmation() {
+    setSendingEmail(true);
+    setEmailNote("");
+    try {
+      const res = await fetch("/api/account/confirm-email", { method: "POST" });
+      const data = await res.json();
+      if (!res.ok) {
+        setEmailNote(data.error || "The email could not be sent.");
+      } else if (data.alreadyVerified) {
+        setNeedsEmail(false);
+        setError("");
+      } else {
+        setEmailNote("Sent. Open the link in that email in this browser while you are signed in, then come back and create the account.");
+      }
+    } catch {
+      setEmailNote("An unexpected error occurred");
+    } finally {
+      setSendingEmail(false);
+    }
+  }
 
   async function fetchAccounts() {
     try {
@@ -445,8 +469,10 @@ export function WorldServerAccounts() {
       const data = await res.json();
       if (!res.ok) {
         setError(data.error || "Failed to create account");
+        setNeedsEmail(data.code === "email_unconfirmed");
         return;
       }
+      setNeedsEmail(false);
       setAccountName("");
       setPassword("");
       setShowCreate(false);
@@ -467,6 +493,14 @@ export function WorldServerAccounts() {
       {error && (
         <div className="rounded bg-burgundy-600/10 border border-burgundy-600/20 px-4 py-3 text-sm text-burgundy-400">
           {error}
+          {needsEmail && (
+            <div className="mt-3 space-y-2">
+              <Button onClick={sendConfirmation} disabled={sendingEmail} size="sm">
+                {sendingEmail ? "Sending..." : "Send confirmation email"}
+              </Button>
+              {emailNote && <p className="text-parchment-200 text-sm">{emailNote}</p>}
+            </div>
+          )}
         </div>
       )}
 

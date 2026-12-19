@@ -18,7 +18,7 @@ import { compareVersions } from "@/lib/version";
 import { getSelfNode, getActivePeers, updatePeerSyncSeq, auditLog } from "./node";
 import { getLatestSeq, pruneChangelog, pruneAuditLog } from "./changelog";
 import { computeStableHash, computeVolatileHash, computeStableCollectionHashes, unchangedSignatureMessage, type SyncCondition } from "./sync-hash";
-import { accountApplyMode, accountKey, managedFlag } from "./sync-accounts";
+import { accountApplyMode, accountKey, managedFlag, planAccountWrite } from "./sync-accounts";
 import { OWN_ID_START, OWN_SOURCE } from "@/lib/game-login";
 import { buildAdminIdMap, remapAdminId, pickServerWinners, isForeignOwner } from "./sync-remap";
 import { verifyMessage } from "./crypto";
@@ -102,6 +102,8 @@ interface HeartbeatResponse {
   desired_version_stable?: string | null;
   desired_version_canary?: string | null;
   desired_updated_at?: string | null;
+  /** From the master: whether loginservers may ask login.eqemulator.net ("on" | "off"). */
+  upstream_login?: string;
   timestamp: number;
   active_peers?: Array<{ public_key: string; name: string; endpoint_url: string; node_tier: string }>;
 }
@@ -382,6 +384,19 @@ async function runSyncCycleOnce(): Promise<SyncCycleResult> {
             peer.id, hb.data.desired_version_stable, hb.data.desired_version_canary, hb.data.desired_updated_at);
         } catch (err) {
           errors.push(`storing master desired versions failed: ${err instanceof Error ? err.message : String(err)}`);
+        }
+      }
+
+      // The switch for asking login.eqemulator.net, set on the master for
+      // every node. Our loginserver reads it from platform_config.
+      if (peer.isMaster && (hb.data.upstream_login === "on" || hb.data.upstream_login === "off")) {
+        try {
+          const { setUpstreamLogin } = await import("../game-login-store");
+          if (await setUpstreamLogin(hb.data.upstream_login)) {
+            await auditLog(peer.id, "upstream_login_received", { value: hb.data.upstream_login });
+          }
+        } catch (err) {
+          errors.push(`storing the master's upstream switch failed: ${err instanceof Error ? err.message : String(err)}`);
         }
       }
 
@@ -742,15 +757,29 @@ async function applyFullDataSync(data: SyncDataResponse, sourceNodeId: number): 
     const managedIds = new Set(managedRows.map((r) => Number(r.id)));
     const managedKeys = new Set(managedRows.map((r) => accountKey(r.source_loginserver, r.account_name)));
 
+    // The master's copy of a login is the one a standby takes, id included.
+    // In every other direction a row is only ever updated in place: a login
+    // that sits under another id here, or an id that belongs to another
+    // login here, is left alone (see planAccountWrite in sync-accounts.ts).
+    let idConflicts = 0;
     for (const acct of data.accounts) {
       try {
         const srcLs = (acct.source_loginserver as string) || "local";
+        const name = String(acct.account_name ?? "");
+        const incomingId = Number(acct.id);
+        if (!name || !Number.isInteger(incomingId) || incomingId <= 0) {
+          // Every sender gives its ids. A row without one would be numbered
+          // by AUTO_INCREMENT, which may sit inside the range kept for the
+          // logins made on this site.
+          skipped++;
+          continue;
+        }
         const incomingManaged = managedFlag(acct.password_managed);
         const mode = accountApplyMode({
           senderIsMaster,
           source: srcLs,
           incomingManaged,
-          localManaged: managedIds.has(Number(acct.id)) || managedKeys.has(accountKey(srcLs, String(acct.account_name))),
+          localManaged: managedIds.has(incomingId) || managedKeys.has(accountKey(srcLs, name)),
         });
         if (mode === "skip") {
           skipped++;
@@ -759,92 +788,95 @@ async function applyFullDataSync(data: SyncDataResponse, sourceNodeId: number): 
         // "full" also carries the flag, "legacy" leaves the local flag alone.
         const flag = mode === "full" ? (incomingManaged ? 1 : 0) : null;
 
-        if (acct.id) {
-          // Reconcile ID mismatches before upserting
-          // 1. Check if this account_name exists locally with a different ID
-          const [existing] = await conn.execute(
-            `SELECT id FROM login_accounts WHERE account_name = ? AND source_loginserver = ? LIMIT 1`,
-            [acct.account_name, srcLs] as string[]
-          ) as unknown as [Array<{ id: number }>];
+        const [byIdentity] = await conn.execute(
+          `SELECT id FROM login_accounts WHERE account_name = ? AND source_loginserver = ? LIMIT 1`,
+          [name, srcLs]
+        ) as unknown as [Array<{ id: number }>];
+        const [byId] = await conn.execute(
+          `SELECT account_name, source_loginserver FROM login_accounts WHERE id = ? LIMIT 1`,
+          [incomingId]
+        ) as unknown as [Array<{ account_name: string; source_loginserver: string | null }>];
+        const localIdForIdentity = byIdentity.length > 0 ? Number(byIdentity[0].id) : null;
+        const idHeldByOther = byId.length > 0
+          && accountKey(byId[0].source_loginserver, byId[0].account_name) !== accountKey(srcLs, name);
 
-          if (existing.length > 0 && existing[0].id !== acct.id) {
-            const localId = existing[0].id;
-
-            // 2. Check if master's ID is already used by a DIFFERENT account locally
-            const [conflict] = await conn.execute(
-              `SELECT id, account_name FROM login_accounts WHERE id = ? LIMIT 1`,
-              [acct.id] as number[]
-            ) as unknown as [Array<{ id: number; account_name: string }>];
-
-            if (conflict.length > 0 && conflict[0].account_name !== acct.account_name) {
-              // Master's ID is taken by another local account — reassign it
-              // Stay below the range reserved for logins created on this site.
-              const [maxRow] = await conn.execute(
-                `SELECT COALESCE(MAX(id), 0) + 1 as next_id FROM login_accounts WHERE id < ?`,
-                [OWN_ID_START] as number[]
-              ) as unknown as [Array<{ next_id: number }>];
-              const newId = maxRow[0].next_id;
-              try { await conn.execute(`UPDATE account_login_links SET login_account_id = ? WHERE login_account_id = ?`, [newId, acct.id] as number[]); } catch {}
-              await conn.execute(`UPDATE login_accounts SET id = ? WHERE id = ?`, [newId, acct.id] as number[]);
-              console.log(`[sync_data] relocated conflicting account id ${acct.id} -> ${newId}`);
-            }
-
-            // 3. Remap local entry to master's ID
-            try { await conn.execute(`UPDATE account_login_links SET login_account_id = ? WHERE login_account_id = ?`, [acct.id, localId] as number[]); } catch {}
-            await conn.execute(`UPDATE login_accounts SET id = ? WHERE id = ?`, [acct.id, localId] as number[]);
-            console.log(`[sync_data] remapped ${acct.account_name} id ${localId} -> ${acct.id}`);
-          }
-
-          // 4. Upsert with master's ID
-          await conn.execute(
-            `INSERT INTO login_accounts (id, account_name, account_password, account_email, source_loginserver, password_managed, last_login_date, created_at, updated_at)
-             VALUES (?, ?, ?, ?, ?, COALESCE(?, 0), ?, ?, ?)
-             ON DUPLICATE KEY UPDATE
-               account_password = VALUES(account_password),
-               account_email = VALUES(account_email),
-               source_loginserver = VALUES(source_loginserver),
-               password_managed = COALESCE(?, password_managed),
-               last_login_date = VALUES(last_login_date),
-               updated_at = VALUES(updated_at)`,
-            [
-              acct.id, acct.account_name, acct.account_password, acct.account_email || "",
-              srcLs,
-              flag,
-              toMySQLDatetime(acct.last_login_date),
-              toMySQLDatetime(acct.created_at),
-              toMySQLDatetime(acct.updated_at),
-              flag,
-            ] as (string | number | null)[]
-          );
-        } else {
-          // No ID from master — fallback to name-based upsert
-          await conn.execute(
-            `INSERT INTO login_accounts (account_name, account_password, account_email, source_loginserver, password_managed, last_login_date, created_at, updated_at)
-             VALUES (?, ?, ?, ?, COALESCE(?, 0), ?, ?, ?)
-             ON DUPLICATE KEY UPDATE
-               account_password = VALUES(account_password),
-               account_email = VALUES(account_email),
-               source_loginserver = VALUES(source_loginserver),
-               password_managed = COALESCE(?, password_managed),
-               last_login_date = VALUES(last_login_date),
-               updated_at = VALUES(updated_at)`,
-            [
-              acct.account_name, acct.account_password, acct.account_email || "",
-              srcLs,
-              flag,
-              toMySQLDatetime(acct.last_login_date),
-              toMySQLDatetime(acct.created_at),
-              toMySQLDatetime(acct.updated_at),
-              flag,
-            ] as (string | number | null)[]
-          );
+        const plan = planAccountWrite({
+          senderIsMaster,
+          receiverIsMaster: isMasterNode,
+          incomingId,
+          localIdForIdentity,
+          idHeldByOther,
+        });
+        if (plan.action === "conflict") {
+          idConflicts++;
+          skipped++;
+          continue;
         }
-        const [acctResult] = await conn.execute(`SELECT ROW_COUNT() as c`) as unknown as [Array<{ c: number }>];
-        if (acctResult[0].c > 0) applied++;
+
+        if (plan.relocateOccupant) {
+          // The master's id is taken by another login here: move that one to a
+          // free id below the range kept for logins made on the site.
+          const [maxRow] = await conn.execute(
+            `SELECT COALESCE(MAX(id), 0) + 1 as next_id FROM login_accounts WHERE id < ?`,
+            [OWN_ID_START]
+          ) as unknown as [Array<{ next_id: number }>];
+          const newId = Number(maxRow[0].next_id);
+          await conn.execute(`UPDATE account_login_links SET login_account_id = ? WHERE login_account_id = ?`, [newId, incomingId]);
+          await conn.execute(`UPDATE login_accounts SET id = ? WHERE id = ?`, [newId, incomingId]);
+          console.log(`[sync_data] moved ${byId[0].account_name} (${byId[0].source_loginserver}) from id ${incomingId} to ${newId}: the master uses ${incomingId} for ${name} (${srcLs})`);
+        }
+
+        if (plan.action === "remap" && localIdForIdentity !== null) {
+          await conn.execute(`UPDATE account_login_links SET login_account_id = ? WHERE login_account_id = ?`, [incomingId, localIdForIdentity]);
+          await conn.execute(`UPDATE login_accounts SET id = ? WHERE id = ?`, [incomingId, localIdForIdentity]);
+          console.log(`[sync_data] remapped ${name} id ${localIdForIdentity} -> ${incomingId}`);
+        }
+
+        let affected = 0;
+        if (plan.action === "insert") {
+          const [res] = await conn.execute(
+            `INSERT INTO login_accounts (id, account_name, account_password, account_email, source_loginserver, password_managed, last_login_date, created_at, updated_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+            [
+              incomingId, name, acct.account_password, acct.account_email || "",
+              srcLs,
+              flag ?? 0,
+              toMySQLDatetime(acct.last_login_date),
+              toMySQLDatetime(acct.created_at),
+              toMySQLDatetime(acct.updated_at),
+            ] as (string | number | null)[]
+          ) as unknown as [{ affectedRows: number }];
+          affected = res.affectedRows;
+        } else {
+          // The row is checked again as it is at this moment: a password set
+          // on the site while this sync runs is not replaced by a peer's copy.
+          const guard = senderIsMaster ? "" : " AND password_managed = 0 AND source_loginserver <> ?";
+          const params: (string | number | null)[] = [
+            acct.account_password as string, (acct.account_email as string) || "",
+            flag,
+            toMySQLDatetime(acct.last_login_date),
+            toMySQLDatetime(acct.updated_at),
+            incomingId, name, srcLs,
+          ];
+          if (!senderIsMaster) params.push(OWN_SOURCE);
+          const [res] = await conn.execute(
+            `UPDATE login_accounts
+                SET account_password = ?, account_email = ?,
+                    password_managed = COALESCE(?, password_managed),
+                    last_login_date = ?, updated_at = ?
+              WHERE id = ? AND account_name = ? AND source_loginserver = ?${guard}`,
+            params
+          ) as unknown as [{ affectedRows: number }];
+          affected = res.affectedRows;
+        }
+        if (affected > 0) applied++;
       } catch (err) {
         rowErrors++;
         console.error(`[sync_data] account upsert error for ${acct.account_name}:`, err);
       }
+    }
+    if (idConflicts > 0) {
+      console.warn(`[sync_data] ${idConflicts} login(s) from node ${sourceNodeId} left alone: the id or the name is held by a different login here`);
     }
 
     // Upsert admins — match on (account_name, federation_source_node_id).
@@ -1090,7 +1122,7 @@ async function applyFullDataSync(data: SyncDataResponse, sourceNodeId: number): 
     // Mesh nodes may have locally-created accounts whose IDs collide with the
     // master's IDs. Before upserting, detect and relocate any conflicting local
     // account to a high ID, then update all FK references.
-    if (!isMasterNode && data.platform_accounts && data.platform_accounts.length > 0) {
+    if (!isMasterNode && senderIsMaster && data.platform_accounts && data.platform_accounts.length > 0) {
       for (const pa of data.platform_accounts) {
         try {
           if (pa.id) {
@@ -1139,7 +1171,7 @@ async function applyFullDataSync(data: SyncDataResponse, sourceNodeId: number): 
     }
 
     // Upsert platform_oauth_links
-    if (!isMasterNode && data.oauth_links && data.oauth_links.length > 0) {
+    if (!isMasterNode && senderIsMaster && data.oauth_links && data.oauth_links.length > 0) {
       for (const ol of data.oauth_links) {
         try {
           if (blocked(ol.platform_account_id)) continue;
@@ -1173,7 +1205,7 @@ async function applyFullDataSync(data: SyncDataResponse, sourceNodeId: number): 
     }
 
     // Upsert account_login_links
-    if (!isMasterNode && data.login_links && data.login_links.length > 0) {
+    if (!isMasterNode && senderIsMaster && data.login_links && data.login_links.length > 0) {
       for (const ll of data.login_links) {
         try {
           if (blocked(ll.platform_account_id)) continue;
@@ -1199,7 +1231,7 @@ async function applyFullDataSync(data: SyncDataResponse, sourceNodeId: number): 
     }
 
     // Upsert platform_admins — handle unique constraint on login_account_id
-    if (!isMasterNode && data.platform_admins && data.platform_admins.length > 0) {
+    if (!isMasterNode && senderIsMaster && data.platform_admins && data.platform_admins.length > 0) {
       for (const pa of data.platform_admins) {
         try {
           if (blocked(pa.login_account_id)) continue;
@@ -1240,7 +1272,7 @@ async function applyFullDataSync(data: SyncDataResponse, sourceNodeId: number): 
     }
 
     // Upsert world_server_admin_links
-    if (!isMasterNode && data.ws_admin_links && data.ws_admin_links.length > 0) {
+    if (!isMasterNode && senderIsMaster && data.ws_admin_links && data.ws_admin_links.length > 0) {
       // 1. A local link holding a master link's id moves to a fresh id: one
       //    of another platform account, or one pointing at a world admin
       //    created on this node (rows synced by older versions hold the

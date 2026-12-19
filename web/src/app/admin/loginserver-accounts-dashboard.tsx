@@ -27,6 +27,8 @@ interface LoginserverAccount {
   sourceLoginserver: string | null;
   lastLoginDate: string | null;
   createdAt: string | null;
+  /** A login made here that an admin took out of use. Its row stays. */
+  disabled?: boolean;
   linkedPlatformAccount: LinkedPlatform | null;
 }
 
@@ -201,7 +203,10 @@ export function LoginserverAccountsDashboard() {
               <tr key={acct.id} className="hover:bg-obsidian-800/50 transition-colors">
                 <td className="px-3 py-2 text-parchment-400 font-mono text-xs">{acct.id}</td>
                 <td className="px-3 py-2">
-                  <div className="text-parchment-300 font-medium">{acct.accountName}</div>
+                  <div className="text-parchment-300 font-medium">
+                    {acct.accountName}
+                    {acct.disabled && <span className="ml-2 text-xs font-normal text-red-400">Disabled</span>}
+                  </div>
                   {acct.accountEmail && (
                     <div className="text-xs text-parchment-400">{acct.accountEmail}</div>
                   )}
@@ -281,12 +286,15 @@ export function LoginserverAccountsDashboard() {
                         </button>
                         <button
                           onClick={() => {
-                            if (confirm(`Delete loginserver account "${acct.accountName}" (ID ${acct.id})? This cannot be undone.`)) {
+                            const question = acct.sourceLoginserver === "eqdev"
+                              ? `Disable game login "${acct.accountName}" (ID ${acct.id})? Nobody can log in with it after this. Its name and id stay reserved, so no one else can be given them.`
+                              : `Delete loginserver account "${acct.accountName}" (ID ${acct.id})? This cannot be undone.`;
+                            if (confirm(question)) {
                               doAction("delete", acct.id);
                             }
                           }}
-                          disabled={actionLoading === `${acct.id}-delete`}
-                          title="Delete account"
+                          disabled={actionLoading === `${acct.id}-delete` || acct.disabled === true}
+                          title={acct.sourceLoginserver === "eqdev" ? "Disable game login" : "Delete account"}
                           className="rounded p-1.5 text-parchment-400 hover:bg-red-500/10 hover:text-red-400 transition-colors disabled:opacity-50"
                         >
                           <Trash2 className="h-3.5 w-3.5" />

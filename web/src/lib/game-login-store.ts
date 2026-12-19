@@ -10,16 +10,20 @@ import {
   OWN_SOURCE,
   CreateBlock,
   SignupMode,
+  UpstreamLogin,
   createBlock,
   inviteError,
   nextOwnId,
   parseLoginLimit,
   parseSignupMode,
+  parseUpstreamLogin,
 } from "@/lib/game-login";
 
 export const SETTING_SIGNUP = "game_login_signup";
 export const SETTING_LIMIT = "game_login_limit";
 export const SETTING_PREFIX_HINT = "game_login_prefix_hint";
+/** Read by the loginserver, at most every 15 seconds (loginserver/patches/own_accounts.py). */
+export const SETTING_UPSTREAM_LOGIN = "upstream_login";
 
 export interface GameLoginSettings {
   signupMode: SignupMode;
@@ -54,6 +58,22 @@ export async function saveGameLoginSetting(key: string, value: string): Promise<
      ON DUPLICATE KEY UPDATE config_value = VALUES(config_value), updated_at = NOW()`,
     [key, value]
   );
+}
+
+/** Whether the loginserver on this node may ask login.eqemulator.net. */
+export async function getUpstreamLogin(): Promise<UpstreamLogin> {
+  const rows = await query<{ config_value: string }>(
+    `SELECT config_value FROM platform_config WHERE config_key = ? LIMIT 1`,
+    [SETTING_UPSTREAM_LOGIN]
+  );
+  return parseUpstreamLogin(rows[0]?.config_value);
+}
+
+/** Stores the switch. Returns false when it already had that value. */
+export async function setUpstreamLogin(value: UpstreamLogin): Promise<boolean> {
+  if ((await getUpstreamLogin()) === value) return false;
+  await saveGameLoginSetting(SETTING_UPSTREAM_LOGIN, value);
+  return true;
 }
 
 /**
@@ -134,6 +154,16 @@ function isDuplicate(err: unknown): err is { code: string; message: string } {
 // our range, and the limit is a count taken just before the insert.
 const CREATE_LOCK = "eqemu_game_login_create";
 
+/**
+ * The highest id ever given to a login made here. A world keeps characters
+ * under (source name, account id), so an id is never handed out twice, not
+ * even after its login is gone: the next id is one above both this mark and
+ * the highest id still in the table.
+ */
+const SETTING_LAST_ID = "game_login_last_id";
+/** MariaDB names the unique key in the error text. This one is (source, name). */
+const NAME_KEY = "source_loginserver_account_name";
+
 export type CreateResult =
   | { ok: true; id: number }
   | { ok: false; error: "name_taken" | "limit_reached" | "busy" };
@@ -161,20 +191,30 @@ export async function createGameLogin(input: {
     }
 
     // A name is refused when any login already uses it, whatever its source,
-    // so a typed name never has two owners we know of. The column collation
-    // makes this comparison case-insensitive.
+    // so a typed name has one owner where we can help it. (The loginserver
+    // can still learn the same name from login.eqemulator.net later; the two
+    // then sit side by side and each logs in with its own password.) The
+    // column collation makes this comparison case-insensitive.
     const taken = await query(`SELECT id FROM login_accounts WHERE account_name = ? LIMIT 1`, [input.name], conn);
     if (taken.length > 0) return { ok: false, error: "name_taken" };
 
+    let floor = 0;
     for (let attempt = 0; attempt < 5; attempt++) {
-      const top = await query<{ top: number | null }>(
-        `SELECT MAX(id) AS top FROM login_accounts WHERE id >= ?`,
-        [OWN_ID_START],
+      const top = await query<{ top: number | null; last: string | null }>(
+        `SELECT (SELECT MAX(id) FROM login_accounts WHERE id >= ?) AS top,
+                (SELECT config_value FROM platform_config WHERE config_key = ?) AS last`,
+        [OWN_ID_START, SETTING_LAST_ID],
         conn
       );
-      const id = nextOwnId(top[0]?.top);
+      const id = nextOwnId(Math.max(Number(top[0]?.top ?? 0), Number(top[0]?.last ?? 0) || 0, floor));
       await conn.beginTransaction();
       try {
+        // The mark is written with the login, so it is never behind it.
+        await conn.execute(
+          `INSERT INTO platform_config (config_key, config_value, updated_at) VALUES (?, ?, NOW())
+           ON DUPLICATE KEY UPDATE config_value = VALUES(config_value), updated_at = NOW()`,
+          [SETTING_LAST_ID, String(id)]
+        );
         await conn.execute(
           `INSERT INTO login_accounts
              (id, account_name, account_password, account_email, source_loginserver, password_managed,
@@ -183,7 +223,8 @@ export async function createGameLogin(input: {
           [id, input.name, input.passwordHash, OWN_SOURCE]
         );
         await conn.execute(
-          `INSERT INTO account_login_links (platform_account_id, login_account_id, linked_at) VALUES (?, ?, NOW())`,
+          `INSERT INTO account_login_links (platform_account_id, login_account_id, linked_at, proven_at)
+           VALUES (?, ?, NOW(), NOW())`,
           [input.platformAccountId, id]
         );
         await conn.commit();
@@ -191,9 +232,10 @@ export async function createGameLogin(input: {
       } catch (err) {
         await conn.rollback();
         if (!isDuplicate(err)) throw err;
-        // The id was taken behind our back (a synced or relocated row): read
-        // the top of the range again. A duplicate name ends it.
-        if (!/PRIMARY/i.test(err.message)) return { ok: false, error: "name_taken" };
+        if (err.message.includes(NAME_KEY)) return { ok: false, error: "name_taken" };
+        // The id is in use (a row we did not count, or a link left behind
+        // for it): never reuse it, try the one above.
+        floor = id;
       }
     }
     return { ok: false, error: "busy" };
@@ -209,12 +251,18 @@ export interface OwnedLogin {
   id: number;
   accountName: string;
   sourceLoginserver: string | null;
+  /**
+   * The owner has proved this login's password on this site, or made the
+   * login here. False for a link from before that was recorded: the site
+   * then asks for the current password once before it sets a new one.
+   */
+  proven: boolean;
 }
 
 /** The game login, when it is linked to this website account. */
 export async function getOwnedLogin(platformAccountId: number, loginAccountId: number): Promise<OwnedLogin | null> {
-  const rows = await query<{ id: number; account_name: string; source_loginserver: string | null }>(
-    `SELECT la.id, la.account_name, la.source_loginserver
+  const rows = await query<{ id: number; account_name: string; source_loginserver: string | null; proven_at: Date | null }>(
+    `SELECT la.id, la.account_name, la.source_loginserver, l.proven_at
        FROM account_login_links l
        JOIN login_accounts la ON la.id = l.login_account_id
       WHERE l.platform_account_id = ? AND l.login_account_id = ?
@@ -222,19 +270,103 @@ export async function getOwnedLogin(platformAccountId: number, loginAccountId: n
     [platformAccountId, loginAccountId]
   );
   if (rows.length === 0) return null;
-  return { id: rows[0].id, accountName: rows[0].account_name, sourceLoginserver: rows[0].source_loginserver };
+  return {
+    id: rows[0].id,
+    accountName: rows[0].account_name,
+    sourceLoginserver: rows[0].source_loginserver,
+    proven: rows[0].proven_at !== null,
+  };
 }
 
-/** Stores a new password hash and marks the password as managed on this site. */
-export async function setGameLoginPassword(loginAccountId: number, passwordHash: string): Promise<boolean> {
+/** The stored password hash of a login this website account holds, or null. */
+export async function getOwnedLoginHash(platformAccountId: number, login: OwnedLogin): Promise<string | null> {
+  const rows = await query<{ account_password: string }>(
+    `SELECT la.account_password
+       FROM account_login_links l
+       JOIN login_accounts la ON la.id = l.login_account_id
+      WHERE l.platform_account_id = ? AND la.id = ? AND la.account_name = ?
+      LIMIT 1`,
+    [platformAccountId, login.id, login.accountName]
+  );
+  return rows.length > 0 ? rows[0].account_password : null;
+}
+
+/** Records that the owner just proved the login's password. */
+export async function markLoginProven(platformAccountId: number, loginAccountId: number): Promise<void> {
+  await query(
+    `UPDATE account_login_links SET proven_at = NOW() WHERE platform_account_id = ? AND login_account_id = ?`,
+    [platformAccountId, loginAccountId]
+  );
+}
+
+/**
+ * A player's own change. One statement: the password is written only while
+ * the login is still linked to that website account and still the login that
+ * was checked, so a link or an id that moved in between changes nothing.
+ */
+export async function setOwnedGameLoginPassword(
+  platformAccountId: number,
+  login: OwnedLogin,
+  passwordHash: string
+): Promise<boolean> {
   const [result] = await pool.execute(
-    `UPDATE login_accounts SET account_password = ?, password_managed = 1, updated_at = NOW() WHERE id = ?`,
-    [passwordHash, loginAccountId]
+    `UPDATE login_accounts la
+       JOIN account_login_links l ON l.login_account_id = la.id
+        SET la.account_password = ?, la.password_managed = 1, la.updated_at = NOW()
+      WHERE la.id = ? AND la.account_name = ? AND l.platform_account_id = ?`,
+    [passwordHash, login.id, login.accountName, platformAccountId]
   ) as unknown as [{ affectedRows: number }];
   return result.affectedRows > 0;
 }
 
-export type RedeemResult = { ok: true; alreadyHadAccess: boolean } | { ok: false; error: string };
+/** An admin's reset: the login is named by id and name, and both must match. */
+export async function setGameLoginPassword(
+  loginAccountId: number,
+  accountName: string,
+  passwordHash: string
+): Promise<boolean> {
+  const [result] = await pool.execute(
+    `UPDATE login_accounts SET account_password = ?, password_managed = 1, updated_at = NOW()
+      WHERE id = ? AND account_name = ?`,
+    [passwordHash, loginAccountId, accountName]
+  ) as unknown as [{ affectedRows: number }];
+  return result.affectedRows > 0;
+}
+
+/** What a disabled login has in place of a password hash. Nothing verifies against it. */
+export const DISABLED_PASSWORD = "*disabled*";
+
+/**
+ * Takes a login made here out of use for good. The row stays: its id and
+ * name are never given to anyone else, because a world would hand the next
+ * holder the old one's characters. It is unlinked from its website account,
+ * and no password works for it. The standbys get the change with the sync.
+ */
+export async function disableOwnGameLogin(loginAccountId: number, accountName: string): Promise<boolean> {
+  const conn = await pool.getConnection();
+  try {
+    await conn.beginTransaction();
+    const [result] = await conn.execute(
+      `UPDATE login_accounts SET account_password = ?, password_managed = 1, updated_at = NOW()
+        WHERE id = ? AND account_name = ? AND source_loginserver = ?`,
+      [DISABLED_PASSWORD, loginAccountId, accountName, OWN_SOURCE]
+    ) as unknown as [{ affectedRows: number }];
+    if (result.affectedRows === 0) {
+      await conn.rollback();
+      return false;
+    }
+    await conn.execute(`DELETE FROM account_login_links WHERE login_account_id = ?`, [loginAccountId]);
+    await conn.commit();
+    return true;
+  } catch (err) {
+    try { await conn.rollback(); } catch {}
+    throw err;
+  } finally {
+    conn.release();
+  }
+}
+
+export type RedeemResult = { ok: true; alreadyHadAccess: boolean; inviteId?: number } | { ok: false; error: string };
 
 /** Uses one seat of an invite code to let this website account create game logins. */
 export async function redeemInvite(platformAccountId: number, code: string): Promise<RedeemResult> {
@@ -266,6 +398,11 @@ export async function redeemInvite(platformAccountId: number, code: string): Pro
     } : null);
     if (problem) {
       await conn.rollback();
+      // Two requests from the same account at once: the other one took the
+      // last seat while this one waited for the row. That is still a yes.
+      if (await hasInviteAccess(platformAccountId)) {
+        return { ok: true, alreadyHadAccess: true };
+      }
       return { ok: false, error: problem };
     }
     await conn.execute(`UPDATE game_login_invites SET used_count = used_count + 1 WHERE id = ?`, [invite.id]);
@@ -274,9 +411,14 @@ export async function redeemInvite(platformAccountId: number, code: string): Pro
       [platformAccountId, invite.id]
     );
     await conn.commit();
-    return { ok: true, alreadyHadAccess: false };
+    return { ok: true, alreadyHadAccess: false, inviteId: invite.id };
   } catch (err) {
     try { await conn.rollback(); } catch {}
+    // Two requests from the same account at once: the other one got there
+    // first. Its seat was not taken twice (this one rolled back).
+    if (isDuplicate(err) && (await hasInviteAccess(platformAccountId))) {
+      return { ok: true, alreadyHadAccess: true };
+    }
     throw err;
   } finally {
     conn.release();

@@ -73,6 +73,13 @@ async function handleHeartbeat(req: NextRequest) {
         desired_version_canary: own.canary,
         desired_updated_at: own.updatedAt ? own.updatedAt.toISOString() : null,
       };
+      // The switch for asking login.eqemulator.net is set here for every node.
+      try {
+        const { getUpstreamLogin } = await import("@/lib/game-login-store");
+        desired.upstream_login = await getUpstreamLogin();
+      } catch (err) {
+        console.error("[federation] reading the upstream switch failed:", err);
+      }
     }
 
     return NextResponse.json({
@@ -290,83 +297,76 @@ async function handlePasswordSync(req: NextRequest) {
     return NextResponse.json({ error: "Only official nodes may sync passwords" }, { status: 403 });
   }
 
-  let body: { updates?: Array<{ table: string; row_id: number; password_hash: string; managed?: boolean }> };
+  let body: { updates?: unknown };
   try {
     body = JSON.parse(bodyText);
   } catch {
     return NextResponse.json({ error: "Invalid JSON" }, { status: 400 });
   }
 
-  if (!body.updates || !Array.isArray(body.updates) || body.updates.length === 0) {
+  if (!body || !Array.isArray(body.updates) || body.updates.length === 0) {
     return NextResponse.json({ error: "No updates provided" }, { status: 400 });
   }
-
-  // Only allow password updates on known tables with password columns
-  const ALLOWED_PASSWORD_TABLES: Record<string, string> = {
-    login_accounts: "account_password",
-    login_server_admins: "account_password",
-  };
+  if (body.updates.length > 100) {
+    return NextResponse.json({ error: "Too many updates" }, { status: 400 });
+  }
 
   const { pool } = await import("@/lib/db");
   const { auditLog } = await import("@/lib/federation/node");
-  const { accountApplyMode } = await import("@/lib/federation/sync-accounts");
+  const { parsePasswordUpdate } = await import("@/lib/federation/sync-accounts");
+  const { OWN_SOURCE } = await import("@/lib/game-login");
+  const senderIsMaster = auth.node.isMaster === 1;
   let applied = 0;
+  let rejectedInvalid = 0;
   let rejectedWeak = 0;
   let rejectedNotMaster = 0;
 
-  for (const update of body.updates) {
-    const col = ALLOWED_PASSWORD_TABLES[update.table];
-    if (!col) continue;
-    if (typeof update.row_id !== "number" || update.row_id <= 0) continue;
-    if (typeof update.password_hash !== "string" || update.password_hash.length === 0) continue;
-    // Safety: max hash length 512 chars
-    if (update.password_hash.length > 512) continue;
+  for (const raw of body.updates) {
+    // Only game logins travel this way, and every field is checked for its
+    // exact type before it gets near a statement.
+    const update = parsePasswordUpdate(raw);
+    if (!update) {
+      rejectedInvalid++;
+      continue;
+    }
 
     // Enforce minimum hash strength — only scrypt ($7$) or argon2 ($argon2id$)
-    if (!isStrongHash(update.password_hash)) {
+    if (!isStrongHash(update.passwordHash)) {
       rejectedWeak++;
       continue;
     }
 
-    const conn = await pool.getConnection();
-    try {
-      if (update.table === "login_accounts") {
-        // A login whose password is managed on this site follows the master
-        // only, like the account sync (see lib/federation/sync-accounts.ts).
-        const [rows] = await conn.execute(
-          `SELECT source_loginserver, password_managed FROM login_accounts WHERE id = ? LIMIT 1`,
-          [update.row_id]
-        ) as unknown as [Array<{ source_loginserver: string | null; password_managed: number }>];
-        if (rows.length === 0) continue;
-        const mode = accountApplyMode({
-          senderIsMaster: auth.node.isMaster === 1,
-          source: rows[0].source_loginserver,
-          incomingManaged: update.managed === true ? true : null,
-          localManaged: Number(rows[0].password_managed) === 1,
-        });
-        if (mode === "skip") {
-          rejectedNotMaster++;
-          continue;
-        }
-        await conn.execute(
-          `UPDATE login_accounts SET account_password = ?, password_managed = IF(?, 1, password_managed) WHERE id = ?`,
-          [update.password_hash, mode === "full" ? 1 : 0, update.row_id]
-        );
-      } else {
-        await conn.execute(
-          `UPDATE \`${update.table}\` SET \`${col}\` = ? WHERE id = ?`,
-          [update.password_hash, update.row_id]
-        );
-      }
-      applied++;
-    } finally {
-      conn.release();
+    // A login whose password is managed on this site follows the master only,
+    // like the account sync (see lib/federation/sync-accounts.ts). The rule is
+    // part of the statement, so it is decided against the row as it is at the
+    // moment of the write, and the row has to be the login the sender means.
+    let affected = 0;
+    if (senderIsMaster) {
+      const [res] = await pool.execute(
+        `UPDATE login_accounts
+            SET account_password = ?, password_managed = IF(? = 1, 1, password_managed)
+          WHERE id = ? AND account_name = ? AND source_loginserver = ?`,
+        [update.passwordHash, update.managed ? 1 : 0, update.rowId, update.accountName, update.source]
+      ) as unknown as [{ affectedRows: number }];
+      affected = res.affectedRows;
+    } else if (!update.managed && update.source !== OWN_SOURCE) {
+      const [res] = await pool.execute(
+        `UPDATE login_accounts
+            SET account_password = ?
+          WHERE id = ? AND account_name = ? AND source_loginserver = ?
+            AND password_managed = 0 AND source_loginserver <> ?`,
+        [update.passwordHash, update.rowId, update.accountName, update.source, OWN_SOURCE]
+      ) as unknown as [{ affectedRows: number }];
+      affected = res.affectedRows;
     }
+    if (affected > 0) applied++;
+    else if (!senderIsMaster) rejectedNotMaster++;
   }
 
   await auditLog(auth.node.id, "password_sync_received", {
     count: body.updates.length,
     applied,
+    rejectedInvalid,
     rejectedWeakHash: rejectedWeak,
     rejectedNotMaster,
   });

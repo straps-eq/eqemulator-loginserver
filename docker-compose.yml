@@ -169,7 +169,7 @@ services:
       - AGENT_TOKEN=${UPGRADE_AGENT_TOKEN}
       - COMPOSE_DIR=/host
       - DB_ROOT_PASSWORD=${DB_ROOT_PASSWORD}
-      - LSPX_WATCHDOG=${LSPX_WATCHDOG:-restart}
+      - LSPX_WATCHDOG=${LSPX_WATCHDOG:-alert}
     working_dir: /host
     networks:
       - internal

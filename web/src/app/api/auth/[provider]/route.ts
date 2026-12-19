@@ -10,6 +10,8 @@ import {
   storeOAuthState,
 } from "@/lib/oauth";
 import { OIDC_PROVIDERS, buildAuthorizeUrl, createCodeVerifier, createState } from "@/lib/oidc";
+import { intentFor } from "@/lib/sign-in-rules";
+import { getSession } from "@/lib/session";
 
 const BASE_URL = process.env.NEXT_PUBLIC_BASE_URL || process.env.NEXT_PUBLIC_SITE_URL || "https://eqemulator.dev";
 
@@ -26,6 +28,11 @@ export async function GET(
     return NextResponse.redirect(`${BASE_URL}/login?error=provider_unavailable`);
   }
 
+  // Someone who is logged in is connecting this provider to that account.
+  // Anyone else is signing in. The callback holds the answer to this.
+  const session = await getSession();
+  const intent = intentFor(session.isLoggedIn ? session.accountId : null);
+
   if (isOidcProvider(provider)) {
     const client = oidcClient(provider);
     const state = createState();
@@ -36,7 +43,7 @@ export async function GET(
       state,
       codeVerifier,
     });
-    await storeOAuthState(state, codeVerifier);
+    await storeOAuthState(state, codeVerifier, intent);
     return NextResponse.redirect(url);
   }
 
@@ -49,7 +56,7 @@ export async function GET(
       "email",
       "profile",
     ]);
-    await storeOAuthState(state, codeVerifier);
+    await storeOAuthState(state, codeVerifier, intent);
     return NextResponse.redirect(url.toString());
   }
 
@@ -58,7 +65,7 @@ export async function GET(
       "identify",
       "email",
     ]);
-    await storeOAuthState(state);
+    await storeOAuthState(state, undefined, intent);
     return NextResponse.redirect(url.toString());
   }
 

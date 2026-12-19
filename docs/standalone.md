@@ -1,0 +1,89 @@
+# Running without login.eqemulator.net
+
+This loginserver has always leaned on login.eqemulator.net for two things:
+
+- a player this server has never seen logs in with their eqemulator.net name
+  and password, and the server saves both, and
+- a player whose saved password no longer matches is checked there again, in
+  case they changed it.
+
+Everything else is already local. This page is about what happens when
+login.eqemulator.net is slow, gone or no longer answers this server, and how
+to stop depending on it.
+
+## Who is affected when it does not answer
+
+| Player | Can log in? |
+|---|---|
+| Has logged in here before, password unchanged | Yes. The saved password is checked locally. |
+| Uses a game login made on EQEmulator.dev | Yes. |
+| Set a password on their account page | Yes. That password is the only one that counts. |
+| Has never logged in here | No, until they have a game login made on the site. |
+| Changed their password at eqemulator.net since their last login here | Only with the old password, or after setting a new one on their account page. |
+
+## What the loginserver does by itself
+
+A check with login.eqemulator.net holds up every other login for up to 1.5
+seconds while it waits. So after 3 checks in a row without an answer the
+loginserver stops asking for 2 minutes. Then it tries one login again. If that
+goes unanswered too, it waits twice as long, up to 30 minutes between tries.
+Any answer, accepted or refused, puts things back to normal.
+
+While it is not asking, a login that would have needed login.eqemulator.net is
+refused at once and everyone else gets in without a delay. Nothing needs to be
+restarted.
+
+In the loginserver log:
+
+```
+LSPX | Upstream paused for [120] seconds after [3] checks without an answer
+LSPX | Not asking upstream for [Name] reason [paused] seconds left [97]
+LSPX | Upstream answering again
+```
+
+The same lines show up as events in the admin panel. The upgrade agent used to
+restart the loginserver when the checks timed out; it now only reports it,
+because a restart drops every connected world and does not bring the other
+side back. `LSPX_WATCHDOG=restart` in `.env` brings the old behaviour back.
+
+## The switch
+
+Admin panel, **Loginserver** tab, **Checks with login.eqemulator.net**.
+
+- **On** (the default): as described above.
+- **Off**: nothing is sent to login.eqemulator.net, ever. Names and password
+  attempts stay on this server.
+
+It takes effect within 15 seconds without a restart. It is set on the main
+node; standby nodes follow within a minute. The setting is the row
+`upstream_login` in `platform_config`, which the loginserver reads itself.
+
+Turn it off when login.eqemulator.net is gone for good, or when nothing should
+be sent there any more.
+
+## Before turning it off
+
+Players who have logged in here before keep getting in with the password this
+server has saved. The ones to look after are those whose saved password is out
+of date, and anyone new:
+
+1. Have the Microsoft, Yahoo, Google and Discord sign-in keys in `.env` on
+   every node, so people can reach their account page.
+2. Tell players to sign in on the site, link the game login they already use
+   (it asks for the name and current password), and set a password there.
+   From then on that login no longer depends on login.eqemulator.net at all.
+3. Decide who can make a new game login: invite codes, or everyone who signs
+   in (Loginserver tab, **Game login sign-up**).
+
+A player who cannot remember the password saved here, and never linked the
+login, cannot prove it is theirs once the switch is off. An admin can reset
+that login's password from the Loginserver tab after checking who is asking.
+
+## What does not change
+
+- A game login keeps its name, its source (`eqemu`, `eqdev` or `local`) and
+  its account id for good. Worlds know a player by source and id, so nothing
+  is ever converted and no characters move.
+- Worlds need no change and no restart.
+- `LSPX=1` stays set in the compose files. Without it a plain name would stop
+  meaning the saved `eqemu` login.

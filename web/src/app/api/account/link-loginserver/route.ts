@@ -7,7 +7,14 @@ import { eq } from "drizzle-orm";
 import { verifyScryptHash, createScryptHash } from "@/lib/scrypt-verify";
 import { validateCredentials, validateExternalCredentials } from "@/lib/loginserver-api";
 import { rateLimit } from "@/lib/rate-limit";
+import { UPSTREAM_SOURCE } from "@/lib/game-login";
+import { isPrimaryNode } from "@/lib/game-login-store";
 
+/**
+ * Links a game login the player already uses to their website account. The
+ * player proves it is theirs with its name and password, and exactly the
+ * login whose password was checked is the one that gets linked.
+ */
 export async function POST(request: NextRequest) {
   try {
     const session = await getSession();
@@ -24,9 +31,20 @@ export async function POST(request: NextRequest) {
       );
     }
 
-    const { username, password } = await request.json();
+    // Links travel from the main node to the others, never back. One made
+    // anywhere else would exist on that node alone.
+    if (!(await isPrimaryNode())) {
+      return NextResponse.json(
+        { error: "Game logins are linked on the main site. Sign in at eqemulator.dev to link this one." },
+        { status: 403 }
+      );
+    }
 
-    if (!username || !password) {
+    const body = await request.json().catch(() => null) as { username?: unknown; password?: unknown } | null;
+    const username = typeof body?.username === "string" ? body.username.trim() : "";
+    const password = typeof body?.password === "string" ? body.password : "";
+
+    if (!username || !password || username.length > 50 || password.length > 128) {
       return NextResponse.json(
         { error: "Enter the game login's username and password" },
         { status: 400 }
@@ -34,46 +52,53 @@ export async function POST(request: NextRequest) {
     }
 
     // Find the loginserver account locally first
-    let lsAccounts = await db
+    const lsAccounts = await db
       .select()
       .from(loginAccounts)
       .where(eq(loginAccounts.accountName, username));
 
-    let matched = null;
+    let matched: (typeof lsAccounts)[number] | null = null;
 
-    if (lsAccounts.length > 0) {
-      // Verify password against stored hash
-      for (const acct of lsAccounts) {
-        if (await verifyScryptHash(password, acct.accountPassword)) {
-          matched = acct;
-          break;
-        }
+    // Verify password against stored hash
+    for (const acct of lsAccounts) {
+      if (await verifyScryptHash(password, acct.accountPassword)) {
+        matched = acct;
+        break;
       }
     }
 
     // If not found locally, try the loginserver API (checks source_loginserver='local')
     if (!matched) {
       const localResult = await validateCredentials(username, password);
-      if (localResult.ok && localResult.data?.data?.account_id) {
-        lsAccounts = await db
-          .select()
-          .from(loginAccounts)
-          .where(eq(loginAccounts.accountName, username));
-
-        // The API checked the "local" account of this name, so that is the
-        // one to link, not another source's login with the same name.
-        matched = lsAccounts.find((a) => a.sourceLoginserver === "local") ?? null;
+      const localId = Number(localResult.data?.data?.account_id);
+      if (localResult.ok && Number.isInteger(localId) && localId > 0) {
+        // The API checked one "local" account and says which: that one is
+        // linked, not another login that shares its name.
+        const rows = await db.select().from(loginAccounts).where(eq(loginAccounts.id, localId)).limit(1);
+        if (
+          rows.length > 0 &&
+          rows[0].sourceLoginserver === "local" &&
+          rows[0].accountName.toLowerCase() === username.toLowerCase()
+        ) {
+          matched = rows[0];
+        }
       }
     }
 
     // If still not found, try external/LSPX upstream (login.eqemulator.net)
     // This simulates what the EQ client does — authenticates via the upstream
-    // loginserver over TCP. If valid, we cache the account locally.
-    if (!matched) {
+    // loginserver. If valid, we cache the account locally.
+    //
+    // Not for a login whose password was set on this site: that password is
+    // the only one it has here, and the one the upstream still accepts proves
+    // nothing about who holds the login now.
+    const managedUpstream = lsAccounts.some(
+      (a) => a.sourceLoginserver === UPSTREAM_SOURCE && a.passwordManaged === 1
+    );
+    if (!matched && !managedUpstream) {
       const extResult = await validateExternalCredentials(username, password);
-      if (extResult.ok && extResult.data?.data?.account_id) {
-        const upstreamId = extResult.data.data.account_id;
-
+      const upstreamId = Number(extResult.data?.data?.account_id);
+      if (extResult.ok && Number.isInteger(upstreamId) && upstreamId > 0) {
         // Cache the account locally with a scrypt hash of the password
         const hash = await createScryptHash(password);
         try {
@@ -82,7 +107,7 @@ export async function POST(request: NextRequest) {
             accountName: username,
             accountPassword: hash,
             accountEmail: "",
-            sourceLoginserver: "eqemu",
+            sourceLoginserver: UPSTREAM_SOURCE,
             lastIpAddress: "",
             lastLoginDate: new Date(),
             createdAt: new Date(),
@@ -101,11 +126,13 @@ export async function POST(request: NextRequest) {
           .limit(1);
 
         // Only the upstream login that was just verified: if the id is held
-        // by a different login here, there is nothing safe to link.
+        // by a different login here, or its password has been set on this
+        // site in the meantime, there is nothing safe to link.
         if (
           cached.length > 0 &&
-          cached[0].sourceLoginserver === "eqemu" &&
-          cached[0].accountName.toLowerCase() === String(username).toLowerCase()
+          cached[0].sourceLoginserver === UPSTREAM_SOURCE &&
+          cached[0].accountName.toLowerCase() === username.toLowerCase() &&
+          cached[0].passwordManaged !== 1
         ) {
           matched = cached[0];
         }
@@ -138,12 +165,24 @@ export async function POST(request: NextRequest) {
       );
     }
 
-    // Create the link (do NOT change source_loginserver — world servers use it as part of player identity)
-    await db.insert(accountLoginLinks).values({
-      platformAccountId: session.accountId,
-      loginAccountId: matched.id,
-      linkedAt: new Date(),
-    });
+    // Create the link (do NOT change source_loginserver — world servers use it as part of player identity).
+    // The password was checked just now, which is recorded with the link.
+    try {
+      await db.insert(accountLoginLinks).values({
+        platformAccountId: session.accountId,
+        loginAccountId: matched.id,
+        linkedAt: new Date(),
+        provenAt: new Date(),
+      });
+    } catch (insertErr: unknown) {
+      // Two requests for the same login at once: the unique key on the login lets one through.
+      const msg = insertErr instanceof Error ? insertErr.message : "";
+      if (!msg.includes("Duplicate")) throw insertErr;
+      return NextResponse.json(
+        { error: "This game login is already linked to an EQEmulator.dev account" },
+        { status: 400 }
+      );
+    }
 
     return NextResponse.json({
       success: true,

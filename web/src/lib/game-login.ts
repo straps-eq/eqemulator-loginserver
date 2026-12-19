@@ -32,9 +32,9 @@ export const MAX_LOGIN_LIMIT = 500;
 
 /**
  * Name and password lengths every supported client can type. The old login
- * screens stop at 15 characters, and the name still has to fit after the
- * "eqdev:" prefix that is needed while a loginserver without plain-name
- * lookup is running.
+ * screens stop at 15 characters. While players have to type "eqdev:Name"
+ * (a loginserver without plain-name lookup), the prefix counts against that
+ * limit: see nameMaxFor.
  */
 export const NAME_MIN = 4;
 export const NAME_MAX = 15;
@@ -42,15 +42,18 @@ export const PASSWORD_MIN = 8;
 export const PASSWORD_MAX = 15;
 export const GENERATED_PASSWORD_LENGTH = 12;
 
-/**
- * Changing the password of a login that came from the upstream loginserver
- * only holds once the loginserver honours login_accounts.password_managed.
- * Until then a login with the old upstream password would put the old hash
- * back, so the site does not offer it.
- */
-export const UPSTREAM_PASSWORD_CHANGE = false;
-
 export type SignupMode = "invite" | "open";
+
+/**
+ * Whether the loginserver may ask login.eqemulator.net about a name or
+ * password it does not know. The loginserver reads this setting itself, and
+ * anything but "off" means on, so a missing value changes nothing.
+ */
+export type UpstreamLogin = "on" | "off";
+
+export function parseUpstreamLogin(value: unknown): UpstreamLogin {
+  return value === "off" ? "off" : "on";
+}
 
 export function parseSignupMode(value: string | null | undefined): SignupMode {
   return value === "open" ? "open" : "invite";
@@ -63,10 +66,19 @@ export function parseLoginLimit(value: string | null | undefined): number {
 }
 
 /** Returns an error message, or null when the name is acceptable. */
-export function gameLoginNameError(name: unknown): string | null {
+/**
+ * Longest name a new login may have. With the prefix required, what the
+ * player types is "eqdev:Name", and that whole text has to fit the client.
+ */
+export function nameMaxFor(prefixRequired: boolean): number {
+  return prefixRequired ? NAME_MAX - (OWN_SOURCE.length + 1) : NAME_MAX;
+}
+
+export function gameLoginNameError(name: unknown, prefixRequired = false): string | null {
+  const max = nameMaxFor(prefixRequired);
   if (typeof name !== "string" || name.length === 0) return "Choose a name for your game login";
-  if (name.length < NAME_MIN || name.length > NAME_MAX) {
-    return `The name must be ${NAME_MIN} to ${NAME_MAX} characters`;
+  if (name.length < NAME_MIN || name.length > max) {
+    return `The name must be ${NAME_MIN} to ${max} characters`;
   }
   // Letters and digits only: the loginserver splits a typed name on ":" and
   // the client sends it as plain ASCII.
@@ -169,12 +181,6 @@ export function createBlock(input: CreateAccessInput): CreateBlock | null {
   if (input.signupMode !== "open" && !input.isAdmin && !input.hasInviteAccess) return "invite_required";
   if (input.loginCount >= input.limit) return "limit_reached";
   return null;
-}
-
-/** Whether a password set on this site holds for a login of this source. */
-export function canSetPassword(source: string | null | undefined): boolean {
-  if (source === UPSTREAM_SOURCE) return UPSTREAM_PASSWORD_CHANGE;
-  return true;
 }
 
 /** The next free id in our range, given the highest id already in it. */

@@ -8,8 +8,10 @@ import {
   SETTING_SIGNUP,
   auditGameLogin,
   getGameLoginSettings,
+  getUpstreamLogin,
   isPrimaryNode,
   saveGameLoginSetting,
+  setUpstreamLogin,
 } from "@/lib/game-login-store";
 
 export const dynamic = "force-dynamic";
@@ -20,7 +22,11 @@ export async function GET() {
     const auth = await requireRole("admin");
     if (!auth) return NextResponse.json({ error: "Forbidden" }, { status: 403 });
 
-    const [settings, primary] = await Promise.all([getGameLoginSettings(), isPrimaryNode()]);
+    const [settings, primary, upstreamLogin] = await Promise.all([
+      getGameLoginSettings(),
+      isPrimaryNode(),
+      getUpstreamLogin(),
+    ]);
     const [invites] = await pool.execute(
       `SELECT i.id, i.code, i.note, i.max_uses, i.used_count, i.expires_at, i.revoked_at, i.created_at,
               pa.username AS created_by
@@ -36,6 +42,7 @@ export async function GET() {
 
     return NextResponse.json({
       settings,
+      upstreamLogin,
       isPrimaryNode: primary,
       maxLimit: MAX_LOGIN_LIMIT,
       accountsWithAccess: Number(counts[0]?.access_count ?? 0),
@@ -64,7 +71,8 @@ export async function POST(request: NextRequest) {
     if (!auth) return NextResponse.json({ error: "Forbidden" }, { status: 403 });
     const adminId = auth.session.accountId!;
 
-    // Game logins are created on one node only, so its settings are the ones that count.
+    // Game logins are created on one node only, and the other nodes take the
+    // upstream switch from it, so its settings are the ones that count.
     if (!(await isPrimaryNode())) {
       return NextResponse.json({ error: "Change these settings on the main node" }, { status: 400 });
     }
@@ -90,6 +98,24 @@ export async function POST(request: NextRequest) {
         return NextResponse.json({ success: true, message: "Settings saved" });
       }
 
+      case "set_upstream_login": {
+        const value = body?.value;
+        if (value !== "on" && value !== "off") {
+          return NextResponse.json({ error: "The switch is on or off" }, { status: 400 });
+        }
+        // The loginserver reads the setting itself; other nodes get it with
+        // the next heartbeat from this one.
+        if (await setUpstreamLogin(value)) {
+          await auditGameLogin("upstream_login_changed", { value, by: adminId });
+        }
+        return NextResponse.json({
+          success: true,
+          message: value === "off"
+            ? "Off. The login server stops asking login.eqemulator.net within 15 seconds."
+            : "On. The login server asks login.eqemulator.net again within 15 seconds.",
+        });
+      }
+
       case "create_invite": {
         const note = typeof body?.note === "string" ? body.note.trim().slice(0, 255) : "";
         const maxUses = Number(body?.maxUses ?? 1);
@@ -104,12 +130,14 @@ export async function POST(request: NextRequest) {
         for (let attempt = 0; attempt < 2; attempt++) {
           const code = generateInviteCode();
           try {
-            await pool.execute(
+            const [created] = await pool.execute(
               `INSERT INTO game_login_invites (code, note, max_uses, expires_at, created_by, created_at)
                VALUES (?, ?, ?, IF(? > 0, DATE_ADD(NOW(), INTERVAL ? DAY), NULL), ?, NOW())`,
               [code, note, maxUses, expiresInDays, expiresInDays, adminId]
-            );
-            await auditGameLogin("game_login_invite_created", { code, maxUses, expiresInDays, by: adminId });
+            ) as unknown as [{ insertId: number }];
+            // The log names the invite by id. Moderators can read the log,
+            // and the code itself is for admins only.
+            await auditGameLogin("game_login_invite_created", { inviteId: created.insertId, maxUses, expiresInDays, by: adminId });
             return NextResponse.json({ success: true, code, message: `Invite code ${code} created` });
           } catch (err) {
             if ((err as { code?: string }).code !== "ER_DUP_ENTRY" || attempt === 1) throw err;

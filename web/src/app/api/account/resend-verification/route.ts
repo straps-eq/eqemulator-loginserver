@@ -44,6 +44,13 @@ export async function POST(request: NextRequest) {
       return NextResponse.json({ success: true, alreadyVerified: true });
     }
 
+    // Accounts without a password ask for their link while logged in, from
+    // the account page (api/account/confirm-email). Nobody else can have one
+    // sent to the address on such an account.
+    if (account.passwordHash === null) {
+      return NextResponse.json({ success: true });
+    }
+
     // Generate new token and expiry
     const token = crypto.randomBytes(32).toString("hex");
     const expiresAt = new Date(Date.now() + 24 * 60 * 60 * 1000); // 24 hours

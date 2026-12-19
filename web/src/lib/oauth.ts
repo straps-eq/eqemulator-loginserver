@@ -61,11 +61,24 @@ export function oidcClient(provider: OidcProviderName) {
 
 const STATE_COOKIE = "oauth_state";
 const VERIFIER_COOKIE = "oauth_code_verifier";
+const INTENT_COOKIE = "oauth_intent";
 const COOKIE_MAX_AGE = 600; // 10 minutes
 
-export async function storeOAuthState(state: string, codeVerifier?: string) {
+/**
+ * Remembers one sign-in attempt for the trip to the provider and back: the
+ * state, the PKCE verifier, and what was asked for (see intentFor in
+ * sign-in-rules.ts).
+ */
+export async function storeOAuthState(state: string, codeVerifier: string | undefined, intent: string) {
   const cookieStore = await cookies();
   cookieStore.set(STATE_COOKIE, state, {
+    httpOnly: true,
+    secure: true,
+    sameSite: "lax",
+    maxAge: COOKIE_MAX_AGE,
+    path: "/",
+  });
+  cookieStore.set(INTENT_COOKIE, intent, {
     httpOnly: true,
     secure: true,
     sameSite: "lax",
@@ -80,22 +93,28 @@ export async function storeOAuthState(state: string, codeVerifier?: string) {
       maxAge: COOKIE_MAX_AGE,
       path: "/",
     });
+  } else {
+    // A verifier left by an earlier attempt must not outlive it.
+    cookieStore.set(VERIFIER_COOKIE, "", { maxAge: 0, path: "/" });
   }
 }
 
 export async function consumeOAuthState(): Promise<{
   state: string | null;
   codeVerifier: string | null;
+  intent: string | null;
 }> {
   const cookieStore = await cookies();
   const state = cookieStore.get(STATE_COOKIE)?.value || null;
   const codeVerifier = cookieStore.get(VERIFIER_COOKIE)?.value || null;
+  const intent = cookieStore.get(INTENT_COOKIE)?.value || null;
 
   // Clear cookies
   cookieStore.set(STATE_COOKIE, "", { maxAge: 0, path: "/" });
   cookieStore.set(VERIFIER_COOKIE, "", { maxAge: 0, path: "/" });
+  cookieStore.set(INTENT_COOKIE, "", { maxAge: 0, path: "/" });
 
-  return { state, codeVerifier };
+  return { state, codeVerifier, intent };
 }
 
 export function generateState(): string {
@@ -111,6 +130,8 @@ export interface OAuthProfile {
   emailVerified: boolean;
   name: string;
   avatar?: string;
+  /** Google only: the organization's domain when this is a Google Workspace account. */
+  hostedDomain?: string;
 }
 
 export async function fetchGoogleProfile(accessToken: string): Promise<OAuthProfile> {
@@ -125,6 +146,7 @@ export async function fetchGoogleProfile(accessToken: string): Promise<OAuthProf
     emailVerified: data.verified_email === true || data.email_verified === true,
     name: data.name || data.email.split("@")[0],
     avatar: data.picture,
+    hostedDomain: typeof data.hd === "string" ? data.hd : undefined,
   };
 }
 

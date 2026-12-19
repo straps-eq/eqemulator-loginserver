@@ -6,6 +6,7 @@ import https from "https";
 import crypto from "crypto";
 import { signRequest } from "./crypto";
 import { getSelfNode, getActivePeers, auditLog } from "./node";
+import { passwordSyncRecipients } from "./sync-export";
 import { pool } from "@/lib/db";
 import { compareVersions } from "@/lib/version";
 
@@ -255,20 +256,24 @@ export async function broadcastSyncNotification(
 const STRONG_HASH_PREFIXES = ["$7$", "$argon2id$"];
 
 /**
- * Broadcast a password hash change to all active peers.
- * Called after a local password update on a synced table.
- * Uses the dedicated password_sync endpoint (Ed25519 authenticated).
+ * Sends a game login's new password hash to the nodes that hold password
+ * hashes at all: the official ones (see sync-export.ts). A mesh node never
+ * gets one, here or in sync_data.
+ * Uses the dedicated password_sync endpoint (Ed25519 authenticated), over the
+ * peer's pinned certificate. The login is named by id, name and source, and
+ * the receiver changes it only when all three match.
  * Refuses to broadcast weak hashes (md5, sha) — only scrypt/argon2 allowed.
  */
 export async function broadcastPasswordChange(
-  table: string,
-  rowId: number,
+  login: { id: number; accountName: string; source: string | null },
   passwordHash: string,
   /** The password was set on this site: peers mark the login as managed here too. */
   managed = false
 ): Promise<{ sent: number; errors: string[] }> {
   const self = await getSelfNode();
   if (!self) return { sent: 0, errors: ["Not initialized"] };
+  const table = "login_accounts";
+  const rowId = login.id;
 
   // Refuse to broadcast weak hashes
   if (!STRONG_HASH_PREFIXES.some((p) => passwordHash.startsWith(p))) {
@@ -276,7 +281,7 @@ export async function broadcastPasswordChange(
     return { sent: 0, errors: ["Hash algorithm too weak for federation sync (need scrypt or argon2)"] };
   }
 
-  const peers = await getActivePeers();
+  const peers = passwordSyncRecipients(await getActivePeers());
   let sent = 0;
   const errors: string[] = [];
 
@@ -285,7 +290,17 @@ export async function broadcastPasswordChange(
       const res = await federationPost<{ applied: number }>(
         peer.endpointUrl,
         "/api/federation/password_sync",
-        { updates: [{ table, row_id: rowId, password_hash: passwordHash, ...(managed ? { managed: true } : {}) }] }
+        {
+          updates: [{
+            table,
+            row_id: rowId,
+            account_name: login.accountName,
+            source_loginserver: login.source || "local",
+            password_hash: passwordHash,
+            ...(managed ? { managed: true } : {}),
+          }],
+        },
+        peer.tlsCertHash
       );
       if (res.ok) {
         sent++;

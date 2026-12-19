@@ -64,6 +64,22 @@ export async function PUT(
         await db.delete(platformAdmins).where(eq(platformAdmins.loginAccountId, accountId));
         return NextResponse.json({ success: true });
       }
+      // Admins and moderators get a code by email every time they sign in,
+      // so the address has to be a confirmed one first.
+      const target = await db
+        .select({ emailVerified: platformAccounts.emailVerified })
+        .from(platformAccounts)
+        .where(eq(platformAccounts.id, accountId))
+        .limit(1);
+      if (target.length === 0) {
+        return NextResponse.json({ error: "Account not found" }, { status: 404 });
+      }
+      if (!target[0].emailVerified) {
+        return NextResponse.json(
+          { error: "This account's email address is not confirmed. Confirm it first, so the sign-in codes can reach it." },
+          { status: 400 }
+        );
+      }
       const existing = await db
         .select()
         .from(platformAdmins)

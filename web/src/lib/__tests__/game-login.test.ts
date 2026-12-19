@@ -5,18 +5,18 @@ import {
   DEFAULT_LOGIN_LIMIT,
   MAX_LOGIN_LIMIT,
   OWN_ID_START,
-  UPSTREAM_PASSWORD_CHANGE,
-  canSetPassword,
   createBlock,
   gameLoginNameError,
   gameLoginPasswordError,
   generateGamePassword,
   generateInviteCode,
   inviteError,
+  nameMaxFor,
   nextOwnId,
   normalizeInviteCode,
   parseLoginLimit,
   parseSignupMode,
+  parseUpstreamLogin,
 } from "../game-login";
 
 test("names: 4 to 15 letters and digits, starting with a letter", () => {
@@ -28,6 +28,23 @@ test("names: 4 to 15 letters and digits, starting with a letter", () => {
   }
   assert.notEqual(gameLoginNameError(undefined), null);
   assert.notEqual(gameLoginNameError(12345), null);
+});
+
+test("names are shorter while players still have to type the eqdev: prefix", () => {
+  // "eqdev:" plus the name has to fit where the name alone fits otherwise.
+  assert.equal(nameMaxFor(false), 15);
+  assert.equal(nameMaxFor(true), 9);
+  assert.equal(gameLoginNameError("a23456789", true), null);
+  assert.notEqual(gameLoginNameError("a234567890", true), null);
+  assert.equal(gameLoginNameError("a234567890", false), null);
+  assert.match(String(gameLoginNameError("a234567890", true)), /4 to 9/);
+});
+
+test("the upstream switch is on unless it says off", () => {
+  assert.equal(parseUpstreamLogin("off"), "off");
+  for (const v of ["on", "", "OFF", "0", null, undefined, 0, false, ["off"]]) {
+    assert.equal(parseUpstreamLogin(v), "on");
+  }
 });
 
 test("passwords: 8 to 15 printable characters without spaces, not the name", () => {
@@ -116,11 +133,4 @@ test("ids for our own logins start at the reserved range and count up", () => {
   assert.equal(nextOwnId(2_500_000), OWN_ID_START); // an upstream id is never a base
   assert.equal(nextOwnId(OWN_ID_START), OWN_ID_START + 1);
   assert.equal(nextOwnId(OWN_ID_START + 41), OWN_ID_START + 42);
-});
-
-test("a password is set here for our own and local logins; upstream ones follow the switch", () => {
-  assert.equal(canSetPassword("eqdev"), true);
-  assert.equal(canSetPassword("local"), true);
-  assert.equal(canSetPassword(null), true);
-  assert.equal(canSetPassword("eqemu"), UPSTREAM_PASSWORD_CHANGE);
 });

@@ -41,7 +41,9 @@ export async function POST(request: NextRequest) {
     }
 
     if (!result.alreadyHadAccess) {
-      await auditGameLogin("game_login_invite_used", { platformAccountId: session.accountId, code, ip });
+      // The id, not the code: moderators can read this log, and a code with
+      // seats left would still work.
+      await auditGameLogin("game_login_invite_used", { platformAccountId: session.accountId, inviteId: result.inviteId ?? null, ip });
     }
     return NextResponse.json({ success: true });
   } catch (error) {

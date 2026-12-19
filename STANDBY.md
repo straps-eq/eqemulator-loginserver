@@ -129,6 +129,10 @@ provider. See [docs/game-logins.md](docs/game-logins.md).
 Game logins are created and their passwords changed on the master only. The
 standby receives them with the account sync and takes logins for them.
 
+The switch for checks with login.eqemulator.net (Admin, Loginserver tab) is
+set on the master and reaches the standby with the next heartbeat, so both
+answer logins the same way. See [docs/standalone.md](docs/standalone.md).
+
 ## 4. Pin the release and turn on updates
 
 `setup.sh` starts the `:latest` images. Hand the node to the updater so it runs

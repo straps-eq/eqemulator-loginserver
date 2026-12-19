@@ -25,6 +25,14 @@ export function mayReceiveFullSync(tier: string | null | undefined): boolean {
 }
 
 /**
+ * The peers a password hash may be pushed to: the tiers that also get hashes
+ * in `sync_data`. Used by the password broadcast, so the two never differ.
+ */
+export function passwordSyncRecipients<T extends { nodeTier?: string | null }>(peers: T[]): T[] {
+  return peers.filter((p) => mayReceiveFullSync(p.nodeTier));
+}
+
+/**
  * Returns the collections to export to a node of `tier`. Full-sync tiers get
  * the input unchanged; every other tier gets the public collections and an
  * empty array in place of each other one.

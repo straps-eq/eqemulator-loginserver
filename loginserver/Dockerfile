@@ -165,6 +165,15 @@ COPY patches/population_bands.py /tmp/population_bands.py
 RUN python3 /tmp/population_bands.py /build/source \
  && grep -n 'PopulationBands::' /build/source/loginserver/world_server.cpp /build/source/loginserver/world_server_manager.cpp /build/source/loginserver/client.cpp /build/source/loginserver/main.cpp
 
+# Patch: game logins made on the website ("eqdev") work with a plain name, a
+# password set on the website is never replaced from login.eqemulator.net, and
+# login.eqemulator.net is asked only while the switch in Admin > Loginserver is
+# on and it is answering. Details in the script.
+COPY patches/own_accounts.py /tmp/own_accounts.py
+RUN python3 /tmp/own_accounts.py /build/source \
+ && test -f /build/source/loginserver/own_accounts.h \
+ && grep -n 'OwnAccounts::\|UpstreamLogin::' /build/source/loginserver/client.cpp /build/source/loginserver/account_management.cpp /build/source/loginserver/world_server.cpp /build/source/loginserver/main.cpp
+
 # Build loginserver only
 RUN mkdir build && cd build \
     && cmake .. \

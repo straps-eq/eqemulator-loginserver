@@ -82,6 +82,7 @@ function oauthErrorMessage(code: string): string {
     case "email_required": return "That account has no email address we can use. Add one with that provider, or sign in another way.";
     case "email_in_use": return "An EQEmulator.dev account already uses that email address. Sign in the way you did before, then connect this one from your account page.";
     case "provider_unavailable": return "That sign-in method isn't available on this server.";
+    case "link_session_changed": return "That sign-in method was not connected, because you were logged out before it finished. Log in, then connect it from your account page.";
     case "account_not_found": return "Account not found — please contact support.";
     default: return "Authentication failed. Please try again.";
   }
