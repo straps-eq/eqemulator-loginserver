@@ -38,6 +38,7 @@ export function ConnectedProviders() {
   const [available, setAvailable] = useState<string[]>([]);
   const [loading, setLoading] = useState(true);
   const [unlinking, setUnlinking] = useState<string | null>(null);
+  const [connecting, setConnecting] = useState<string | null>(null);
   const [error, setError] = useState(linkError ? linkErrorMessage(linkError, linkReason) : "");
 
   async function fetchProviders() {
@@ -75,6 +76,25 @@ export function ConnectedProviders() {
     } finally {
       setUnlinking(null);
     }
+  }
+
+  // Connecting is asked for here and nowhere else: the site answers with the
+  // provider's address only for the account that is signed in on this page.
+  async function handleConnect(provider: string) {
+    setError("");
+    setConnecting(provider);
+    try {
+      const res = await fetch(`/api/auth/${provider}`, { method: "POST" });
+      const data = await res.json().catch(() => ({}));
+      if (res.ok && typeof data.url === "string") {
+        window.location.assign(data.url);
+        return;
+      }
+      setError(data.error || "Could not start connecting. Try again.");
+    } catch {
+      setError("Network error");
+    }
+    setConnecting(null);
   }
 
   if (loading) {
@@ -125,12 +145,13 @@ export function ConnectedProviders() {
                   {unlinking === provider ? "Unlinking..." : "Unlink"}
                 </button>
               ) : (
-                <a
-                  href={`/api/auth/${provider}`}
-                  className="text-xs text-frost-300 hover:text-frost-200 transition-colors"
+                <button
+                  onClick={() => handleConnect(provider)}
+                  disabled={connecting !== null}
+                  className="text-xs text-frost-300 hover:text-frost-200 transition-colors disabled:opacity-50"
                 >
-                  Connect
-                </a>
+                  {connecting === provider ? "Connecting..." : "Connect"}
+                </button>
               )}
             </div>
           </div>

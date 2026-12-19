@@ -6,6 +6,7 @@ import type { PoolConnection } from "mysql2/promise";
 import { pool } from "@/lib/db";
 import { getCurrentAdminRole } from "@/lib/admin-auth";
 import {
+  DISABLED_PASSWORD,
   OWN_ID_START,
   OWN_SOURCE,
   CreateBlock,
@@ -93,10 +94,11 @@ export async function isPrimaryNode(): Promise<boolean> {
   }
 }
 
-export async function hasInviteAccess(platformAccountId: number): Promise<boolean> {
+export async function hasInviteAccess(platformAccountId: number, conn?: PoolConnection): Promise<boolean> {
   const rows = await query(
     `SELECT platform_account_id FROM game_login_access WHERE platform_account_id = ? LIMIT 1`,
-    [platformAccountId]
+    [platformAccountId],
+    conn
   );
   return rows.length > 0;
 }
@@ -161,8 +163,12 @@ const CREATE_LOCK = "eqemu_game_login_create";
  * the highest id still in the table.
  */
 const SETTING_LAST_ID = "game_login_last_id";
-/** MariaDB names the unique key in the error text. This one is (source, name). */
-const NAME_KEY = "source_loginserver_account_name";
+/**
+ * MariaDB names the unique key in the error text. Two keys cover (source,
+ * name): the one from the first schema and the one migration 011 added.
+ * Either can be the one that reports the clash.
+ */
+const NAME_KEYS = ["source_loginserver_account_name", "uq_name_source"];
 
 export type CreateResult =
   | { ok: true; id: number }
@@ -232,7 +238,7 @@ export async function createGameLogin(input: {
       } catch (err) {
         await conn.rollback();
         if (!isDuplicate(err)) throw err;
-        if (err.message.includes(NAME_KEY)) return { ok: false, error: "name_taken" };
+        if (NAME_KEYS.some((k) => err.message.includes(k))) return { ok: false, error: "name_taken" };
         // The id is in use (a row we did not count, or a link left behind
         // for it): never reuse it, try the one above.
         floor = id;
@@ -291,35 +297,47 @@ export async function getOwnedLoginHash(platformAccountId: number, login: OwnedL
   return rows.length > 0 ? rows[0].account_password : null;
 }
 
-/** Records that the owner just proved the login's password. */
-export async function markLoginProven(platformAccountId: number, loginAccountId: number): Promise<void> {
-  await query(
-    `UPDATE account_login_links SET proven_at = NOW() WHERE platform_account_id = ? AND login_account_id = ?`,
-    [platformAccountId, loginAccountId]
-  );
-}
-
 /**
  * A player's own change. One statement: the password is written only while
  * the login is still linked to that website account and still the login that
- * was checked, so a link or an id that moved in between changes nothing.
+ * was checked, so a link or an id that moved in between changes nothing. A
+ * login that has been switched off is never given a password again.
+ *
+ * `provenHash` is for a link whose owner has not proved the login's password
+ * on this site before: the hash their current password was just checked
+ * against. The statement then also requires the login to still hold exactly
+ * that hash, and marks the link as proven in the same step, so the proof
+ * cannot be made for one password and used on another. Without it the link
+ * has to be a proven one already.
  */
 export async function setOwnedGameLoginPassword(
   platformAccountId: number,
   login: OwnedLogin,
-  passwordHash: string
+  passwordHash: string,
+  provenHash: string | null = null
 ): Promise<boolean> {
+  const params: (string | number)[] = [passwordHash, login.id, login.accountName, platformAccountId, DISABLED_PASSWORD];
+  let proof = " AND l.proven_at IS NOT NULL";
+  if (provenHash !== null) {
+    proof = " AND l.proven_at IS NULL AND la.account_password = ?";
+    params.push(provenHash);
+  }
   const [result] = await pool.execute(
     `UPDATE login_accounts la
        JOIN account_login_links l ON l.login_account_id = la.id
-        SET la.account_password = ?, la.password_managed = 1, la.updated_at = NOW()
-      WHERE la.id = ? AND la.account_name = ? AND l.platform_account_id = ?`,
-    [passwordHash, login.id, login.accountName, platformAccountId]
+        SET la.account_password = ?, la.password_managed = 1, la.updated_at = NOW(),
+            l.proven_at = COALESCE(l.proven_at, NOW())
+      WHERE la.id = ? AND la.account_name = ? AND l.platform_account_id = ?
+        AND la.account_password <> ?${proof}`,
+    params
   ) as unknown as [{ affectedRows: number }];
   return result.affectedRows > 0;
 }
 
-/** An admin's reset: the login is named by id and name, and both must match. */
+/**
+ * An admin's reset: the login is named by id and name, and both must match.
+ * Not for a login that has been switched off: that one stays off.
+ */
 export async function setGameLoginPassword(
   loginAccountId: number,
   accountName: string,
@@ -327,14 +345,40 @@ export async function setGameLoginPassword(
 ): Promise<boolean> {
   const [result] = await pool.execute(
     `UPDATE login_accounts SET account_password = ?, password_managed = 1, updated_at = NOW()
-      WHERE id = ? AND account_name = ?`,
-    [passwordHash, loginAccountId, accountName]
+      WHERE id = ? AND account_name = ? AND account_password <> ?`,
+    [passwordHash, loginAccountId, accountName, DISABLED_PASSWORD]
   ) as unknown as [{ affectedRows: number }];
   return result.affectedRows > 0;
 }
 
-/** What a disabled login has in place of a password hash. Nothing verifies against it. */
-export const DISABLED_PASSWORD = "*disabled*";
+/**
+ * Links a game login to a website account, as proven. `verifiedHash` is the
+ * stored hash as it was when the player's password was checked: the link is
+ * made only while the login still holds it, so a password that changed in
+ * between (set on the site by someone else, or the login switched off)
+ * links nothing. Returns "linked", "changed" or "taken".
+ */
+export async function linkProvenLogin(
+  platformAccountId: number,
+  login: { id: number; accountName: string },
+  verifiedHash: string
+): Promise<"linked" | "changed" | "taken"> {
+  try {
+    const [result] = await pool.execute(
+      `INSERT INTO account_login_links (platform_account_id, login_account_id, linked_at, proven_at)
+       SELECT ?, la.id, NOW(), NOW() FROM login_accounts la
+        WHERE la.id = ? AND la.account_name = ? AND la.account_password = ? AND la.account_password <> ?`,
+      [platformAccountId, login.id, login.accountName, verifiedHash, DISABLED_PASSWORD]
+    ) as unknown as [{ affectedRows: number }];
+    return result.affectedRows > 0 ? "linked" : "changed";
+  } catch (err) {
+    // Two requests for the same login at once: the unique key on the login lets one through.
+    if (isDuplicate(err)) return "taken";
+    throw err;
+  }
+}
+
+export { DISABLED_PASSWORD };
 
 /**
  * Takes a login made here out of use for good. The row stays: its id and
@@ -400,7 +444,10 @@ export async function redeemInvite(platformAccountId: number, code: string): Pro
       await conn.rollback();
       // Two requests from the same account at once: the other one took the
       // last seat while this one waited for the row. That is still a yes.
-      if (await hasInviteAccess(platformAccountId)) {
+      // Asked on the connection this request already holds: taking a second
+      // one from the pool here let a handful of requests at once use up the
+      // pool, each waiting for a connection the others held.
+      if (await hasInviteAccess(platformAccountId, conn)) {
         return { ok: true, alreadyHadAccess: true };
       }
       return { ok: false, error: problem };
@@ -416,8 +463,14 @@ export async function redeemInvite(platformAccountId: number, code: string): Pro
     try { await conn.rollback(); } catch {}
     // Two requests from the same account at once: the other one got there
     // first. Its seat was not taken twice (this one rolled back).
-    if (isDuplicate(err) && (await hasInviteAccess(platformAccountId))) {
-      return { ok: true, alreadyHadAccess: true };
+    if (isDuplicate(err)) {
+      let granted = false;
+      try {
+        granted = await hasInviteAccess(platformAccountId, conn);
+      } catch {
+        // the connection is no use any more; the original error says why
+      }
+      if (granted) return { ok: true, alreadyHadAccess: true };
     }
     throw err;
   } finally {

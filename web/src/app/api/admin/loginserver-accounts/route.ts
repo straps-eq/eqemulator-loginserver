@@ -10,9 +10,10 @@ import {
 import { eq, sql } from "drizzle-orm";
 import { getCurrentAdminRole } from "@/lib/admin-auth";
 import { createScryptHash } from "@/lib/scrypt-verify";
-import { OWN_SOURCE, gameLoginPasswordError } from "@/lib/game-login";
+import { OWN_SOURCE, gameLoginPasswordError, isOwnSource } from "@/lib/game-login";
 import { DISABLED_PASSWORD, auditGameLogin, disableOwnGameLogin, isPrimaryNode, setGameLoginPassword } from "@/lib/game-login-store";
 import { broadcastPasswordChange } from "@/lib/federation/client";
+import { getSitePasswordReadiness } from "@/lib/managed-passwords";
 
 async function requireAdmin() {
   const session = await getSession();
@@ -149,11 +150,27 @@ export async function POST(req: NextRequest) {
         if (passwordError) {
           return NextResponse.json({ error: passwordError }, { status: 400 });
         }
+        // A login that came from login.eqemulator.net keeps a password set
+        // here only on login servers that know the rule. Until every one of
+        // them does, an older one would put the upstream password back.
+        if (!isOwnSource(account.sourceLoginserver)) {
+          const readiness = await getSitePasswordReadiness();
+          if (!readiness.ready) {
+            return NextResponse.json(
+              {
+                error: `Not yet: ${readiness.waitingOn.join(", ")} still ${readiness.waitingOn.length === 1 ? "runs" : "run"} a login server that would undo this password. Update ${readiness.waitingOn.length === 1 ? "it" : "them"} first.`,
+                code: "login_servers_not_ready",
+              },
+              { status: 409 }
+            );
+          }
+        }
         // Written straight to the login's row, whatever its source. (The
         // loginserver's own update call only finds "local" accounts.)
         const hash = await createScryptHash(newPassword);
         if (!(await setGameLoginPassword(account.id, account.accountName, hash))) {
-          return NextResponse.json({ error: "Account not found" }, { status: 404 });
+          // Gone, or switched off: a disabled login is never given a password again.
+          return NextResponse.json({ error: "Account not found or disabled" }, { status: 404 });
         }
         await auditGameLogin("game_login_password_reset_by_admin", {
           loginAccountId: account.id,
@@ -196,7 +213,7 @@ export async function POST(req: NextRequest) {
         // A login made here is disabled, never deleted: its row keeps the id
         // and the name out of use, so nobody else can be given them and find
         // the old player's characters on a world.
-        if (account.sourceLoginserver === OWN_SOURCE) {
+        if (isOwnSource(account.sourceLoginserver)) {
           if (!(await disableOwnGameLogin(account.id, account.accountName))) {
             return NextResponse.json({ error: "Account not found" }, { status: 404 });
           }

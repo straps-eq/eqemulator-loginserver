@@ -269,21 +269,27 @@ export async function broadcastPasswordChange(
   passwordHash: string,
   /** The password was set on this site: peers mark the login as managed here too. */
   managed = false
-): Promise<{ sent: number; errors: string[] }> {
+): Promise<{ sent: number; errors: string[]; notApplied: string[] }> {
   const self = await getSelfNode();
-  if (!self) return { sent: 0, errors: ["Not initialized"] };
+  if (!self) return { sent: 0, errors: ["Not initialized"], notApplied: [] };
   const table = "login_accounts";
   const rowId = login.id;
 
   // Refuse to broadcast weak hashes
   if (!STRONG_HASH_PREFIXES.some((p) => passwordHash.startsWith(p))) {
     await auditLog(self.id, "password_sync_blocked_weak_hash", { table, rowId });
-    return { sent: 0, errors: ["Hash algorithm too weak for federation sync (need scrypt or argon2)"] };
+    return { sent: 0, errors: ["Hash algorithm too weak for federation sync (need scrypt or argon2)"], notApplied: [] };
   }
+  // Passwords are set on the master only; no other node pushes them.
+  if (!self.isMaster) return { sent: 0, errors: [], notApplied: [] };
 
   const peers = passwordSyncRecipients(await getActivePeers());
   let sent = 0;
   const errors: string[] = [];
+  // Peers that answered but changed nothing: they do not have the login yet
+  // (it arrives with their next sync, password included) or are too old to
+  // understand the push.
+  const notApplied: string[] = [];
 
   for (const peer of peers) {
     try {
@@ -304,6 +310,7 @@ export async function broadcastPasswordChange(
       );
       if (res.ok) {
         sent++;
+        if (!(Number(res.data?.applied) > 0)) notApplied.push(peer.name);
       } else {
         errors.push(`${peer.name}: ${res.error}`);
       }
@@ -312,6 +319,6 @@ export async function broadcastPasswordChange(
     }
   }
 
-  await auditLog(self.id, "password_sync_broadcast", { table, rowId, peersSent: sent, errors });
-  return { sent, errors };
+  await auditLog(self.id, "password_sync_broadcast", { table, rowId, peersSent: sent, notApplied, errors });
+  return { sent, errors, notApplied };
 }

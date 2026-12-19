@@ -3,15 +3,15 @@ import { getClientIp } from "@/lib/client-ip";
 import { getSession } from "@/lib/session";
 import { rateLimit } from "@/lib/rate-limit";
 import { createScryptHash, verifyScryptHash } from "@/lib/scrypt-verify";
-import { gameLoginPasswordError, generateGamePassword } from "@/lib/game-login";
+import { gameLoginPasswordError, generateGamePassword, isOwnSource } from "@/lib/game-login";
 import {
   auditGameLogin,
   getOwnedLogin,
   getOwnedLoginHash,
   isPrimaryNode,
-  markLoginProven,
   setOwnedGameLoginPassword,
 } from "@/lib/game-login-store";
+import { getSitePasswordReadiness } from "@/lib/managed-passwords";
 import { broadcastPasswordChange } from "@/lib/federation/client";
 
 /**
@@ -22,8 +22,9 @@ import { broadcastPasswordChange } from "@/lib/federation/client";
  *
  * One exception. A link made before the site recorded how it was proved
  * (account_login_links.proven_at is NULL) came from looser rules, so the
- * login's current password is asked for once. After that the link is as good
- * as any other.
+ * login's current password is asked for once. The check and the change are
+ * one step: the new password is written only while the login still holds the
+ * password that was just checked. After that the link is as good as any other.
  */
 export async function POST(
   request: NextRequest,
@@ -66,6 +67,34 @@ export async function POST(
 
     const body = await request.json().catch(() => null) as { password?: unknown; currentPassword?: unknown } | null;
 
+    // The new password is looked at first. Nothing about the login changes,
+    // not even the record that its owner proved it, on a request whose new
+    // password would be refused anyway.
+    const generated = body?.password === undefined || body?.password === null || body?.password === "";
+    const password = generated ? generateGamePassword() : body!.password;
+    const passwordError = gameLoginPasswordError(password, login.accountName);
+    if (passwordError) return NextResponse.json({ error: passwordError }, { status: 400 });
+
+    // A login that came from login.eqemulator.net gets a password of its own
+    // here only when every login server will keep it (lib/managed-passwords.ts).
+    if (!isOwnSource(login.sourceLoginserver)) {
+      const readiness = await getSitePasswordReadiness();
+      if (!readiness.ready) {
+        console.warn(`[game-login] password for login ${login.id} not set, waiting on: ${readiness.waitingOn.join(", ")}`);
+        return NextResponse.json(
+          {
+            error: "A password can't be set for this login just yet: the login servers are being updated. Try again in a little while.",
+            code: "login_servers_not_ready",
+          },
+          { status: 409 }
+        );
+      }
+    }
+
+    // The hash the current password is checked against, when the link has
+    // not been proved on this site before. The change below is made only if
+    // the login still holds exactly this hash.
+    let provenHash: string | null = null;
     if (!login.proven) {
       const current = body?.currentPassword;
       if (typeof current !== "string" || current.length === 0) {
@@ -75,15 +104,19 @@ export async function POST(
         );
       }
       const stored = await getOwnedLoginHash(session.accountId, login);
-      if (stored && !stored.startsWith("$7$")) {
-        // An old-style hash the site cannot check. The login server replaces
-        // it with a current one the next time the login is used in the game.
+      if (stored === null) {
+        return NextResponse.json({ error: "Game login not found" }, { status: 404 });
+      }
+      if (!stored.startsWith("$7$")) {
+        // An old-style hash, or none at all, which the site cannot check.
+        // The login server stores a current one the next time the login is
+        // used in the game.
         return NextResponse.json(
           { error: "Log in to the game once with this login, then try again.", needsCurrentPassword: true },
           { status: 400 }
         );
       }
-      if (!stored || !(await verifyScryptHash(current, stored))) {
+      if (!(await verifyScryptHash(current, stored))) {
         await auditGameLogin("game_login_proof_failed", {
           loginAccountId: login.id,
           platformAccountId: session.accountId,
@@ -94,17 +127,17 @@ export async function POST(
           { status: 403 }
         );
       }
-      await markLoginProven(session.accountId, login.id);
+      provenHash = stored;
     }
 
-    const generated = body?.password === undefined || body?.password === null || body?.password === "";
-    const password = generated ? generateGamePassword() : body!.password;
-    const passwordError = gameLoginPasswordError(password, login.accountName);
-    if (passwordError) return NextResponse.json({ error: passwordError }, { status: 400 });
-
     const hash = await createScryptHash(password as string);
-    if (!(await setOwnedGameLoginPassword(session.accountId, login, hash))) {
-      return NextResponse.json({ error: "Game login not found" }, { status: 404 });
+    if (!(await setOwnedGameLoginPassword(session.accountId, login, hash, provenHash))) {
+      // The login was unlinked, switched off or given another password
+      // while this request was under way.
+      return NextResponse.json(
+        { error: "This game login changed while its password was being set. Reload the page and try again." },
+        { status: 409 }
+      );
     }
 
     await auditGameLogin("game_login_password_set", {

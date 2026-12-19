@@ -7,8 +7,8 @@ import { eq } from "drizzle-orm";
 import { verifyScryptHash, createScryptHash } from "@/lib/scrypt-verify";
 import { validateCredentials, validateExternalCredentials } from "@/lib/loginserver-api";
 import { rateLimit } from "@/lib/rate-limit";
-import { UPSTREAM_SOURCE } from "@/lib/game-login";
-import { isPrimaryNode } from "@/lib/game-login-store";
+import { DISABLED_PASSWORD, UPSTREAM_SOURCE, mayAskUpstream } from "@/lib/game-login";
+import { isPrimaryNode, linkProvenLogin } from "@/lib/game-login-store";
 
 /**
  * Links a game login the player already uses to their website account. The
@@ -91,11 +91,13 @@ export async function POST(request: NextRequest) {
     //
     // Not for a login whose password was set on this site: that password is
     // the only one it has here, and the one the upstream still accepts proves
-    // nothing about who holds the login now.
-    const managedUpstream = lsAccounts.some(
-      (a) => a.sourceLoginserver === UPSTREAM_SOURCE && a.passwordManaged === 1
+    // nothing about who holds the login now. And not for a name that is only
+    // one of our own logins: a mistyped password for it is not sent anywhere.
+    // (The login server applies the first rule again itself.)
+    const askUpstream = mayAskUpstream(
+      lsAccounts.map((a) => ({ source: a.sourceLoginserver, managed: a.passwordManaged === 1 }))
     );
-    if (!matched && !managedUpstream) {
+    if (!matched && askUpstream) {
       const extResult = await validateExternalCredentials(username, password);
       const upstreamId = Number(extResult.data?.data?.account_id);
       if (extResult.ok && Number.isInteger(upstreamId) && upstreamId > 0) {
@@ -139,7 +141,7 @@ export async function POST(request: NextRequest) {
       }
     }
 
-    if (!matched) {
+    if (!matched || matched.accountPassword === DISABLED_PASSWORD) {
       return NextResponse.json(
         { error: "Invalid username or password" },
         { status: 401 }
@@ -166,21 +168,24 @@ export async function POST(request: NextRequest) {
     }
 
     // Create the link (do NOT change source_loginserver — world servers use it as part of player identity).
-    // The password was checked just now, which is recorded with the link.
-    try {
-      await db.insert(accountLoginLinks).values({
-        platformAccountId: session.accountId,
-        loginAccountId: matched.id,
-        linkedAt: new Date(),
-        provenAt: new Date(),
-      });
-    } catch (insertErr: unknown) {
-      // Two requests for the same login at once: the unique key on the login lets one through.
-      const msg = insertErr instanceof Error ? insertErr.message : "";
-      if (!msg.includes("Duplicate")) throw insertErr;
+    // The password was checked just now, which is recorded with the link, and
+    // the link is made only while the login still holds the password that
+    // was checked.
+    const linked = await linkProvenLogin(
+      session.accountId,
+      { id: matched.id, accountName: matched.accountName },
+      matched.accountPassword
+    );
+    if (linked === "taken") {
       return NextResponse.json(
         { error: "This game login is already linked to an EQEmulator.dev account" },
         { status: 400 }
+      );
+    }
+    if (linked === "changed") {
+      return NextResponse.json(
+        { error: "This game login changed while it was being linked. Try again." },
+        { status: 409 }
       );
     }
 

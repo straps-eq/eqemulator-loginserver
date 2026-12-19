@@ -10,6 +10,7 @@ import { eq, and } from "drizzle-orm";
 import { createScryptHash } from "@/lib/scrypt-verify";
 import { appendChangelog } from "@/lib/federation/changelog";
 import { encryptString } from "@/lib/federation/crypto";
+import { profileRowForAdmin } from "@/lib/server-profile-store";
 
 // Verify the caller owns this admin account
 async function verifyOwnership(adminId: number, platformAccountId: number) {
@@ -86,53 +87,29 @@ export async function PUT(
     if (body.action === "update_profile") {
       const { description, websiteUrl, discordUrl, expansionEra } = body;
 
-      // Check if profile exists for this admin
-      const existing = await db
-        .select()
-        .from(serverProfiles)
-        .where(eq(serverProfiles.loginServerAdminId, adminId));
-
-      if (existing.length > 0) {
-        await db
-          .update(serverProfiles)
-          .set({
-            description: description || null,
-            websiteUrl: websiteUrl || null,
-            discordUrl: discordUrl || null,
-            expansionEra: expansionEra || null,
-            updatedAt: new Date(),
-          })
-          .where(eq(serverProfiles.loginServerAdminId, adminId));
-
-        await appendChangelog("server_profiles", existing[0].id, "update", {
-          id: existing[0].id,
-          description: description || null,
-          website_url: websiteUrl || null,
-          discord_url: discordUrl || null,
-          expansion_era: expansionEra || null,
-        });
-      } else {
-        const [insertResult] = await db.insert(serverProfiles).values({
-          worldServerId: 0,
-          loginServerAdminId: adminId,
+      // The profile row of this world server account, made when there is
+      // none. Before the world has connected once it has no world to
+      // belong to yet and waits under the account (server-profile-store.ts).
+      const row = await profileRowForAdmin(adminId);
+      await db
+        .update(serverProfiles)
+        .set({
           description: description || null,
           websiteUrl: websiteUrl || null,
           discordUrl: discordUrl || null,
           expansionEra: expansionEra || null,
-          createdAt: new Date(),
           updatedAt: new Date(),
-        });
+        })
+        .where(eq(serverProfiles.id, row.id));
 
-        await appendChangelog("server_profiles", Number(insertResult.insertId), "insert", {
-          id: Number(insertResult.insertId),
-          world_server_id: 0,
-          login_server_admin_id: adminId,
-          description: description || null,
-          website_url: websiteUrl || null,
-          discord_url: discordUrl || null,
-          expansion_era: expansionEra || null,
-        });
-      }
+      await appendChangelog("server_profiles", row.id, row.created ? "insert" : "update", {
+        id: row.id,
+        ...(row.created ? { world_server_id: row.worldServerId ?? 0, login_server_admin_id: adminId } : {}),
+        description: description || null,
+        website_url: websiteUrl || null,
+        discord_url: discordUrl || null,
+        expansion_era: expansionEra || null,
+      });
 
       return NextResponse.json({ success: true });
     }

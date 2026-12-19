@@ -25,21 +25,35 @@ to stop depending on it.
 
 A check with login.eqemulator.net holds up every other login for up to 1.5
 seconds while it waits. So after 3 checks in a row without an answer the
-loginserver stops asking for 2 minutes. Then it tries one login again. If that
-goes unanswered too, it waits twice as long, up to 30 minutes between tries.
-Any answer, accepted or refused, puts things back to normal.
+loginserver stops asking for 2 minutes. Then exactly one check is let
+through; logins that need login.eqemulator.net while that one is under way
+are refused like the rest. If it goes unanswered too, the loginserver waits
+twice as long, up to 30 minutes between tries. Any answer, accepted or
+refused, puts things back to normal.
 
 While it is not asking, a login that would have needed login.eqemulator.net is
 refused at once and everyone else gets in without a delay. Nothing needs to be
-restarted.
+restarted. At most 4 checks are ever on their way at the same time, so a
+burst of them cannot queue up behind each other.
 
 In the loginserver log:
 
 ```
 LSPX | Upstream paused for [120] seconds after [3] checks without an answer
-LSPX | Not asking upstream for [Name] reason [paused] seconds left [97]
+LSPX | Not asking upstream for [Name] reason [paused, 97 seconds left]
 LSPX | Upstream answering again
 ```
+
+The reason is one of:
+
+| Reason | Meaning |
+|---|---|
+| `paused, N seconds left` | login.eqemulator.net went silent, see above. |
+| `one check after the pause is under way` | The pause is over and the one check that tests it has not come back yet. |
+| `busy` | 4 checks are already on their way. |
+| `switched off` | The switch below is off. |
+| `switch not read yet` | The loginserver has not been able to read the switch since it started. |
+| `password set on the website` | That login's password belongs to the site, so login.eqemulator.net has no say. |
 
 The same lines show up as events in the admin panel. The upgrade agent used to
 restart the loginserver when the checks timed out; it now only reports it,
@@ -58,8 +72,45 @@ It takes effect within 15 seconds without a restart. It is set on the main
 node; standby nodes follow within a minute. The setting is the row
 `upstream_login` in `platform_config`, which the loginserver reads itself.
 
+A loginserver that has just started reads the setting before it asks
+anything. If the database cannot be read at that moment, it asks nothing
+until it can, so an "off" is never skipped because of a database hiccup. A
+value it has read before stands through a later hiccup. Logins made on the
+site and logins with a saved password work the whole time. On a database the
+website has not upgraded yet (no `platform_config` table to read) the switch
+counts as on, which is how every earlier version behaved.
+
 Turn it off when login.eqemulator.net is gone for good, or when nothing should
 be sent there any more.
+
+## When the database cannot answer
+
+The loginserver refuses a login rather than guess:
+
+- If it cannot tell whether a password was set on the website, it treats it
+  as set and asks login.eqemulator.net nothing about that login.
+- If a lookup fails, the name is not treated as unknown, so no new login is
+  made from an answer login.eqemulator.net gives.
+- A password that came back as accepted is saved only over the exact hash
+  that was checked. If the site set a password in the same moment, the site's
+  password stays.
+- If login.eqemulator.net knows a name under a different account id than the
+  one saved here, the login is refused and the saved login is left alone:
+
+```
+LSPX | Login refused for [Name] upstream account id [2500031] is not the saved id [2600000]
+```
+
+That last line means two different people hold that name, one here and one
+at eqemulator.net. The player here keeps the login; setting a password on
+the account page ends the question for good.
+
+At startup the loginserver says what it found:
+
+```
+[Config] [Account] Passwords set on the website [kept]
+[Config] [Account] LSPX upstream switch [on]
+```
 
 ## Before turning it off
 
@@ -72,6 +123,9 @@ of date, and anyone new:
 2. Tell players to sign in on the site, link the game login they already use
    (it asks for the name and current password), and set a password there.
    From then on that login no longer depends on login.eqemulator.net at all.
+   The site allows this only once every login server runs this version; the
+   **Loginserver** tab says so when one does not (see
+   [game-logins.md](game-logins.md), Passwords).
 3. Decide who can make a new game login: invite codes, or everyone who signs
    in (Loginserver tab, **Game login sign-up**).
 

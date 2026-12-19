@@ -13,6 +13,7 @@ import {
   saveGameLoginSetting,
   setUpstreamLogin,
 } from "@/lib/game-login-store";
+import { getSitePasswordReadiness } from "@/lib/managed-passwords";
 
 export const dynamic = "force-dynamic";
 
@@ -22,10 +23,11 @@ export async function GET() {
     const auth = await requireRole("admin");
     if (!auth) return NextResponse.json({ error: "Forbidden" }, { status: 403 });
 
-    const [settings, primary, upstreamLogin] = await Promise.all([
+    const [settings, primary, upstreamLogin, sitePasswords] = await Promise.all([
       getGameLoginSettings(),
       isPrimaryNode(),
       getUpstreamLogin(),
+      getSitePasswordReadiness(),
     ]);
     const [invites] = await pool.execute(
       `SELECT i.id, i.code, i.note, i.max_uses, i.used_count, i.expires_at, i.revoked_at, i.created_at,
@@ -43,6 +45,8 @@ export async function GET() {
     return NextResponse.json({
       settings,
       upstreamLogin,
+      // May the site set a password on a login that came from login.eqemulator.net?
+      sitePasswords,
       isPrimaryNode: primary,
       maxLimit: MAX_LOGIN_LIMIT,
       accountsWithAccess: Number(counts[0]?.access_count ?? 0),

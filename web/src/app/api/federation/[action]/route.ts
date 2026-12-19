@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import crypto from "crypto";
-import { APP_VERSION, FEDERATION_PROTOCOL } from "@/lib/version";
+import { APP_VERSION } from "@/lib/version";
 
 type RouteContext = { params: Promise<{ action: string }> };
 
@@ -90,7 +90,7 @@ async function handleHeartbeat(req: NextRequest) {
       latest_seq: latestSeq,
       latest_config_version: maxConfigVersion,
       software_version: APP_VERSION,
-      federation_protocol: FEDERATION_PROTOCOL,
+      federation_protocol: (await status.buildLocalStatus()).federation_protocol,
       updater_status: await status.readUpdaterStatus(),
       ...desired,
       timestamp: Date.now(),
@@ -314,8 +314,10 @@ async function handlePasswordSync(req: NextRequest) {
   const { pool } = await import("@/lib/db");
   const { auditLog } = await import("@/lib/federation/node");
   const { parsePasswordUpdate } = await import("@/lib/federation/sync-accounts");
-  const { OWN_SOURCE } = await import("@/lib/game-login");
-  const senderIsMaster = auth.node.isMaster === 1;
+  const { DISABLED_PASSWORD } = await import("@/lib/game-login");
+  // Passwords have one owner, the master (lib/federation/sync-accounts.ts):
+  // only it sends them, and it takes them from no one.
+  const senderIsMaster = auth.node.isMaster === 1 && !self.isMaster;
   let applied = 0;
   let rejectedInvalid = 0;
   let rejectedWeak = 0;
@@ -336,31 +338,33 @@ async function handlePasswordSync(req: NextRequest) {
       continue;
     }
 
-    // A login whose password is managed on this site follows the master only,
-    // like the account sync (see lib/federation/sync-accounts.ts). The rule is
-    // part of the statement, so it is decided against the row as it is at the
-    // moment of the write, and the row has to be the login the sender means.
+    // The row has to be the login the master means (id, name and source),
+    // decided in the statement itself, against the row as it is at the
+    // moment of the write. A login that has been switched off stays off: a
+    // push that was on its way when it was disabled must not bring it back.
     let affected = 0;
     if (senderIsMaster) {
       const [res] = await pool.execute(
         `UPDATE login_accounts
             SET account_password = ?, password_managed = IF(? = 1, 1, password_managed)
-          WHERE id = ? AND account_name = ? AND source_loginserver = ?`,
-        [update.passwordHash, update.managed ? 1 : 0, update.rowId, update.accountName, update.source]
-      ) as unknown as [{ affectedRows: number }];
-      affected = res.affectedRows;
-    } else if (!update.managed && update.source !== OWN_SOURCE) {
-      const [res] = await pool.execute(
-        `UPDATE login_accounts
-            SET account_password = ?
-          WHERE id = ? AND account_name = ? AND source_loginserver = ?
-            AND password_managed = 0 AND source_loginserver <> ?`,
-        [update.passwordHash, update.rowId, update.accountName, update.source, OWN_SOURCE]
+          WHERE id = ? AND account_name = ? AND source_loginserver = ? AND account_password <> ?`,
+        [update.passwordHash, update.managed ? 1 : 0, update.rowId, update.accountName, update.source, DISABLED_PASSWORD]
       ) as unknown as [{ affectedRows: number }];
       affected = res.affectedRows;
     }
     if (affected > 0) applied++;
     else if (!senderIsMaster) rejectedNotMaster++;
+  }
+
+  // Pushes can overtake each other. The master's full copy is taken again at
+  // the next sync whether or not it looks changed, which settles the order.
+  if (applied > 0) {
+    try {
+      const { clearSyncDataHash } = await import("@/lib/federation/sync");
+      await clearSyncDataHash(auth.node.id);
+    } catch (err) {
+      console.error("[federation] clearing the sync hash after a password push failed:", err);
+    }
   }
 
   await auditLog(auth.node.id, "password_sync_received", {
@@ -444,7 +448,7 @@ async function handleSyncData(req: NextRequest) {
         FROM server_profiles sp
         LEFT JOIN login_world_servers lws ON lws.id = sp.world_server_id
         LEFT JOIN login_world_servers lws2 ON lws2.login_server_admin_id = sp.login_server_admin_id
-          AND sp.world_server_id = 0 AND sp.login_server_admin_id > 0
+          AND (sp.world_server_id = 0 OR sp.world_server_id IS NULL) AND sp.login_server_admin_id > 0
         WHERE COALESCE(lws.id, lws2.id) IS NOT NULL`
   ) as unknown as [Array<Record<string, unknown>>];
 
@@ -517,6 +521,7 @@ async function handleSyncData(req: NextRequest) {
       platform_account_id: accountLoginLinks.platformAccountId,
       login_account_id: accountLoginLinks.loginAccountId,
       linked_at: accountLoginLinks.linkedAt,
+      proven_at: accountLoginLinks.provenAt,
     })
     .from(accountLoginLinks);
 
@@ -660,13 +665,21 @@ async function handlePlayRequest(req: NextRequest) {
   // identical across nodes) under the same name and source, so a peer cannot
   // pair an id with a different account's name.
   const [accounts] = await pool.execute(
-    `SELECT id FROM login_accounts WHERE id = ? AND account_name = ? AND source_loginserver = ? LIMIT 1`,
+    `SELECT id, account_password FROM login_accounts WHERE id = ? AND account_name = ? AND source_loginserver = ? LIMIT 1`,
     [accountId, account_name, sourceLoginserver]
-  ) as unknown as [Array<{ id: number }>];
+  ) as unknown as [Array<{ id: number; account_password: string }>];
 
   if (accounts.length === 0) {
     await auditLog(auth.node.id, "play_request_rejected", { reason: "unknown_account", server_short_name, account_id: accountId, account_name });
     return NextResponse.json({ error: "Unknown account" }, { status: 403 });
+  }
+
+  // A login that has been switched off here enters no world here, whatever
+  // the sending node still believes about it.
+  const { DISABLED_PASSWORD: disabledMarker } = await import("@/lib/game-login");
+  if (accounts[0].account_password === disabledMarker) {
+    await auditLog(auth.node.id, "play_request_rejected", { reason: "disabled_account", server_short_name, account_id: accountId, account_name });
+    return NextResponse.json({ error: "Account disabled" }, { status: 403 });
   }
 
   // Find the local server ID by short_name (must be a live connected server, not federated)

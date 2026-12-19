@@ -6,6 +6,7 @@ import { eq } from "drizzle-orm";
 import { getSession } from "@/lib/session";
 import { rateLimit } from "@/lib/rate-limit";
 import { sendVerificationEmail } from "@/lib/email";
+import { isPrimaryNode } from "@/lib/game-login-store";
 
 /**
  * Sends the logged-in account a link that confirms its email address.
@@ -19,6 +20,15 @@ export async function POST() {
     const session = await getSession();
     if (!session.isLoggedIn || !session.accountId) {
       return NextResponse.json({ error: "Not authenticated" }, { status: 401 });
+    }
+
+    // Website accounts travel from the main node to the others, never back:
+    // a link sent from another node would confirm nothing where it counts.
+    if (!(await isPrimaryNode())) {
+      return NextResponse.json(
+        { error: "Email addresses are confirmed on the main site. Sign in at eqemulator.dev to confirm this one." },
+        { status: 403 }
+      );
     }
 
     const rl = await rateLimit(`confirm-email:${session.accountId}`, 3, 15 * 60 * 1000);

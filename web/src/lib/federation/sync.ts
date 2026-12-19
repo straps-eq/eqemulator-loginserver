@@ -18,8 +18,9 @@ import { compareVersions } from "@/lib/version";
 import { getSelfNode, getActivePeers, updatePeerSyncSeq, auditLog } from "./node";
 import { getLatestSeq, pruneChangelog, pruneAuditLog } from "./changelog";
 import { computeStableHash, computeVolatileHash, computeStableCollectionHashes, unchangedSignatureMessage, type SyncCondition } from "./sync-hash";
-import { accountApplyMode, accountKey, managedFlag, planAccountWrite } from "./sync-accounts";
-import { OWN_ID_START, OWN_SOURCE } from "@/lib/game-login";
+import { accountApplyMode, accountKey, managedFlag, parseSyncedAccount, planAccountWrite, staleLinkIds } from "./sync-accounts";
+import { DISABLED_PASSWORD } from "@/lib/game-login";
+import { tidyServerProfiles } from "@/lib/server-profile-store";
 import { buildAdminIdMap, remapAdminId, pickServerWinners, isForeignOwner } from "./sync-remap";
 import { verifyMessage } from "./crypto";
 import { cacheGet, cacheSet, cacheDel } from "@/lib/redis";
@@ -420,8 +421,8 @@ async function runSyncCycleOnce(): Promise<SyncCycleResult> {
 
           // Get ALL local peers (not just active) so we can reactivate unapproved ones
           const [allLocalRows] = await pool.execute(
-            `SELECT id, public_key, name, endpoint_url, status, is_approved FROM federation_nodes WHERE is_self = 0`
-          ) as unknown as [Array<{ id: number; public_key: string; name: string; endpoint_url: string; status: string; is_approved: number }>];
+            `SELECT id, public_key, name, endpoint_url, status, is_approved, node_tier FROM federation_nodes WHERE is_self = 0`
+          ) as unknown as [Array<{ id: number; public_key: string; name: string; endpoint_url: string; status: string; is_approved: number; node_tier: string }>];
 
           const localPeersByKey = new Map(allLocalRows.map(r => [r.public_key, r]));
 
@@ -457,6 +458,20 @@ async function runSyncCycleOnce(): Promise<SyncCycleResult> {
                   [masterPeer?.node_tier || "mesh", localPeer.id]
                 );
                 console.log(`[federation] approved node "${localPeer.name}" (id ${localPeer.id}) — active on master`);
+              } else if (
+                masterPeer && (masterPeer.node_tier === "official" || masterPeer.node_tier === "mesh")
+                && masterPeer.node_tier !== localPeer.node_tier
+              ) {
+                // The tier decides who is sent password hashes. It follows
+                // the master on every heartbeat, not only when a node is
+                // first approved: a node the master has demoted must stop
+                // getting them from every other node too.
+                await pool.execute(
+                  `UPDATE federation_nodes SET node_tier = ?, updated_at = NOW() WHERE id = ? AND is_self = 0 AND is_master = 0`,
+                  [masterPeer.node_tier, localPeer.id]
+                );
+                console.log(`[federation] tier of "${localPeer.name}" (id ${localPeer.id}) set to "${masterPeer.node_tier}" by master`);
+                await auditLog(localPeer.id, "node_tier_set_by_master", { name: localPeer.name, tier: masterPeer.node_tier });
               }
               // Update endpoint_url if master reports a different one
               if (masterPeer && masterPeer.endpoint_url !== localPeer.endpoint_url) {
@@ -630,12 +645,12 @@ async function runSyncCycleOnce(): Promise<SyncCycleResult> {
     if (dupResult.affectedRows > 0) {
       console.log(`[housekeeping] purged ${dupResult.affectedRows} duplicate federated servers (local copy exists)`);
     }
-    // Orphaned server_profiles with no matching world server
-    await pool.execute(
-      `DELETE sp FROM server_profiles sp LEFT JOIN login_world_servers lws ON sp.world_server_id = lws.id WHERE lws.id IS NULL`
-    );
-    // Orphaned server_profiles with world_server_id = 0
-    await pool.execute(`DELETE FROM server_profiles WHERE world_server_id = 0`);
+    // Profiles waiting for their world are attached; one is removed only
+    // when neither its world nor its operator exists (server-profile-store.ts).
+    const tidied = await tidyServerProfiles();
+    if (tidied.attached > 0 || tidied.removed > 0) {
+      console.log(`[housekeeping] server profiles: ${tidied.attached} attached to their world, ${tidied.removed} without world or operator removed`);
+    }
   } catch (err) {
     errors.push(`housekeeping cleanup failed: ${err instanceof Error ? err.message : String(err)}`);
   }
@@ -680,6 +695,9 @@ function toMySQLDatetime(val: unknown): string {
 }
 
 /** Apply full loginserver data from a peer — upsert accounts, servers, admins. */
+/** Id conflicts are logged on every apply and written to the audit log once an hour. */
+let lastIdConflictAuditAt = 0;
+
 async function applyFullDataSync(data: SyncDataResponse, sourceNodeId: number): Promise<number> {
   knownHashPeers.add(sourceNodeId);
   let rowErrors = 0;
@@ -744,43 +762,26 @@ async function applyFullDataSync(data: SyncDataResponse, sourceNodeId: number): 
     // The world server's account table stores lsaccount_id from previous logins.
     // If the mesh has a different ID for the same account, auth will fail.
 
-    // Logins whose password is managed on this site follow the master only
-    // (see sync-accounts.ts). Looked up once, by id and by (source, name).
+    // Game logins belong to the master (see sync-accounts.ts): this node
+    // takes them only when it is a standby and the sender is the master.
     const [senderRows] = await conn.execute(
       `SELECT is_master FROM federation_nodes WHERE id = ? LIMIT 1`, [sourceNodeId]
     ) as unknown as [Array<{ is_master: number }>];
     const senderIsMaster = senderRows.length > 0 && Number(senderRows[0].is_master) === 1;
-    const [managedRows] = await conn.execute(
-      `SELECT id, account_name, source_loginserver FROM login_accounts
-        WHERE password_managed = 1 OR source_loginserver = ?`, [OWN_SOURCE]
-    ) as unknown as [Array<{ id: number; account_name: string; source_loginserver: string | null }>];
-    const managedIds = new Set(managedRows.map((r) => Number(r.id)));
-    const managedKeys = new Set(managedRows.map((r) => accountKey(r.source_loginserver, r.account_name)));
+    const takesLogins = senderIsMaster && !isMasterNode;
 
-    // The master's copy of a login is the one a standby takes, id included.
-    // In every other direction a row is only ever updated in place: a login
-    // that sits under another id here, or an id that belongs to another
-    // login here, is left alone (see planAccountWrite in sync-accounts.ts).
-    let idConflicts = 0;
-    for (const acct of data.accounts) {
+    const conflicts: Array<{ id: number; incoming: string; held: string }> = [];
+    let disabledHere = 0;
+    for (const acct of takesLogins ? data.accounts : []) {
       try {
-        const srcLs = (acct.source_loginserver as string) || "local";
-        const name = String(acct.account_name ?? "");
-        const incomingId = Number(acct.id);
-        if (!name || !Number.isInteger(incomingId) || incomingId <= 0) {
-          // Every sender gives its ids. A row without one would be numbered
-          // by AUTO_INCREMENT, which may sit inside the range kept for the
-          // logins made on this site.
+        const parsed = parseSyncedAccount(acct);
+        if (!parsed) {
           skipped++;
           continue;
         }
+        const { id: incomingId, name, source: srcLs } = parsed;
         const incomingManaged = managedFlag(acct.password_managed);
-        const mode = accountApplyMode({
-          senderIsMaster,
-          source: srcLs,
-          incomingManaged,
-          localManaged: managedIds.has(incomingId) || managedKeys.has(accountKey(srcLs, name)),
-        });
+        const mode = accountApplyMode({ senderIsMaster, receiverIsMaster: isMasterNode, incomingManaged });
         if (mode === "skip") {
           skipped++;
           continue;
@@ -800,40 +801,42 @@ async function applyFullDataSync(data: SyncDataResponse, sourceNodeId: number): 
         const idHeldByOther = byId.length > 0
           && accountKey(byId[0].source_loginserver, byId[0].account_name) !== accountKey(srcLs, name);
 
-        const plan = planAccountWrite({
-          senderIsMaster,
-          receiverIsMaster: isMasterNode,
-          incomingId,
-          localIdForIdentity,
-          idHeldByOther,
-        });
-        if (plan.action === "conflict") {
-          idConflicts++;
+        const plan = planAccountWrite({ incomingId, localIdForIdentity, idHeldByOther });
+        if (plan === "conflict") {
+          conflicts.push({
+            id: incomingId,
+            incoming: `${name} (${srcLs})`,
+            held: `${byId[0].account_name} (${byId[0].source_loginserver || "local"})`,
+          });
           skipped++;
           continue;
         }
 
-        if (plan.relocateOccupant) {
-          // The master's id is taken by another login here: move that one to a
-          // free id below the range kept for logins made on the site.
-          const [maxRow] = await conn.execute(
-            `SELECT COALESCE(MAX(id), 0) + 1 as next_id FROM login_accounts WHERE id < ?`,
-            [OWN_ID_START]
-          ) as unknown as [Array<{ next_id: number }>];
-          const newId = Number(maxRow[0].next_id);
-          await conn.execute(`UPDATE account_login_links SET login_account_id = ? WHERE login_account_id = ?`, [newId, incomingId]);
-          await conn.execute(`UPDATE login_accounts SET id = ? WHERE id = ?`, [newId, incomingId]);
-          console.log(`[sync_data] moved ${byId[0].account_name} (${byId[0].source_loginserver}) from id ${incomingId} to ${newId}: the master uses ${incomingId} for ${name} (${srcLs})`);
-        }
-
-        if (plan.action === "remap" && localIdForIdentity !== null) {
-          await conn.execute(`UPDATE account_login_links SET login_account_id = ? WHERE login_account_id = ?`, [incomingId, localIdForIdentity]);
-          await conn.execute(`UPDATE login_accounts SET id = ? WHERE id = ?`, [incomingId, localIdForIdentity]);
-          console.log(`[sync_data] remapped ${name} id ${localIdForIdentity} -> ${incomingId}`);
+        if (plan === "remap" && localIdForIdentity !== null) {
+          // The row takes the master's id, with its link, or not at all.
+          await conn.query(`SAVEPOINT login_remap`);
+          try {
+            const [masterLink] = await conn.execute(
+              `SELECT id FROM account_login_links WHERE login_account_id = ? LIMIT 1`, [incomingId]
+            ) as unknown as [Array<{ id: number }>];
+            if (masterLink.length > 0) {
+              // The master's link for this login arrived before the row did.
+              // That one stands; the link made for the old id here goes.
+              await conn.execute(`DELETE FROM account_login_links WHERE login_account_id = ?`, [localIdForIdentity]);
+            } else {
+              await conn.execute(`UPDATE account_login_links SET login_account_id = ? WHERE login_account_id = ?`, [incomingId, localIdForIdentity]);
+            }
+            await conn.execute(`UPDATE login_accounts SET id = ? WHERE id = ?`, [incomingId, localIdForIdentity]);
+            await conn.query(`RELEASE SAVEPOINT login_remap`);
+          } catch (err) {
+            await conn.query(`ROLLBACK TO SAVEPOINT login_remap`);
+            throw err;
+          }
+          console.log(`[sync_data] ${name} (${srcLs}) takes the master's id: ${localIdForIdentity} -> ${incomingId}`);
         }
 
         let affected = 0;
-        if (plan.action === "insert") {
+        if (plan === "insert") {
           const [res] = await conn.execute(
             `INSERT INTO login_accounts (id, account_name, account_password, account_email, source_loginserver, password_managed, last_login_date, created_at, updated_at)
              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
@@ -848,35 +851,54 @@ async function applyFullDataSync(data: SyncDataResponse, sourceNodeId: number): 
           ) as unknown as [{ affectedRows: number }];
           affected = res.affectedRows;
         } else {
-          // The row is checked again as it is at this moment: a password set
-          // on the site while this sync runs is not replaced by a peer's copy.
-          const guard = senderIsMaster ? "" : " AND password_managed = 0 AND source_loginserver <> ?";
-          const params: (string | number | null)[] = [
-            acct.account_password as string, (acct.account_email as string) || "",
-            flag,
-            toMySQLDatetime(acct.last_login_date),
-            toMySQLDatetime(acct.updated_at),
-            incomingId, name, srcLs,
-          ];
-          if (!senderIsMaster) params.push(OWN_SOURCE);
+          // The row has to be the login the master means, id and name both.
           const [res] = await conn.execute(
             `UPDATE login_accounts
                 SET account_password = ?, account_email = ?,
                     password_managed = COALESCE(?, password_managed),
                     last_login_date = ?, updated_at = ?
-              WHERE id = ? AND account_name = ? AND source_loginserver = ?${guard}`,
-            params
+              WHERE id = ? AND account_name = ? AND source_loginserver = ?`,
+            [
+              acct.account_password as string, (acct.account_email as string) || "",
+              flag,
+              toMySQLDatetime(acct.last_login_date),
+              toMySQLDatetime(acct.updated_at),
+              incomingId, name, srcLs,
+            ] as (string | number | null)[]
           ) as unknown as [{ affectedRows: number }];
           affected = res.affectedRows;
         }
         if (affected > 0) applied++;
+        if (acct.account_password === DISABLED_PASSWORD) disabledHere++;
       } catch (err) {
         rowErrors++;
         console.error(`[sync_data] account upsert error for ${acct.account_name}:`, err);
       }
     }
-    if (idConflicts > 0) {
-      console.warn(`[sync_data] ${idConflicts} login(s) from node ${sourceNodeId} left alone: the id or the name is held by a different login here`);
+    if (!takesLogins && data.accounts.length > 0) skipped += data.accounts.length;
+    if (conflicts.length > 0) {
+      // Not an error that a retry would fix, so it does not hold the rest
+      // back; it is written where an admin will see it, every time the
+      // master's data is applied, until the two logins are sorted out.
+      console.warn(
+        `[sync_data] ${conflicts.length} login(s) from the master not taken, their id is held by another login here: `
+        + conflicts.slice(0, 10).map((c) => `id ${c.id} is ${c.held} here, ${c.incoming} on the master`).join("; ")
+      );
+      if (Date.now() - lastIdConflictAuditAt > 60 * 60 * 1000) {
+        lastIdConflictAuditAt = Date.now();
+        try {
+          await auditLog(sourceNodeId, "login_id_conflict", { count: conflicts.length, logins: conflicts.slice(0, 20) });
+        } catch (err) {
+          console.error("[sync_data] recording the id conflicts failed:", err);
+        }
+      }
+    }
+    if (disabledHere > 0) {
+      // A login the master has switched off keeps no link here either.
+      await conn.execute(
+        `DELETE l FROM account_login_links l JOIN login_accounts la ON la.id = l.login_account_id WHERE la.account_password = ?`,
+        [DISABLED_PASSWORD]
+      );
     }
 
     // Upsert admins — match on (account_name, federation_source_node_id).
@@ -1210,16 +1232,21 @@ async function applyFullDataSync(data: SyncDataResponse, sourceNodeId: number): 
         try {
           if (blocked(ll.platform_account_id)) continue;
           await moveForeignHolder(conn, "account_login_links", "platform_account_id", ll.id, ll.platform_account_id);
+          // proven_at says the owner has proved the login's password. It is
+          // taken from the master and never cleared from here: a master too
+          // old to send it leaves the local value alone.
+          const provenAt = ll.proven_at ? toMySQLDatetime(ll.proven_at) : null;
           await conn.execute(
-            `INSERT INTO account_login_links (id, platform_account_id, login_account_id, linked_at)
-             VALUES (?, ?, ?, ?)
+            `INSERT INTO account_login_links (id, platform_account_id, login_account_id, linked_at, proven_at)
+             VALUES (?, ?, ?, ?, ?)
              ON DUPLICATE KEY UPDATE
                platform_account_id = VALUES(platform_account_id),
-               login_account_id = VALUES(login_account_id)`,
+               login_account_id = VALUES(login_account_id),
+               proven_at = COALESCE(VALUES(proven_at), proven_at)`,
             [
               ll.id, ll.platform_account_id, ll.login_account_id,
-              toMySQLDatetime(ll.linked_at),
-            ] as (string | number)[]
+              toMySQLDatetime(ll.linked_at), provenAt,
+            ] as (string | number | null)[]
           );
           const [r] = await conn.execute(`SELECT ROW_COUNT() as c`) as unknown as [Array<{ c: number }>];
           if (r[0].c > 0) applied++;
@@ -1227,6 +1254,38 @@ async function applyFullDataSync(data: SyncDataResponse, sourceNodeId: number): 
           rowErrors++;
           console.error(`[sync_data] login_links upsert error for id ${ll.id}:`, err);
         }
+      }
+
+      // A link the master has removed (a login unlinked or switched off) is
+      // removed here too. Only ids the master could have given out are
+      // looked at, so a link made on this node before linking moved to the
+      // main site is left alone; and when a large share of them would go at
+      // once, nothing is removed, because that looks like a cut-off list
+      // rather than a decision.
+      try {
+        const [localLinks] = await conn.execute(
+          `SELECT id FROM account_login_links`
+        ) as unknown as [Array<{ id: number }>];
+        const stale = staleLinkIds(
+          data.login_links.map((ll) => Number(ll.id)),
+          localLinks.map((r) => Number(r.id))
+        );
+        if (stale.refused) {
+          console.warn(`[sync_data] ${stale.ids.length} link(s) are no longer on the master, too many to remove at once; left alone`);
+        } else {
+          for (let k = 0; k < stale.ids.length; k += 500) {
+            const chunk = stale.ids.slice(k, k + 500);
+            await conn.execute(
+              `DELETE FROM account_login_links WHERE id IN (${chunk.map(() => "?").join(",")})`, chunk
+            );
+          }
+          if (stale.ids.length > 0) {
+            console.log(`[sync_data] removed ${stale.ids.length} link(s) the master no longer has`);
+          }
+        }
+      } catch (err) {
+        rowErrors++;
+        console.error(`[sync_data] removing links the master no longer has failed:`, err);
       }
     }
 
@@ -1360,13 +1419,10 @@ async function applyFullDataSync(data: SyncDataResponse, sourceNodeId: number): 
       console.warn(`[sync_data] no local admin for source admin id(s) from node ${sourceNodeId}, left unchanged: ${Array.from(unmappedAdmins).join(", ")}`);
     }
 
-    // Clean up orphaned profiles (from old DELETE+INSERT sync cycles)
+    // Attach profiles that wait for their world; remove only those with
+    // neither world nor operator (from old DELETE+INSERT sync cycles).
     try {
-      await conn.execute(
-        `DELETE sp FROM server_profiles sp
-         LEFT JOIN login_world_servers lws ON sp.world_server_id = lws.id
-         WHERE lws.id IS NULL`
-      );
+      await tidyServerProfiles(conn);
     } catch (err) {
       rowErrors++;
       console.error(`[sync_data] orphan profile cleanup error:`, err);

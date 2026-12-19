@@ -24,6 +24,7 @@ interface Invite {
 interface PanelData {
   settings: Settings;
   upstreamLogin: "on" | "off";
+  sitePasswords?: { ready: boolean; waitingOn: string[] };
   isPrimaryNode: boolean;
   maxLimit: number;
   accountsWithAccess: number;
@@ -208,6 +209,13 @@ export function GameLoginAdminPanel() {
             A name or password this server does not know is checked with login.eqemulator.net, as it always has been.
             If it stops answering, the login server stops asking by itself after 3 tries and tries again later, so
             other players are not held up. Turn this off if it is gone for good, or if nothing should be sent there.
+          </p>
+        )}
+        {data.sitePasswords && !data.sitePasswords.ready && (
+          <p className="text-sm text-amber-300" role="status">
+            A password can&apos;t be set on this site yet for a login that came from login.eqemulator.net. Waiting for an
+            update of: {data.sitePasswords.waitingOn.join(", ")}. An older login server would put the eqemulator.net
+            password back. Game logins made on this site are not affected.
           </p>
         )}
         {!locked && !confirmUpstream && (

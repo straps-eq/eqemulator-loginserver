@@ -5,6 +5,7 @@ import { worldServerAdminLinks, serverProfiles, loginWorldServers } from "@/db/s
 import { eq, and } from "drizzle-orm";
 import sharp from "sharp";
 import { appendChangelog } from "@/lib/federation/changelog";
+import { profileRowForAdmin } from "@/lib/server-profile-store";
 import { writeFile, mkdir } from "fs/promises";
 import path from "path";
 
@@ -97,45 +98,20 @@ export async function POST(
 
     const bannerUrl = `/uploads/banners/${filename}`;
 
-    // Update profile
-    const existing = await db
-      .select()
-      .from(serverProfiles)
-      .where(eq(serverProfiles.loginServerAdminId, adminId));
+    // The profile row of this world server account, made when there is none
+    // (server-profile-store.ts). It used to be given the account's id as its
+    // world when the world had not connected yet, which is another world's id.
+    const row = await profileRowForAdmin(adminId);
+    await db
+      .update(serverProfiles)
+      .set({ bannerImageUrl: bannerUrl, updatedAt: new Date() })
+      .where(eq(serverProfiles.id, row.id));
 
-    if (existing.length > 0) {
-      await db
-        .update(serverProfiles)
-        .set({ bannerImageUrl: bannerUrl, updatedAt: new Date() })
-        .where(eq(serverProfiles.loginServerAdminId, adminId));
-
-      await appendChangelog("server_profiles", existing[0].id, "update", {
-        id: existing[0].id,
-        banner_image_url: bannerUrl,
-      });
-    } else {
-      // Look up the actual world server ID for this admin
-      const worldServers = await db
-        .select({ id: loginWorldServers.id })
-        .from(loginWorldServers)
-        .where(eq(loginWorldServers.loginServerAdminId, adminId));
-      const worldServerId = worldServers.length > 0 ? worldServers[0].id : adminId;
-
-      const [insertResult] = await db.insert(serverProfiles).values({
-        worldServerId,
-        loginServerAdminId: adminId,
-        bannerImageUrl: bannerUrl,
-        createdAt: new Date(),
-        updatedAt: new Date(),
-      });
-
-      await appendChangelog("server_profiles", Number(insertResult.insertId), "insert", {
-        id: Number(insertResult.insertId),
-        world_server_id: worldServerId,
-        login_server_admin_id: adminId,
-        banner_image_url: bannerUrl,
-      });
-    }
+    await appendChangelog("server_profiles", row.id, row.created ? "insert" : "update", {
+      id: row.id,
+      ...(row.created ? { world_server_id: row.worldServerId ?? 0, login_server_admin_id: adminId } : {}),
+      banner_image_url: bannerUrl,
+    });
 
     return NextResponse.json({ bannerUrl });
   } catch (error) {

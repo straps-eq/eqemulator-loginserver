@@ -175,7 +175,8 @@ export const serverProfiles = mysqlTable(
   "server_profiles",
   {
     id: int("id").primaryKey().autoincrement(),
-    worldServerId: int("world_server_id").notNull(),
+    // NULL (0 in older rows) while the operator's world has not connected yet
+    worldServerId: int("world_server_id"),
     loginServerAdminId: int("login_server_admin_id"),
     description: text("description"),
     websiteUrl: varchar("website_url", { length: 255 }),

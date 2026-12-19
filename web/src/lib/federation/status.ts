@@ -12,7 +12,8 @@
  */
 import { promises as fs } from "fs";
 import { pool } from "@/lib/db";
-import { APP_VERSION, FEDERATION_PROTOCOL, normalizeVersion } from "@/lib/version";
+import { APP_VERSION, normalizeVersion } from "@/lib/version";
+import { reportedProtocol } from "@/lib/managed-passwords";
 import { getSelfNode, getConfigValue, setConfig, auditLog } from "./node";
 
 export const UPDATER_STATUS_PATH =
@@ -99,7 +100,7 @@ export async function readUpdaterStatus(): Promise<UpdaterStatus | null> {
 export async function buildLocalStatus(): Promise<NodeStatusReport> {
   return {
     software_version: APP_VERSION,
-    federation_protocol: FEDERATION_PROTOCOL,
+    federation_protocol: await reportedProtocol(),
     updater_status: await readUpdaterStatus(),
   };
 }

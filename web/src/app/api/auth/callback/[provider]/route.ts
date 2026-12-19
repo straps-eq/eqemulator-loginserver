@@ -170,12 +170,23 @@ export async function GET(
           .limit(2)
       : [];
 
+    // Does the one matching account already sign in with this provider,
+    // under another identity than the one at the door?
+    const targetProviderLinks = verifiedMatches.length === 1
+      ? await db
+          .select({ id: platformOauthLinks.id })
+          .from(platformOauthLinks)
+          .where(and(eq(platformOauthLinks.platformAccountId, verifiedMatches[0].id), eq(platformOauthLinks.provider, provider)))
+          .limit(1)
+      : [];
+
     const decision = decideNewIdentity({
       provider,
       email: profile.email,
       emailVerified: profile.emailVerified,
       ownsMailbox: providerOwnsMailbox(provider, profile.email, profile.hostedDomain),
       verifiedAccountIds: verifiedMatches.map((a) => a.id),
+      targetHasProvider: targetProviderLinks.length > 0,
     });
 
     if (decision.action === "refuse") {

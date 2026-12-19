@@ -99,7 +99,7 @@ EQ Client          Loginserver (LSPX)        eqemulator.net          MariaDB
 2. Otherwise the name means `eqemu:username` (default when `LSPX=1`). Loginserver checks local DB — if account exists, verify locally
 3. If not found, calls `CheckExternalLoginserverUserCredentials()` which connects to `login.eqemulator.net:5999` and validates credentials
 4. On success, creates a local account with `source_loginserver = 'eqemu'` and the external `account_id`
-5. On subsequent logins with a password change upstream, the local hash is updated automatically, unless the password was set on the website (`password_managed = 1`): then the website's password is the only one
+5. On subsequent logins with a password change upstream, the local hash is updated automatically, unless the password was set on the website (`password_managed = 1`): then the website's password is the only one. The update is refused when upstream's account id is not the saved one
 
 Steps 3 and 5 are skipped while the upstream switch is off or login.eqemulator.net has stopped answering. See [docs/standalone.md](docs/standalone.md) and `loginserver/patches/own_accounts.py`.
 
@@ -275,6 +275,7 @@ Signature payload = timestamp + method + path + body
 | POST | `/v1/account/credentials/update/local` | Write token | Update local account password hash |
 | POST | `/v1/account/credentials/update/external` | Write token | Update LSPX account password hash |
 | POST | `/v1/federation/auth_client` | Write token | Queue a ClientAuth packet for a world server |
+| GET | `/v1/own_accounts` | Read token | Says whether this loginserver keeps passwords set on the website (`revision`, `own_source`, `managed_passwords`) |
 | GET | `/probes/healthcheck` | None | Health check (exits process if DB is unreachable) |
 
 **Authentication:** Bearer token in `Authorization` header, loaded from `login_api_tokens` table at startup.

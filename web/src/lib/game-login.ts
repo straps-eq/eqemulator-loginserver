@@ -26,6 +26,58 @@ export const UPSTREAM_SOURCE = "eqemu";
  */
 export const OWN_ID_START = 100_000_000;
 
+/** What a disabled login has in place of a password hash. Nothing verifies against it. */
+export const DISABLED_PASSWORD = "*disabled*";
+
+/**
+ * May a name and password this site could not verify be sent on to
+ * login.eqemulator.net? `rows` are the logins of that name this site holds.
+ *
+ * - Not when the saved upstream login has its password set on this site:
+ *   that password is the only one it has, and what the upstream still
+ *   accepts says nothing about who holds the login now.
+ * - Not when the only login of that name is one made on this site: a
+ *   mistyped password for one of our own logins stays here.
+ */
+export function mayAskUpstream(rows: Array<{ source: string | null | undefined; managed: boolean }>): boolean {
+  const norm = (v: string | null | undefined) => (v ?? "").trim().toLowerCase() || "local";
+  const upstream = rows.filter((r) => norm(r.source) === UPSTREAM_SOURCE);
+  if (upstream.some((r) => r.managed)) return false;
+  if (upstream.length === 0 && rows.some((r) => norm(r.source) === OWN_SOURCE)) return false;
+  return true;
+}
+
+export interface SitePasswordReadiness {
+  ready: boolean;
+  /** Who still runs a loginserver that would undo a password set here. */
+  waitingOn: string[];
+}
+
+/**
+ * May the site set a password on a login that came from the upstream
+ * loginserver? Only when this node's loginserver and every official standby
+ * keep such a password (federation protocol 3 or higher, see
+ * lib/managed-passwords.ts). A standby that has never reported counts as not
+ * ready.
+ */
+export function sitePasswordReadiness(
+  localLoginserverReady: boolean,
+  officialPeers: Array<{ name: string; protocol: number | null }>,
+  neededProtocol = 3
+): SitePasswordReadiness {
+  const waitingOn: string[] = [];
+  if (!localLoginserverReady) waitingOn.push("the login server of this node");
+  for (const p of officialPeers) {
+    if (p.protocol === null || !(p.protocol >= neededProtocol)) waitingOn.push(p.name);
+  }
+  return { ready: waitingOn.length === 0, waitingOn };
+}
+
+/** True for a login made on this site, however its source name is written. */
+export function isOwnSource(source: string | null | undefined): boolean {
+  return (source ?? "").trim().toLowerCase() === OWN_SOURCE;
+}
+
 /** Game logins one website account may hold before it can create no more. */
 export const DEFAULT_LOGIN_LIMIT = 20;
 export const MAX_LOGIN_LIMIT = 500;

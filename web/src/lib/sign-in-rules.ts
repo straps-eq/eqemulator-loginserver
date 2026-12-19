@@ -19,10 +19,19 @@ export type SignInProvider = "google" | "discord" | "microsoft" | "yahoo";
  */
 export type SignInIntent = { kind: "signin" } | { kind: "link"; accountId: number };
 
-export function intentFor(sessionAccountId: number | null | undefined): string {
-  return typeof sessionAccountId === "number" && Number.isInteger(sessionAccountId) && sessionAccountId > 0
-    ? `link:${sessionAccountId}`
-    : "signin";
+/**
+ * The intent of one start request, or null when it cannot be honoured.
+ *
+ * Connecting is its own action. The Connect button on the account page sends
+ * a POST, which another site cannot make with this site's session (the
+ * session cookie is SameSite=Lax). The sign-in address itself is a plain
+ * link, and any page can point a logged-in browser at a plain link, so that
+ * one only ever signs in: being logged in does not turn it into "connect".
+ */
+export function intentFor(input: { connect: boolean; sessionAccountId: number | null | undefined }): string | null {
+  if (!input.connect) return "signin";
+  const id = input.sessionAccountId;
+  return typeof id === "number" && Number.isInteger(id) && id > 0 ? `link:${id}` : null;
 }
 
 export function parseIntent(value: string | null | undefined): SignInIntent | null {
@@ -141,6 +150,11 @@ export type NewIdentityDecision =
  * and the owner connects the provider from the account page instead. That
  * way nobody gets into an account, or gets a stranger's sign-in attached to
  * their own, by putting an address on a provider profile.
+ *
+ * It is also refused when that account already signs in with this provider
+ * under another identity. An address can pass from one person to another at
+ * a provider (an organization reassigns a mailbox); a second identity of the
+ * same provider is then a second person, not the owner coming back.
  */
 export function decideNewIdentity(input: {
   provider: SignInProvider;
@@ -151,6 +165,8 @@ export function decideNewIdentity(input: {
   ownsMailbox: boolean;
   /** Ids of the website accounts that hold this address as a verified one. */
   verifiedAccountIds: number[];
+  /** The one matching account already has an identity of this provider connected. */
+  targetHasProvider?: boolean;
 }): NewIdentityDecision {
   if (!input.email) return { action: "refuse", error: "email_required" };
 
@@ -164,7 +180,7 @@ export function decideNewIdentity(input: {
     return { action: "create", emailVerified: input.emailVerified };
   }
 
-  if (input.emailVerified && input.ownsMailbox && input.verifiedAccountIds.length === 1) {
+  if (input.emailVerified && input.ownsMailbox && input.verifiedAccountIds.length === 1 && !input.targetHasProvider) {
     return { action: "link", accountId: input.verifiedAccountIds[0] };
   }
 

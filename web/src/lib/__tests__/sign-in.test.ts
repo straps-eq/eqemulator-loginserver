@@ -305,12 +305,17 @@ test("no email address, no account", () => {
 });
 
 test("the sign-in intent survives the round trip and nothing else parses", () => {
-  assert.equal(intentFor(null), "signin");
-  assert.equal(intentFor(undefined), "signin");
-  assert.equal(intentFor(0), "signin");
-  assert.equal(intentFor(42), "link:42");
-  assert.deepEqual(parseIntent(intentFor(null)), { kind: "signin" });
-  assert.deepEqual(parseIntent(intentFor(42)), { kind: "link", accountId: 42 });
+  // The sign-in link only ever signs in, also for someone who is logged in.
+  assert.equal(intentFor({ connect: false, sessionAccountId: null }), "signin");
+  assert.equal(intentFor({ connect: false, sessionAccountId: undefined }), "signin");
+  assert.equal(intentFor({ connect: false, sessionAccountId: 42 }), "signin");
+  // Connecting is asked for, and needs someone logged in.
+  assert.equal(intentFor({ connect: true, sessionAccountId: 42 }), "link:42");
+  for (const nobody of [null, undefined, 0, -1, 1.5, NaN]) {
+    assert.equal(intentFor({ connect: true, sessionAccountId: nobody }), null);
+  }
+  assert.deepEqual(parseIntent(intentFor({ connect: false, sessionAccountId: 42 })), { kind: "signin" });
+  assert.deepEqual(parseIntent(intentFor({ connect: true, sessionAccountId: 42 })), { kind: "link", accountId: 42 });
   for (const bad of [null, undefined, "", "link", "link:", "link:0", "link:-1", "link:1.5", "link:1 ", "link:abc", "LINK:1", "signin:1", "link:1;link:2"]) {
     assert.equal(parseIntent(bad), null);
   }
@@ -361,4 +366,23 @@ test("a provider is connected only to the account that asked and is still logged
     { action: "refuse", error: "already_signed_in" }
   );
   assert.deepEqual(routeCallback({ intent: null, sessionAccountId: null, linkedAccountId: 8 }), { action: "sign_in", accountId: 8 });
+});
+
+test("an email match does not add a second identity of a provider the account already uses", () => {
+  const base = {
+    provider: "google" as const,
+    email: "someone@gmail.com",
+    emailVerified: true,
+    ownsMailbox: true,
+    verifiedAccountIds: [7],
+  };
+  assert.deepEqual(decideNewIdentity(base), { action: "link", accountId: 7 });
+  assert.deepEqual(decideNewIdentity({ ...base, targetHasProvider: false }), { action: "link", accountId: 7 });
+  // The account already signs in with another Google identity: this one is someone else.
+  assert.deepEqual(decideNewIdentity({ ...base, targetHasProvider: true }), { action: "refuse", error: "email_in_use" });
+  // With no account holding the address there is nothing to attach to, so a new account is made as before.
+  assert.deepEqual(
+    decideNewIdentity({ ...base, verifiedAccountIds: [], targetHasProvider: false }),
+    { action: "create", emailVerified: true }
+  );
 });

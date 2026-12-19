@@ -19,25 +19,47 @@ What this patch does:
       - LSPX is set (unchanged),
       - the switch is on. The website keeps it in platform_config
         (upstream_login = on | off, missing means on). It is read at most
-        every 15 seconds, so turning it off needs no restart,
+        every 15 seconds, so turning it off needs no restart. Until it has
+        been read once, nothing is asked upstream. (A database the website
+        has not migrated yet, where the setting cannot exist, counts as on.)
       - it has not gone silent. After 3 checks in a row without a login
         reply (timeout, no DNS, or a dropped connection) the server stops
-        asking for 2 minutes, then tries one login again; each further
-        silence doubles the wait, up to 30 minutes. A reply of any kind
-        (accepted or refused) clears it. While it waits, a login that would
-        have needed login.eqemulator.net is refused at once instead of
-        holding every other player up for 1.5 seconds.
+        asking for 2 minutes, then lets exactly one check through; each
+        further silence doubles the wait, up to 30 minutes. A reply of any
+        kind (accepted or refused) clears it. While it waits, a login that
+        would have needed login.eqemulator.net is refused at once instead
+        of holding every other player up for 1.5 seconds,
+      - no more than 4 checks are under way, which is what the worker
+        threads take at once, so a check never waits in line behind others.
     The web API check used by the website's claim form follows the same rules.
 
   * A password set on the website (login_accounts.password_managed = 1) is
     the only password of that login. It is never checked against, or replaced
-    from, login.eqemulator.net. A database without the column (website not
-    migrated yet) behaves as before.
+    from, login.eqemulator.net, whoever asks: the game login, the claim form
+    or the web API. A database without the column (website not migrated yet)
+    behaves as before. A database that cannot say whether the column is
+    there counts as "set on the website": a login may be refused for a
+    moment, an old password is never put back.
 
-  * A successful login writes the player's IP address only. It used to write
-    the whole row back, password included, which could undo a password set on
-    the website while the login was in flight (and undid the upgrade of an
-    old md5/sha hash on every login).
+  * Nothing writes a whole login row any more. A successful login writes the
+    player's IP address. A new password hash is written on its own, and only
+    while the row still holds the hash the login was checked against (and,
+    for a password learned from login.eqemulator.net, only while the website
+    does not manage it). When that write changes nothing the login is
+    refused. The old code wrote the row as it had read it, which could undo
+    a password set on the website while the login was in flight.
+
+    The account update a trusted world may send for a "local" login follows
+    the same rule.
+
+  * login.eqemulator.net has to mean the same account as the one saved here:
+    when it accepts a name and password under another account id than the
+    saved login has, the login is refused.
+
+  * A name is only treated as unknown, and asked about upstream or created,
+    when the database says in so many words that it has no such login. A
+    lookup that failed is not "unknown". A login just created is read back
+    and has to hold the id and the password that were written.
 
   * A world that answers a play request without naming the loginserver (the
     old reply format) finds the player by account id when the default source
@@ -47,7 +69,11 @@ Log lines the watchdog in scripts/upgrade-agent.js reads are unchanged. New:
   LSPX | Upstream switched [on|off]
   LSPX | Upstream paused for [N] seconds after [M] checks without an answer
   LSPX | Upstream answering again
-  LSPX | Not asking upstream for [name] reason [switched off | paused | password set on the website]
+  LSPX | Not asking upstream for [name] reason [switched off | switch not read yet | paused | one check after the pause is under way | busy | password set on the website]
+  LSPX | Login refused for [name] upstream account id [N] is not the saved id [M]
+
+The web API gets GET /v1/own_accounts, which says what this build does. The
+website reads it before it sets a password on an "eqemu" login.
 
 Every edit asserts its anchor, so a source change upstream fails the build
 instead of silently skipping a step. Run it after population_bands.py.
@@ -92,8 +118,11 @@ HEADER = r'''#pragma once
 // login.eqemulator.net (patches/own_accounts.py).
 
 #include "common/eqemu_logsys.h"
+#include "common/repositories/login_accounts_repository.h"
 #include "common/strings.h"
 #include "loginserver/account_management.h"
+#include "loginserver/encryption.h"
+#include "loginserver/login_types.h"
 
 #include <chrono>
 #include <cstdint>
@@ -102,6 +131,11 @@ HEADER = r'''#pragma once
 #include <string>
 
 namespace OwnAccounts {
+
+// What this build does, for the website (GET /v1/own_accounts).
+// 2: a password set on the website is kept whatever the database or
+//    login.eqemulator.net does.
+constexpr int REVISION = 2;
 
 // Source name of the game logins made on the website. Worlds keep characters
 // under (source name, account id), so this name never changes.
@@ -118,29 +152,42 @@ inline int64_t Now()
 	).count();
 }
 
-// The website's migration adds login_accounts.password_managed. Until it has
-// run there is no such column; look again once a minute.
-inline bool HasManagedColumn()
+// The website's migration adds login_accounts.password_managed. "Absent" is
+// only ever the database's own answer, and is asked again once a minute.
+// "Unknown" means the database could not say; nothing is remembered then.
+enum class Column { Unknown, Absent, Present };
+
+inline Column ManagedColumn()
 {
 	static std::mutex mutex;
-	static bool       has        = false;
-	static int64_t    checked_at = -1;
+	static Column     state     = Column::Unknown;
+	static int64_t    absent_at = 0;
 
 	std::lock_guard<std::mutex> lock(mutex);
-	if (has) {
-		return true;
+	if (state == Column::Present) {
+		return state;
 	}
 
 	const int64_t now = Now();
-	if (checked_at >= 0 && now - checked_at < 60) {
-		return false;
+	if (state == Column::Absent && now - absent_at < 60) {
+		return state;
 	}
-	checked_at = now;
 
 	auto r = database.QueryDatabase("SHOW COLUMNS FROM login_accounts LIKE 'password_managed'");
-	has = r.Success() && r.RowCount() > 0;
+	if (!r.Success()) {
+		state = Column::Unknown;
+		return state;
+	}
 
-	return has;
+	state     = r.RowCount() > 0 ? Column::Present : Column::Absent;
+	absent_at = now;
+
+	return state;
+}
+
+inline const char *ColumnText(Column c)
+{
+	return c == Column::Present ? "kept" : (c == Column::Absent ? "website not migrated yet" : "database could not be read");
 }
 
 // True when the password of this login was set on the website. That password
@@ -149,7 +196,11 @@ inline bool HasManagedColumn()
 // database hiccup can refuse a login but never puts an old password back.
 inline bool IsPasswordManaged(uint32_t account_id)
 {
-	if (!HasManagedColumn()) {
+	const auto column = ManagedColumn();
+	if (column == Column::Unknown) {
+		return true;
+	}
+	if (column == Column::Absent) {
 		return false;
 	}
 
@@ -168,6 +219,124 @@ inline bool IsPasswordManaged(uint32_t account_id)
 	return row[0] && std::atoi(row[0]) != 0;
 }
 
+// May a name and password be sent to login.eqemulator.net at all? Not when
+// the saved "eqemu" login of that name has its password set on the website,
+// and not when the database cannot say. Every upstream check passes here,
+// whoever asked for it.
+inline bool MayBeCheckedUpstream(const std::string &username)
+{
+	const auto column = ManagedColumn();
+	if (column == Column::Unknown) {
+		return false;
+	}
+	if (column == Column::Absent) {
+		return true;
+	}
+
+	auto r = database.QueryDatabase(
+		fmt::format(
+			"SELECT COUNT(*) FROM login_accounts WHERE account_name = '{}' AND source_loginserver = 'eqemu' AND password_managed <> 0",
+			Strings::Escape(username)
+		)
+	);
+	if (!r.Success() || r.RowCount() != 1) {
+		return false;
+	}
+
+	auto row = r.begin();
+
+	return row[0] && std::atoi(row[0]) == 0;
+}
+
+// True only when the database answers, and the answer is that it has no login
+// of this name under that source (for a plain name: nor one of our own). A
+// lookup that failed looks the same as "not found" to the caller, so this is
+// asked before a name is treated as new.
+inline bool ConfirmNoLogin(const std::string &username, const std::string &source, bool also_own)
+{
+	std::string sources = fmt::format("'{}'", Strings::Escape(source));
+	if (also_own) {
+		sources += fmt::format(", '{}'", Strings::Escape(Source()));
+	}
+
+	auto r = database.QueryDatabase(
+		fmt::format(
+			"SELECT COUNT(*) FROM login_accounts WHERE account_name = '{}' AND source_loginserver IN ({})",
+			Strings::Escape(username),
+			sources
+		)
+	);
+	if (!r.Success() || r.RowCount() != 1) {
+		return false;
+	}
+
+	auto row = r.begin();
+
+	return row[0] && std::atoi(row[0]) == 0;
+}
+
+// login.eqemulator.net accepted this password for a saved "eqemu" login whose
+// saved hash did not match: keep the new hash. One statement, and it changes
+// the row only while it is still the row that was checked: same login, same
+// old hash, and no password set on the website in the meantime. Returns an
+// empty login when nothing was written; the caller refuses the login then.
+inline LoginAccountsRepository::LoginAccounts SaveUpstreamPassword(
+	LoginAccountsRepository::LoginAccounts a,
+	const std::string &password
+)
+{
+	const auto column = ManagedColumn();
+	if (column == Column::Unknown) {
+		return LoginAccountsRepository::NewEntity();
+	}
+
+	LoginAccountContext c;
+	c.username = a.account_name;
+	c.password = password;
+	auto e = EncryptPasswordFromContext(c);
+
+	auto r = database.QueryDatabase(
+		fmt::format(
+			"UPDATE login_accounts SET account_password = '{}', updated_at = NOW() "
+			"WHERE id = {} AND account_name = '{}' AND source_loginserver = 'eqemu' AND account_password = '{}'{}",
+			Strings::Escape(e.password),
+			a.id,
+			Strings::Escape(a.account_name),
+			Strings::Escape(a.account_password),
+			column == Column::Present ? " AND password_managed = 0" : ""
+		)
+	);
+	if (!r.Success() || r.RowsAffected() == 0) {
+		return LoginAccountsRepository::NewEntity();
+	}
+
+	a.account_password = e.password;
+
+	return a;
+}
+
+// A trusted world may update a "local" login it shares with this server
+// (ServerOP_LSAccountUpdate). The three fields it sends are written, not the
+// whole row, and never over a password set on the website.
+inline void SaveWorldAccountUpdate(uint32_t account_id, const std::string &email, const std::string &password)
+{
+	const auto column = ManagedColumn();
+	if (column == Column::Unknown) {
+		return;
+	}
+
+	database.QueryDatabase(
+		fmt::format(
+			"UPDATE login_accounts SET account_email = '{}', account_password = '{}', last_ip_address = '0.0.0.0', updated_at = NOW() "
+			"WHERE id = {} AND source_loginserver = 'local'{}",
+			Strings::Escape(email),
+			Strings::Escape(password),
+			account_id,
+			column == Column::Present ? " AND password_managed = 0" : ""
+		)
+	);
+}
+
 // A successful login records where it came from and nothing else.
 inline void SaveLoginAddress(uint32_t account_id, const std::string &ip_address)
 {
@@ -184,20 +353,25 @@ inline void SaveLoginAddress(uint32_t account_id, const std::string &ip_address)
 
 namespace UpstreamLogin {
 
-constexpr int     SILENT_LIMIT   = 3;    // checks in a row without an answer
-constexpr int64_t FIRST_PAUSE    = 120;  // seconds
-constexpr int64_t LONGEST_PAUSE  = 1800;
-constexpr int64_t SWITCH_REFRESH = 15;
-constexpr int64_t SWITCH_RETRY   = 300;  // after the setting could not be read
+constexpr int     SILENT_LIMIT    = 3;    // checks in a row without an answer
+constexpr int64_t FIRST_PAUSE     = 120;  // seconds
+constexpr int64_t LONGEST_PAUSE   = 1800;
+constexpr int64_t SWITCH_REFRESH  = 15;
+constexpr int64_t SWITCH_UNREAD   = 2;    // look again this soon while it has never been read
+constexpr int64_t SWITCH_NO_TABLE = 60;
+constexpr int     MOST_AT_ONCE    = 4;    // worker threads of the task runner
 
 struct State {
 	std::mutex mutex;
 	bool       switched_on    = true;
-	int64_t    switch_read_at = -1;
+	bool       switch_known   = false;  // the database has answered at least once
+	bool       switch_tried   = false;
 	int64_t    switch_next_at = 0;
 	int        silent_in_row  = 0;
 	int64_t    pause_seconds  = 0;
 	int64_t    paused_until   = 0;
+	bool       probe_running  = false;  // the one check let through after a pause
+	int        running        = 0;      // checks under way
 };
 
 inline State &Get()
@@ -207,24 +381,42 @@ inline State &Get()
 }
 
 // The website keeps the switch in platform_config (upstream_login = on | off).
-// No row means on. A setting that cannot be read keeps its last known value.
+// No row means on. A value read earlier stands while the database cannot
+// answer; before the first answer the switch counts as off.
 inline bool SwitchedOn()
 {
 	auto &s = Get();
 	std::lock_guard<std::mutex> lock(s.mutex);
 
 	const int64_t now = OwnAccounts::Now();
-	if (s.switch_read_at >= 0 && now < s.switch_next_at) {
-		return s.switched_on;
+	if (s.switch_tried && now < s.switch_next_at) {
+		return s.switch_known && s.switched_on;
 	}
-	s.switch_read_at = now;
+	s.switch_tried = true;
 
 	auto r = database.QueryDatabase(
 		"SELECT config_value FROM platform_config WHERE config_key = 'upstream_login' LIMIT 1"
 	);
 	if (!r.Success()) {
-		s.switch_next_at = now + SWITCH_RETRY;
-		return s.switched_on;
+		// 1142: no SELECT on the table, 1146: no such table. The website's
+		// migration has not run on this database, so nobody can have turned
+		// the switch off there: it is on, as it was before this patch.
+		if (r.ErrorNumber() == 1142 || r.ErrorNumber() == 1146) {
+			if (!s.switch_known || !s.switched_on) {
+				LogInfo("LSPX | Upstream switch has no setting to read (website not migrated yet), it is [on]");
+			}
+			s.switch_known   = true;
+			s.switched_on    = true;
+			s.switch_next_at = now + SWITCH_NO_TABLE;
+			return true;
+		}
+
+		if (!s.switch_known) {
+			LogWarning("LSPX | Upstream switch could not be read, not asking upstream until it can");
+		}
+		s.switch_next_at = now + (s.switch_known ? SWITCH_REFRESH : SWITCH_UNREAD);
+
+		return s.switch_known && s.switched_on;
 	}
 	s.switch_next_at = now + SWITCH_REFRESH;
 
@@ -235,48 +427,103 @@ inline bool SwitchedOn()
 	}
 	if (on != s.switched_on) {
 		LogInfo("LSPX | Upstream switched [{}]", on ? "on" : "off");
-		s.switched_on = on;
 	}
+	s.switched_on  = on;
+	s.switch_known = true;
 
-	return s.switched_on;
+	return on;
 }
 
-// Seconds left of the current pause, 0 when upstream may be asked.
-inline int64_t PauseLeft()
+// For the log: on, off, or not read yet.
+inline std::string SwitchText()
 {
+	const bool on = SwitchedOn();
+
+	auto &s = Get();
+	std::lock_guard<std::mutex> lock(s.mutex);
+
+	return on ? "on" : (s.switch_known ? "off" : "not read yet, off until it is");
+}
+
+// Why upstream is not asked right now; empty when it may be. With `reserve`
+// the caller is about to ask and has to call Report() when it is done.
+inline std::string Refusal(bool reserve)
+{
+	if (!std::getenv("LSPX")) {
+		return "LSPX not set";
+	}
+	if (!SwitchedOn()) {
+		auto &k = Get();
+		std::lock_guard<std::mutex> lock(k.mutex);
+		return k.switch_known ? "switched off" : "switch not read yet";
+	}
+
 	auto &s = Get();
 	std::lock_guard<std::mutex> lock(s.mutex);
 
 	const int64_t left = s.paused_until - OwnAccounts::Now();
+	if (left > 0) {
+		return fmt::format("paused, {} seconds left", left);
+	}
+	// The pause is over but upstream has not answered since: one check goes
+	// out, and the others wait for what it finds.
+	if (s.pause_seconds > 0 && s.probe_running) {
+		return "one check after the pause is under way";
+	}
+	if (s.running >= MOST_AT_ONCE) {
+		return "busy";
+	}
 
-	return left > 0 ? left : 0;
+	if (reserve) {
+		s.running++;
+		if (s.pause_seconds > 0) {
+			s.probe_running = true;
+		}
+	}
+
+	return "";
 }
 
-// May login.eqemulator.net be asked about this name right now?
+// May login.eqemulator.net be asked about this name right now? Asked before
+// a login goes any further; the check itself passes Begin().
 inline bool MayAsk(const std::string &username)
 {
-	if (!std::getenv("LSPX")) {
-		return false;
+	const std::string why = Refusal(false);
+	if (why.empty()) {
+		return true;
 	}
-	if (!SwitchedOn()) {
-		LogInfo("LSPX | Not asking upstream for [{}] reason [switched off]", username);
-		return false;
-	}
-
-	const int64_t left = PauseLeft();
-	if (left > 0) {
-		LogInfo("LSPX | Not asking upstream for [{}] reason [paused] seconds left [{}]", username, left);
-		return false;
+	if (why != "LSPX not set") {
+		LogInfo("LSPX | Not asking upstream for [{}] reason [{}]", username, why);
 	}
 
-	return true;
+	return false;
 }
 
-// Called after every check that was really sent.
+// The start of a check that is really sent. True means go, and Report() must
+// follow exactly once.
+inline bool Begin(const std::string &username)
+{
+	const std::string why = Refusal(true);
+	if (why.empty()) {
+		return true;
+	}
+	if (why != "LSPX not set") {
+		LogInfo("LSPX | Not asking upstream for [{}] reason [{}]", username, why);
+	}
+
+	return false;
+}
+
+// Called after every check that passed Begin().
 inline void Report(bool answered)
 {
 	auto &s = Get();
 	std::lock_guard<std::mutex> lock(s.mutex);
+
+	if (s.running > 0) {
+		s.running--;
+	}
+	s.probe_running = false;
 
 	if (answered) {
 		if (s.pause_seconds > 0) {
@@ -294,8 +541,12 @@ inline void Report(bool answered)
 	if (s.silent_in_row < SILENT_LIMIT) {
 		return;
 	}
+	// A check that was already on its way when the pause began.
+	if (s.paused_until > OwnAccounts::Now()) {
+		return;
+	}
 
-	// Silent again on the one login tried after a pause: wait twice as long.
+	// Silent again on the one check tried after a pause: wait twice as long.
 	s.pause_seconds = s.pause_seconds == 0 ? FIRST_PAUSE : s.pause_seconds * 2;
 	if (s.pause_seconds > LONGEST_PAUSE) {
 		s.pause_seconds = LONGEST_PAUSE;
@@ -376,15 +627,24 @@ s = replace_once(
     f"{f} upstream password check",
 )
 
-# The website may have set a password while upstream was being asked.
+# Upstream accepted the password. It has to mean the login saved here, and the
+# new hash is written only while the row is still the one that was checked:
+# the website may have set a password while upstream was being asked.
 s = replace_once(
     s,
     '\t\t\tLogInfo("LSPX | External login account id [{}]", account_id);\n'
     "\t\t\tif (account_id > 0) {\n"
     "\t\t\t\tauto updated_account = LoginAccountsRepository::UpdateAccountPassword(database, a, cred);",
     '\t\t\tLogInfo("LSPX | External login account id [{}]", account_id);\n'
-    "\t\t\tif (account_id > 0 && !OwnAccounts::IsPasswordManaged(a.id)) {\n"
-    "\t\t\t\tauto updated_account = LoginAccountsRepository::UpdateAccountPassword(database, a, cred);",
+    "\t\t\tif (account_id > 0 && account_id != (uint32) a.id) {\n"
+    "\t\t\t\t// Upstream knows this name as another account than the one saved\n"
+    "\t\t\t\t// here. Letting it in would hand over that login's characters.\n"
+    '\t\t\t\tLogError("LSPX | Login refused for [{}] upstream account id [{}] is not the saved id [{}]", user, account_id, a.id);\n'
+    "\t\t\t\tSendFailedLogin();\n"
+    "\t\t\t\treturn;\n"
+    "\t\t\t}\n"
+    "\t\t\tif (account_id > 0) {\n"
+    "\t\t\t\tauto updated_account = OwnAccounts::SaveUpstreamPassword(a, cred);",
     f"{f} upstream password update",
 )
 
@@ -400,6 +660,15 @@ s = insert_before(
     "\t// finds both.\n"
     "\tif (own_name_exists) {\n"
     "\t\tLogInfo(\"Successful login [false]\");\n"
+    "\t\tSendFailedLogin();\n"
+    "\t\treturn;\n"
+    "\t}\n"
+    "\n"
+    "\t// \"Not found\" above is also what a lookup that failed looks like. Before\n"
+    "\t// the name is asked about upstream or a login is created for it, the\n"
+    "\t// database has to say that it has no such login.\n"
+    "\tif (!OwnAccounts::ConfirmNoLogin(c.username, c.source_loginserver, !typed_source)) {\n"
+    "\t\tLogWarning(\"Login [{}] source [{}] could not be confirmed as unknown, login refused\", c.username, c.source_loginserver);\n"
     "\t\tSendFailedLogin();\n"
     "\t\treturn;\n"
     "\t}\n"
@@ -443,7 +712,14 @@ body = s[i:j]
 body = insert_after(
     body,
     start,
-    "\tif (!UpstreamLogin::MayAsk(c.username)) {\n"
+    "\t// Every upstream check comes through here: the game login, the claim\n"
+    "\t// form and the web API. A login whose password was set on the website is\n"
+    "\t// never one of them.\n"
+    "\tif (!OwnAccounts::MayBeCheckedUpstream(c.username)) {\n"
+    '\t\tLogInfo("LSPX | Not asking upstream for [{}] reason [password set on the website]", c.username);\n'
+    "\t\treturn 0;\n"
+    "\t}\n"
+    "\tif (!UpstreamLogin::Begin(c.username)) {\n"
     "\t\treturn 0;\n"
     "\t}\n"
     "\n"
@@ -451,6 +727,46 @@ body = insert_after(
     "\tbool upstream_answered = false;\n"
     "\n",
     f"{f} gate",
+)
+
+# The name lookup answers on this worker's event loop, which outlives one
+# check: an answer that comes after the 1.5 seconds used to run with what was
+# left of that check's stack. It now carries its own copy of the port and a
+# flag that says whether the check is still there.
+body = replace_once(
+    body,
+    "\t\t\tbool   running = true;\n\t\t\tuint32 ret     = 0;\n",
+    "\t\t\tbool   running = true;\n\t\t\tuint32 ret     = 0;\n"
+    "\t\t\tauto   attempt_alive = std::make_shared<bool>(true);\n",
+    f"{f} attempt flag",
+)
+body = replace_once(
+    body,
+    "\t\t\t\t\taddress, port, false, [&](const std::string &addr) {\n"
+    "\t\t\t\t\t\tif (addr.empty()) {\n"
+    "\t\t\t\t\t\t\tret     = 0;\n"
+    "\t\t\t\t\t\t\trunning = false;\n"
+    "\t\t\t\t\t\t}\n"
+    "\n"
+    "\t\t\t\t\t\tmgr.Connect(addr, port);\n",
+    "\t\t\t\t\taddress, port, false, [&, port, attempt_alive](const std::string &addr) {\n"
+    "\t\t\t\t\t\tif (!*attempt_alive) {\n"
+    "\t\t\t\t\t\t\treturn;\n"
+    "\t\t\t\t\t\t}\n"
+    "\t\t\t\t\t\tif (addr.empty()) {\n"
+    "\t\t\t\t\t\t\tret     = 0;\n"
+    "\t\t\t\t\t\t\trunning = false;\n"
+    "\t\t\t\t\t\t\treturn;\n"
+    "\t\t\t\t\t\t}\n"
+    "\n"
+    "\t\t\t\t\t\tmgr.Connect(addr, port);\n",
+    f"{f} name lookup",
+)
+body = replace_once(
+    body,
+    "\t\t\treturn ret;\n",
+    "\t\t\t*attempt_alive = false;\n\n\t\t\treturn ret;\n",
+    f"{f} attempt over",
 )
 body = replace_once(
     body,
@@ -469,6 +785,108 @@ body = replace_once(
     f"{f} report",
 )
 s = s[:i] + body + s[j:]
+
+# The password update of the web API and the command line said "updated"
+# whatever happened.
+s = replace_once(
+    s,
+    "\tLoginAccountsRepository::UpdateAccountPassword(database, a, c.password);\n",
+    "\tif (!LoginAccountsRepository::UpdateAccountPassword(database, a, c.password).id) {\n"
+    "\t\tLogError(\n"
+    '\t\t\t"account [{}] source_loginserver [{}] password not updated, the login changed in the meantime",\n'
+    "\t\t\tc.username,\n"
+    "\t\t\tc.source_loginserver\n"
+    "\t\t);\n"
+    "\n"
+    "\t\treturn false;\n"
+    "\t}\n",
+    f"{f} password update result",
+)
+write(f, s)
+
+# ── login_accounts_repository.h: no whole-row writes, no unchecked creation ──
+f = "common/repositories/login_accounts_repository.h"
+s = read(f)
+s = replace_once(
+    s,
+    "\t\tauto e = EncryptPasswordFromContext(c);\n"
+    "\t\ta.account_password = e.password;\n"
+    "\n"
+    "\t\tint success = LoginAccountsRepository::UpdateOne(db, a);\n"
+    "\n"
+    "\t\treturn success ? a : NewEntity();\n",
+    "\t\tauto e = EncryptPasswordFromContext(c);\n"
+    "\n"
+    "\t\t// The password and nothing else, and only while the row still holds\n"
+    "\t\t// the hash the caller read. Writing the whole row back could undo a\n"
+    "\t\t// password set on the website in the meantime.\n"
+    "\t\tauto results = db.QueryDatabase(\n"
+    "\t\t\tfmt::format(\n"
+    "\t\t\t\t\"UPDATE login_accounts SET account_password = '{}', updated_at = NOW() \"\n"
+    "\t\t\t\t\"WHERE id = {} AND account_name = '{}' AND account_password = '{}'\",\n"
+    "\t\t\t\tStrings::Escape(e.password),\n"
+    "\t\t\t\ta.id,\n"
+    "\t\t\t\tStrings::Escape(a.account_name),\n"
+    "\t\t\t\tStrings::Escape(a.account_password)\n"
+    "\t\t\t)\n"
+    "\t\t);\n"
+    "\t\tif (!results.Success() || results.RowsAffected() == 0) {\n"
+    "\t\t\treturn NewEntity();\n"
+    "\t\t}\n"
+    "\n"
+    "\t\ta.account_password = e.password;\n"
+    "\n"
+    "\t\treturn a;\n",
+    f"{f} password write",
+)
+s = replace_once(
+    s,
+    "\t\tLoginAccountsRepository::InsertOne(db, a);\n"
+    "\n"
+    "\t\treturn GetAccountFromContext(db, c).id > 0 ? a : NewEntity();\n",
+    "\t\tif (a.id <= 0) {\n"
+    "\t\t\t// no free id could be read: an id of 0 would be numbered by the table\n"
+    "\t\t\treturn NewEntity();\n"
+    "\t\t}\n"
+    "\t\tLoginAccountsRepository::InsertOne(db, a);\n"
+    "\n"
+    "\t\t// Read it back: the row has to be the one just written, with this id\n"
+    "\t\t// and this password. A login that was already there is not ours to\n"
+    "\t\t// hand out.\n"
+    "\t\tc.login_account_id = a.id;\n"
+    "\t\tauto stored = GetAccountFromContext(db, c);\n"
+    "\n"
+    "\t\treturn stored.id == a.id && stored.account_password == a.account_password ? a : NewEntity();\n",
+    f"{f} creation read back",
+)
+write(f, s)
+
+# ── loginserver_webserver.cpp: what this build does ──
+f = "loginserver/loginserver_webserver.cpp"
+s = read(f)
+s = insert_after(s, '#include "loginserver/login_server.h"', INCLUDE, f"{f} include")
+s = insert_before(
+    s,
+    '\t\tapi.Post(\n\t\t\t"/v1/account/credentials/validate/external"',
+    "\t\t// The website asks this before it sets a password on a login that used\n"
+    "\t\t// to be checked with login.eqemulator.net.\n"
+    "\t\tapi.Get(\n"
+    '\t\t\t"/v1/own_accounts", [](const httplib::Request &request, httplib::Response &res) {\n'
+    "\t\t\t\tif (!LoginserverWebserver::TokenManager::AuthCanRead(request, res)) {\n"
+    "\t\t\t\t\treturn;\n"
+    "\t\t\t\t}\n"
+    "\n"
+    "\t\t\t\tJson::Value response;\n"
+    '\t\t\t\tresponse["revision"]          = OwnAccounts::REVISION;\n'
+    '\t\t\t\tresponse["own_source"]        = OwnAccounts::Source();\n'
+    '\t\t\t\tresponse["managed_passwords"] = OwnAccounts::ManagedColumn() == OwnAccounts::Column::Present;\n'
+    "\n"
+    "\t\t\t\tLoginserverWebserver::SendResponse(response, res);\n"
+    "\t\t\t}\n"
+    "\t\t);\n"
+    "\n",
+    f"{f} own accounts route",
+)
 write(f, s)
 
 # ── world_server.cpp: old play reply format ──
@@ -486,6 +904,15 @@ s = replace_once(
     "\t}\n",
     f"{f} old play reply",
 )
+s = replace_once(
+    s,
+    "\t\t\ta.account_email    = r->user_email;\n"
+    "\t\t\ta.account_password = r->user_account_password;\n"
+    '\t\t\ta.last_ip_address  = "0.0.0.0";\n'
+    "\t\t\tLoginAccountsRepository::UpdateOne(database, a);\n",
+    "\t\t\tOwnAccounts::SaveWorldAccountUpdate(a.id, r->user_email, r->user_account_password);\n",
+    f"{f} account update from a trusted world",
+)
 write(f, s)
 
 # ── main.cpp: say what is configured ──
@@ -495,13 +922,14 @@ s = insert_after(s, '#include "loginserver/login_server.h"', INCLUDE, f"{f} incl
 s = insert_after(
     s,
     '\t\tLogInfo("[Config] [Account] LSPX [on]");\n',
-    '\t\tLogInfo("[Config] [Account] LSPX upstream switch [{}]", UpstreamLogin::SwitchedOn() ? "on" : "off");\n',
+    '\t\tLogInfo("[Config] [Account] LSPX upstream switch [{}]", UpstreamLogin::SwitchText());\n',
     f"{f} switch",
 )
 s = insert_before(
     s,
     '\tif (std::getenv("LSPX")) {\n\t\tLogInfo("[Config] [Account] LSPX [on]");',
-    '\tLogInfo("[Config] [Account] OwnSource [{}]", OwnAccounts::Source());\n',
+    '\tLogInfo("[Config] [Account] OwnSource [{}]", OwnAccounts::Source());\n'
+    '\tLogInfo("[Config] [Account] Passwords set on the website [{}]", OwnAccounts::ColumnText(OwnAccounts::ManagedColumn()));\n',
     f"{f} own source",
 )
 write(f, s)

@@ -172,7 +172,9 @@ RUN python3 /tmp/population_bands.py /build/source \
 COPY patches/own_accounts.py /tmp/own_accounts.py
 RUN python3 /tmp/own_accounts.py /build/source \
  && test -f /build/source/loginserver/own_accounts.h \
- && grep -n 'OwnAccounts::\|UpstreamLogin::' /build/source/loginserver/client.cpp /build/source/loginserver/account_management.cpp /build/source/loginserver/world_server.cpp /build/source/loginserver/main.cpp
+ && grep -n 'OwnAccounts::\|UpstreamLogin::' /build/source/loginserver/client.cpp /build/source/loginserver/account_management.cpp /build/source/loginserver/world_server.cpp /build/source/loginserver/main.cpp /build/source/loginserver/loginserver_webserver.cpp \
+ && grep -n 'AND account_password = \|stored.account_password == a.account_password' /build/source/common/repositories/login_accounts_repository.h \
+ && ! grep -n 'LoginAccountsRepository::UpdateOne' /build/source/loginserver/*.cpp /build/source/common/repositories/login_accounts_repository.h
 
 # Build loginserver only
 RUN mkdir build && cd build \

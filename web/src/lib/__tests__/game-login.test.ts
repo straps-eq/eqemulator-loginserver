@@ -6,6 +6,9 @@ import {
   MAX_LOGIN_LIMIT,
   OWN_ID_START,
   createBlock,
+  isOwnSource,
+  mayAskUpstream,
+  sitePasswordReadiness,
   gameLoginNameError,
   gameLoginPasswordError,
   generateGamePassword,
@@ -133,4 +136,45 @@ test("ids for our own logins start at the reserved range and count up", () => {
   assert.equal(nextOwnId(2_500_000), OWN_ID_START); // an upstream id is never a base
   assert.equal(nextOwnId(OWN_ID_START), OWN_ID_START + 1);
   assert.equal(nextOwnId(OWN_ID_START + 41), OWN_ID_START + 42);
+});
+
+test("a name and password go upstream only when no login here owns that password", () => {
+  const row = (source: string | null, managed = false) => ({ source, managed });
+  // A name this site does not know, or only as an upstream login it does not manage.
+  assert.equal(mayAskUpstream([]), true);
+  assert.equal(mayAskUpstream([row("eqemu")]), true);
+  assert.equal(mayAskUpstream([row("local")]), true);
+  // Its password was set on this site: the upstream one proves nothing.
+  assert.equal(mayAskUpstream([row("eqemu", true)]), false);
+  assert.equal(mayAskUpstream([row("EQEMU ", true)]), false);
+  assert.equal(mayAskUpstream([row("eqemu", true), row("eqdev", true)]), false);
+  // Only one of our own logins has the name: a mistyped password for it stays here.
+  assert.equal(mayAskUpstream([row("eqdev", true)]), false);
+  assert.equal(mayAskUpstream([row("EqDev", true)]), false);
+  // Both exist (the player also has an upstream account of that name): as for any saved upstream login.
+  assert.equal(mayAskUpstream([row("eqdev", true), row("eqemu")]), true);
+});
+
+test("a site password for an upstream login waits for every login server", () => {
+  assert.deepEqual(sitePasswordReadiness(true, []), { ready: true, waitingOn: [] });
+  assert.deepEqual(sitePasswordReadiness(true, [{ name: "node2", protocol: 3 }]), { ready: true, waitingOn: [] });
+  assert.deepEqual(sitePasswordReadiness(true, [{ name: "node2", protocol: 4 }]), { ready: true, waitingOn: [] });
+  // This node's own loginserver is older than its website (the minutes of an upgrade, or a rollback).
+  assert.deepEqual(sitePasswordReadiness(false, []), { ready: false, waitingOn: ["the login server of this node"] });
+  // A standby on an older release, or one that has never reported.
+  assert.deepEqual(sitePasswordReadiness(true, [{ name: "node2", protocol: 2 }]), { ready: false, waitingOn: ["node2"] });
+  assert.deepEqual(sitePasswordReadiness(true, [{ name: "node2", protocol: null }]), { ready: false, waitingOn: ["node2"] });
+  assert.deepEqual(
+    sitePasswordReadiness(false, [{ name: "node2", protocol: 3 }, { name: "node3", protocol: NaN }]),
+    { ready: false, waitingOn: ["the login server of this node", "node3"] }
+  );
+});
+
+test("our own source is recognised however it is written", () => {
+  assert.equal(isOwnSource("eqdev"), true);
+  assert.equal(isOwnSource("EQDEV"), true);
+  assert.equal(isOwnSource(" eqdev "), true);
+  for (const other of ["eqemu", "local", "", null, undefined, "eqdev2"]) {
+    assert.equal(isOwnSource(other), false);
+  }
 });

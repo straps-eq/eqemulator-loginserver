@@ -426,7 +426,7 @@ async function test(name, fn) {
   await test("LSPX watchdog: a loginserver that stopped asking upstream is reported, not restarted", async () => {
     reset(); resetWatchdog();
     const paused = (n) => `${P}LSPX | Upstream paused for [${n}] seconds after [3] checks without an answer`;
-    const skipped = `${P}LSPX | Not asking upstream for [carol] reason [paused] seconds left [100]`;
+    const skipped = `${P}LSPX | Not asking upstream for [carol] reason [paused, 100 seconds left]`;
     // Three silent checks, the pause, then logins refused without asking.
     S.lsLogs = [...["a", "b", "c"].map(u => lspxNew(u, { timeout: true })), paused(120), skipped, skipped, localOk].join("\n");
     const a = agent.analyzeLspxLog(S.lsLogs);
@@ -457,7 +457,7 @@ async function test(name, fn) {
     assert.deepStrictEqual(agent.lspxEventFor(`${P}LSPX | Upstream answering again`), { level: "info", message: "login.eqemulator.net is answering again" });
     assert.deepStrictEqual(agent.lspxEventFor(`${P}LSPX | Upstream switched [off]`), { level: "warn", message: "Checks with login.eqemulator.net switched off" });
     assert.deepStrictEqual(agent.lspxEventFor(`${P}LSPX | Upstream switched [on]`), { level: "info", message: "Checks with login.eqemulator.net switched on" });
-    assert.strictEqual(agent.lspxEventFor(`${P}LSPX | Not asking upstream for [carol] reason [paused] seconds left [100]`), null);
+    assert.strictEqual(agent.lspxEventFor(`${P}LSPX | Not asking upstream for [carol] reason [paused, 100 seconds left]`), null);
     assert.strictEqual(agent.lspxEventFor(`${P}LSPX | Attempting login account via [eqemu]`), null);
     assert.strictEqual(agent.lspxEventFor(""), null);
   });
