@@ -163,7 +163,9 @@ fi
   M_MIGRATIONS=(016_a.sql 017_b.sql)
   printf 'WEB_IMAGE=old-web@sha256:1\n' >"$SNAP/versions.env.previous"
   APPLIED=1; OLD_HAS=0
+  # shellcheck disable=SC2329 # called by the sourced deploy.sh functions
   db_query() { case "$1" in *017_b.sql*) echo "$APPLIED" ;; *) echo 1 ;; esac; }
+  # shellcheck disable=SC2329 # called by the sourced deploy.sh functions
   docker() {
     case "$1 $2" in
       "image inspect") return 0 ;;
