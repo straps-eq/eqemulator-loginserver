@@ -41,3 +41,15 @@ export function usernameProblemText(p: UsernameProblem): string {
     case "reserved": return "That name is reserved. Pick another.";
   }
 }
+
+/** platform_accounts.username is VARCHAR(50). */
+const COLUMN_MAX = 50;
+
+/**
+ * What an account is called on a standby after the main node gave its name
+ * to another account. `tag` keeps it from meeting a third one.
+ */
+export function displacedUsername(name: string, accountId: number, tag: string): string {
+  const suffix = `_${accountId}_${tag}`;
+  return name.slice(0, COLUMN_MAX - suffix.length) + suffix;
+}
