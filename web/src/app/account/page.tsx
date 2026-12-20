@@ -4,6 +4,7 @@ import { Navbar } from "@/components/navbar";
 import { getSession } from "@/lib/session";
 import { User, Globe, Shield, Link2, Swords } from "lucide-react";
 import { ChangePasswordButton } from "./change-password-form";
+import { ChangeUsernameButton } from "./change-username-form";
 import { AccountNav } from "./account-nav";
 import { WorldServerAccounts } from "./worldserver-accounts";
 import { ConnectedProviders } from "./connected-providers";
@@ -70,14 +71,17 @@ export default async function AccountPage() {
                 </h2>
               </div>
               <div className="rounded-lg border border-frost-400/8 bg-gradient-to-b from-[#2a3350]/90 to-[#222a44]/95 p-5 sm:p-6">
-                <div className="flex items-center justify-between">
+                <div className="flex flex-wrap items-center justify-between gap-4">
                   <dl className="grid grid-cols-[auto_1fr] gap-x-8 gap-y-2">
                     <dt className="text-xs font-display text-parchment-500 uppercase tracking-wider">Username</dt>
                     <dd className="text-sm text-parchment-100 font-medium">{session.accountName}</dd>
                     <dt className="text-xs font-display text-parchment-500 uppercase tracking-wider">Account ID</dt>
                     <dd className="text-sm text-parchment-100 font-medium">{session.accountId}</dd>
                   </dl>
-                  <ChangePasswordButton />
+                  <div className="flex flex-wrap gap-3">
+                    <ChangeUsernameButton current={session.accountName ?? ""} />
+                    <ChangePasswordButton />
+                  </div>
                 </div>
               </div>
             </section>

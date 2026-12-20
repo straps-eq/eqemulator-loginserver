@@ -973,6 +973,26 @@ in on (the main site and each standby).
 
 After changing `.env`: `docker compose up -d web`.
 
+### Usernames
+
+An account made by signing in with a provider gets a name built from the
+provider's, such as `JaneDoe_k3x9`. Its owner can change it on the account
+page: 3 to 25 letters, digits and underscores, starting with a letter, not
+taken (upper and lower case count as the same) and not one that passes for
+the site, such as `admin`.
+
+- The name is a label for the website only. Game logins, worlds and roles
+  belong to the account's id and do not change with it.
+- An account with a website password signs in with the new name from then
+  on. Sessions on other devices end, because a session is good only while it
+  carries the account's current name.
+- Names are changed on the main node only; the others get them with the next
+  sync. If another account on that node holds the name, that one is renamed
+  there (`platform account ... is now` in the web log), so the main node's
+  account never lands on someone else's row.
+- The old name is free again at once. Each change is in the audit log as
+  `username_changed`.
+
 ### What an email address may decide
 
 Signing in with a provider identity the site has not seen before:

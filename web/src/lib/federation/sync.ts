@@ -26,6 +26,7 @@ import {
 import { forgetHeldBack, heldBackMissing, noteHeldBack, noteHeldBackUnresolved } from "./credential-order";
 import { readLocalServerList } from "./local-server-list";
 import { DISABLED_PASSWORD } from "@/lib/game-login";
+import { displacedUsername } from "@/lib/username";
 import { attachWaitingProfiles, parkOrphanedProfiles } from "@/lib/server-profile-store";
 import { mayBeChangedBy, recordMissingOrigins, recordWorldOrigin, worldsWithoutOrigin, REGISTERED_HERE } from "@/lib/world-origin";
 import { buildAdminIdMap, remapAdminId, pickServerWinners, pickAdminPrimaries, profileWaitsForOwner, normalizeProfileTags, readIdSet, sameAdminHash, serverNameKey, isForeignOwner, planWsAdminLinks, type LocalWsLink, type WantedWsLink } from "./sync-remap";
@@ -1874,6 +1875,7 @@ async function applyFullDataSync(data: SyncDataResponse, sourceNodeId: number): 
               // upsert below so the local account is never overwritten.
               await relocatePlatformAccount(conn, Number(pa.id), existing[0].username);
             }
+            await freeUsername(conn, Number(pa.id), String(pa.username ?? ""));
           }
 
           await conn.execute(
@@ -2453,6 +2455,25 @@ async function relocatePlatformAccount(conn: Conn, oldId: number, username: stri
   }
   console.log(`[sync_data] relocated local platform_account "${username}" id ${oldId} -> ${newId}`);
   return newId;
+}
+
+/**
+ * Before a master account is upserted: the name it has may still be held by
+ * another row here, because its owner picked it on the main site. Left
+ * there, the upsert would meet the unique key on username and write the
+ * master account's email over that other account. The holder is renamed
+ * instead. If it is the master's too, it has a new name in this same data
+ * and gets it when its own row is applied.
+ */
+async function freeUsername(conn: Conn, accountId: number, username: string): Promise<void> {
+  const [holders] = await conn.execute(
+    `SELECT id, username FROM platform_accounts WHERE username = ? AND id <> ?`, [username, accountId] as (string | number)[]
+  ) as unknown as [Array<{ id: number; username: string }>];
+  for (const holder of holders) {
+    const renamed = displacedUsername(holder.username, Number(holder.id), randomBytes(2).toString("hex"));
+    await conn.execute(`UPDATE platform_accounts SET username = ? WHERE id = ?`, [renamed, holder.id] as (string | number)[]);
+    console.warn(`[sync_data] platform account ${holder.id} is now "${renamed}": the master's account ${accountId} is called "${username}"`);
+  }
 }
 
 /**
